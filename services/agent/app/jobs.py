@@ -12,6 +12,8 @@
   같은 스레드로 다시 조사하므로 앞의 시도가 저장한 대화(체크포인트) 위에서 이어 간다. 시도 횟수를 넘으면 실패로 끝낸다.
 - 정상 종료(배포): 처리 중이던 작업을 대기 상태로 돌려놓아 새 파드가 바로 이어받는다. 이때는 시도 횟수를 쓰지 않는다.
 - 결과 전달: 한 작업의 결과는 한 번만 전달된 것으로 표시한다. n8n 이 내려가 있으면 다시 보낸다.
+- 정리: 끝난 지 retention_days 가 지난 작업 행은 한 시간에 한 번 지운다. 대기 중이거나 처리 중인 작업은 지우지 않는다.
+  (결과와 보고서는 사건 기록과 감사 로그에 따로 남는다. 이 테이블은 전달이 끝나면 다시 읽지 않는다.)
 
 한 번 이상 처리(at-least-once)다. 조사가 끝난 뒤 완료 표시 전에 파드가 죽으면 조사를 한 번 더 한다 (LLM 비용이 한 번 더 들고
 사건에 보고가 하나 더 붙는다). Slack 글은 작업마다 한 번만 나간다.
@@ -37,6 +39,7 @@ OLDEST = Gauge("agent_job_oldest_queued_seconds", "가장 오래 기다린 작�
 WAIT = Histogram("agent_job_wait_seconds", "작업이 들어와서 처리를 시작하기까지", ["priority"], buckets=(0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600))
 OUTCOME = Counter("agent_job_outcomes_total", "작업 처리 결과. done | failed(시도 한도) | retried(끊긴 작업을 다시 가져감) | requeued(종료하며 돌려놓음)", ["outcome"])
 DELIVERY_FAILURES = Counter("agent_job_delivery_failures_total", "결과 전달 실패 (다시 보낸다)")
+PURGED = Counter("agent_jobs_purged_total", "보관 기간이 지나 지운 작업 행")
 for _s in ("queued", "running", "undelivered"):
     DEPTH.labels(_s)
 for _o in ("done", "failed", "retried", "requeued"):
@@ -91,8 +94,10 @@ def envelope(job: dict[str, Any]) -> dict[str, Any]:
 
 
 class Jobs:
-    def __init__(self, pool: AsyncConnectionPool, *, stale_seconds: int = 60, heartbeat_seconds: int = 10, max_attempts: int = 2) -> None:
+    def __init__(self, pool: AsyncConnectionPool, *, stale_seconds: int = 60, heartbeat_seconds: int = 10, max_attempts: int = 2,
+                 retention_days: int = 7) -> None:
         self.pool = pool
+        self.retention_days = retention_days
         self.stale_seconds, self.heartbeat_seconds, self.max_attempts = stale_seconds, heartbeat_seconds, max_attempts
         self.worker = f"{socket.gethostname()}-{os.getpid()}"
         self.wake = asyncio.Event()
@@ -180,6 +185,18 @@ class Jobs:
         for job in rows:
             await self._deliver(job, deliver)
 
+    async def purge(self) -> int:
+        """끝난 지 오래된 작업을 지운다. retention_days 가 0 이하면 지우지 않는다."""
+        if self.retention_days <= 0:
+            return 0
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("delete from agent_jobs where status in ('done', 'failed') and finished_at < now() - make_interval(days => %s)", (self.retention_days,))
+            n = cur.rowcount
+        if n:
+            PURGED.inc(n)
+            log.info("지난 작업 %s건 정리 (보관 %s일)", n, self.retention_days)
+        return n
+
     async def _gauges(self) -> None:
         async with self.pool.connection() as conn:
             row = await (await conn.execute(
@@ -234,12 +251,16 @@ class Jobs:
             await self._deliver(done, deliver)
 
     async def _housekeep(self, deliver: Deliver) -> None:
+        tick = 0
         while True:
             try:
                 await self._redeliver(deliver)
                 await self._gauges()
+                if tick % 240 == 0:  # 시작할 때 한 번, 그 뒤 한 시간마다
+                    await self.purge()
             except Exception:  # noqa: BLE001
                 log.exception("대기열 점검 실패")
+            tick += 1
             await asyncio.sleep(15)
 
     def start(self, run: Run, deliver: Deliver, workers: int) -> None:

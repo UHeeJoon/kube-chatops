@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     job_callback_url: str = ""
     job_stale_seconds: int = 60  # 처리 중 표시가 이만큼 끊기면 다른 워커가 다시 가져간다
     job_max_attempts: int = 2
+    job_retention_days: int = 7  # 끝난 작업 행을 지우기까지. 0 이면 지우지 않는다
     repeat_alert_minutes: int = 20  # 같은 알림·같은 대상을 이 시간 안에 조사했으면 다시 조사하지 않고 앞의 결과를 알려 준다 (0 이면 끔)
     # 질문 모드(단순 조회): 짧은 답, 작은 상한. 모델과 effort 는 스레드의 첫 턴에 정해 끝까지 쓴다 (바꾸면 그 스레드의 대화 캐시가 깨진다)
     answer_max_llm_calls: int = 4
