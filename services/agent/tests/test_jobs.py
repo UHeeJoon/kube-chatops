@@ -14,9 +14,17 @@ except ImportError:  # 파드 안에서 pytest 없이 직접 부를 때
     pytest = None
 
 DSN = os.environ.get("JOBS_TEST_DSN", "")
+# 진짜 모듈을 파일을 읽을 때 잡아 둔다. test_safety.py 가 수집 단계에서 psycopg_pool.AsyncConnectionPool 과 Jsonb 를
+# 가짜로 바꿔 놓기 때문에, 시험 함수 안에서 import 하면 가짜를 받는다 (CI 첫 실행이 그래서 실패했다).
+try:
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
+
+    from app.jobs import ABANDONED, DEPTH, Jobs
+except ImportError:
+    Jobs = None
 if pytest is not None:
-    pytestmark = pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
-    pytest.importorskip("psycopg_pool")
+    pytestmark = pytest.mark.skipif(not DSN or Jobs is None, reason="JOBS_TEST_DSN 또는 psycopg 없음")
 
 
 def with_jobs(**opts):
@@ -24,11 +32,6 @@ def with_jobs(**opts):
     def deco(fn):
         def test():
             async def main():
-                from psycopg.rows import dict_row
-                from psycopg_pool import AsyncConnectionPool
-
-                from app.jobs import Jobs
-
                 pool = AsyncConnectionPool(DSN + " options='-c search_path=pg_temp'", min_size=1, max_size=1, open=False,
                                            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
                 await pool.open(wait=True)
@@ -191,7 +194,6 @@ async def test_undelivered_results_are_sent_again_for_a_day(q, pool):
     await q._redeliver(deliver)
     assert sorted(sent) == sorted([recent, old_slow])
     await q._gauges()
-    from app.jobs import ABANDONED, DEPTH
     assert DEPTH.labels("undelivered")._value.get() == 1 and ABANDONED._value.get() == 1
 
 
