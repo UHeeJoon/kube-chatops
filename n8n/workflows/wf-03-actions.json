@@ -26,7 +26,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const DEPLOYS = ['demo-app'];\nconst MAX_AGE_MIN = 60;\nconst ev = $json;\nconst id = ev.action?.id ?? '';\nconst [namespace, name] = String(ev.action?.value ?? '').split('/');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (op === 'delete_pod' && (namespace !== 'demo' || !/^[a-z0-9.-]{1,253}$/.test(name ?? ''))) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\nelse if (op !== 'delete_pod' && (namespace !== 'demo' || !DEPLOYS.includes(name))) { op = 'deny'; note = `조치할 수 없는 대상입니다 (허용: ${DEPLOYS.map(d => 'demo/' + d).join(', ')}).`; }\n// 오래된 보고서의 버튼은 받지 않는다. 그 사이 상태가 바뀌었을 수 있다 (이미 되돌린 뒤 롤백을 또 누르면 되돌림이 취소된다).\nelse if (op !== 'delete_pod' && !(Date.now() / 1000 - Number(ev.message_ts) < MAX_AGE_MIN * 60)) { op = 'deny'; note = `이 보고서는 ${MAX_AGE_MIN}분이 넘었습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.`; }\nreturn [{ json: { ...ev, op, namespace, pod: op === 'delete_pod' ? name : null, deploy: op !== 'delete_pod' && op !== 'deny' && op !== 'unknown' ? name : null, note } }];"
+        "jsCode": "const MAX_AGE_MIN = 60;\nconst ev = $json;\nconst id = ev.action?.id ?? '';\nconst [namespace, name] = String(ev.action?.value ?? '').split('/');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n// 오래된 보고서의 버튼은 받지 않는다. 그 사이 상태가 바뀌었을 수 있다 (이미 되돌린 뒤 롤백을 또 누르면 되돌림이 취소된다).\nelse if (op !== 'delete_pod' && !(Date.now() / 1000 - Number(ev.message_ts) < MAX_AGE_MIN * 60)) { op = 'deny'; note = `이 보고서는 ${MAX_AGE_MIN}분이 넘었습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.`; }\nreturn [{ json: { ...ev, op, namespace, pod: op === 'delete_pod' ? name : null, deploy: op !== 'delete_pod' && op !== 'deny' && op !== 'unknown' ? name : null, note } }];"
       }
     },
     {
@@ -186,12 +186,124 @@
       }
     },
     {
+      "id": "b7a5623c-bd51-5154-897a-261629c73fa8",
+      "name": "Deployment 조치?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        500
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e5e6097-b929-5446-b8aa-17d4fbe05908",
+              "leftValue": "={{ ['restart', 'scale', 'rollback'].includes($json.op) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "040d698c-363f-58c6-bb83-78b4379f2f29",
+      "name": "Deployment 확인",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        500
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://kubernetes.default.svc/apis/apps/v1/namespaces/' + $json.namespace + '/deployments/' + $json.deploy }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
+      "id": "82b87231-e92c-5b10-ae1a-496a831341c1",
+      "name": "대상 판단",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        600
+      ],
+      "parameters": {
+        "jsCode": "// 이 Deployment 가 이 조치를 허용했는지 본다. 허용은 Deployment 가 어노테이션으로 선언한다 (코드에 대상 목록이 없다).\n// 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nconst tgt = `\\`${req.namespace}/${req.deploy}\\``;\nif (res.statusCode === 403) return refuse(`\\`${req.namespace}\\` 는 조치 대상 네임스페이스가 아닙니다 (조치 계정의 RoleBinding 이 없음).`);\nif (res.statusCode === 404) return refuse(`${tgt} Deployment 가 없습니다.`);\nif (res.statusCode !== 200) return refuse(`Deployment 조회 실패 (${res.statusCode}).`);\nconst ann = res.body.metadata?.annotations ?? {};\nconst allowed = String(ann['kube-chatops.io/actions'] ?? '').split(',').map(x => x.trim()).filter(Boolean);\nif (!allowed.includes(req.op)) return refuse(`${tgt} 는 \\`${req.op}\\` 조치를 허용하지 않았습니다 (허용: ${allowed.join(', ') || '없음'}). 허용하려면 Deployment 에 어노테이션 \\`kube-chatops.io/actions\\` 를 넣습니다.`);\nlet manifest = null, max = 4;\nif (req.op !== 'restart') {\n  manifest = String(ann['kube-chatops.io/manifest'] ?? '');\n  if (!/^[A-Za-z0-9._-]+(\\/[A-Za-z0-9._-]+)*\\.ya?ml$/.test(manifest) || manifest.includes('..')) return refuse(`${tgt} 에 배포 파일 경로가 없거나 올바르지 않습니다 (어노테이션 \\`kube-chatops.io/manifest\\`).`);\n  const n = Number(ann['kube-chatops.io/max-replicas'] ?? 4);\n  max = Number.isInteger(n) && n >= 1 && n <= 50 ? n : 4;\n}\nreturn [{ json: { ...req, ok: true, manifest, max_replicas: max } }];"
+      }
+    },
+    {
+      "id": "ff04599e-2360-5674-a169-7b7d5ddd34c6",
+      "name": "허용된 대상?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        700
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "bd98ada0-38aa-56e3-9422-cc95d3f58dd2",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
       "id": "f4943526-2cad-592a-ba90-d88843678ffa",
       "name": "재시작?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        660,
+        1100,
         500
       ],
       "parameters": {
@@ -220,37 +332,6 @@
       }
     },
     {
-      "id": "040d698c-363f-58c6-bb83-78b4379f2f29",
-      "name": "Deployment 확인",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        880,
-        440
-      ],
-      "parameters": {
-        "method": "GET",
-        "url": "={{ 'https://kubernetes.default.svc/apis/apps/v1/namespaces/' + $json.namespace + '/deployments/' + $json.deploy }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "options": {
-          "timeout": 30000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "kck8sactions0001",
-          "name": "kubernetes: demo 보안 조치"
-        }
-      }
-    },
-    {
       "id": "6bf6a14f-103c-55ef-828f-157e32762312",
       "name": "재시작 판단",
       "type": "n8n-nodes-base.code",
@@ -260,7 +341,7 @@
         440
       ],
       "parameters": {
-        "jsCode": "// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).\nconst req = $('요청 정리').item.json;\nconst res = $json;\nif (res.statusCode !== 200) return [{ json: { ...req, ok: false, result: 'refused', note: `Deployment 조회 실패 (${res.statusCode}).` } }];\nconst last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernetes.io/restartedAt'];\nconst ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;\nif (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\\`${req.deploy}\\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];\nconst now = new Date().toISOString();\nreturn [{ json: { ...req, ok: true, replicas: res.body.spec?.replicas ?? null,\n  patch: { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];"
+        "jsCode": "// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).\nconst req = $('대상 판단').item.json;\nconst res = $('Deployment 확인').item.json;\nconst last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernetes.io/restartedAt'];\nconst ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;\nif (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\\`${req.deploy}\\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];\nconst now = new Date().toISOString();\nreturn [{ json: { ...req, ok: true, replicas: res.body.spec?.replicas ?? null,\n  patch: { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];"
       }
     },
     {
@@ -354,40 +435,6 @@
       }
     },
     {
-      "id": "558e5be8-6151-5ab8-bb7e-bf8664c8d9e0",
-      "name": "Git 조치?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2.2,
-      "position": [
-        880,
-        700
-      ],
-      "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "loose",
-            "version": 2
-          },
-          "conditions": [
-            {
-              "id": "bafc3fc3-3f06-5975-931a-cda90e8f1529",
-              "leftValue": "={{ ['scale', 'rollback'].includes($json.op) }}",
-              "rightValue": "",
-              "operator": {
-                "type": "boolean",
-                "operation": "true",
-                "singleValue": true
-              }
-            }
-          ],
-          "combinator": "and"
-        },
-        "options": {}
-      }
-    },
-    {
       "id": "9c740326-a7ca-5803-8e19-e1a050808e0a",
       "name": "현재 파일",
       "type": "n8n-nodes-base.httpRequest",
@@ -398,7 +445,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/demo/' + $json.deploy + '/deployment.yaml?ref=' + 'main' }}",
+        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/' + $('대상 판단').item.json.manifest + '?ref=' + 'main' }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
@@ -455,7 +502,7 @@
           "conditions": [
             {
               "id": "3f1095db-a7bf-5585-af0f-b2ee273628b6",
-              "leftValue": "={{ $('요청 정리').item.json.op === 'rollback' }}",
+              "leftValue": "={{ $('대상 판단').item.json.op === 'rollback' }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -480,7 +527,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/commits?sha=main&per_page=2&path=demo/' + $('요청 정리').item.json.deploy + '/deployment.yaml' }}",
+        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/commits?sha=main&per_page=2&path=' + encodeURIComponent($('대상 판단').item.json.manifest) }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
@@ -527,7 +574,7 @@
         620
       ],
       "parameters": {
-        "jsCode": "// 이 파일을 바꾼 최근 커밋 2개 중 두 번째(직전 상태)를 고른다.\nconst req = $('요청 정리').item.json;\nconst list = Array.isArray($json.body) ? $json.body : [];\nreturn [{ json: { ...req, prev_sha: list[1]?.sha ?? null, last_sha: String(list[0]?.sha ?? '').slice(0, 7),\n  last_at: list[0]?.commit?.committer?.date ?? null,\n  last_title: String(list[0]?.commit?.message ?? '').split('\\n')[0].slice(0, 80) } }];"
+        "jsCode": "// 이 파일을 바꾼 최근 커밋 2개 중 두 번째(직전 상태)를 고른다.\nconst req = $('대상 판단').item.json;\nconst list = Array.isArray($json.body) ? $json.body : [];\nreturn [{ json: { ...req, prev_sha: list[1]?.sha ?? null, last_sha: String(list[0]?.sha ?? '').slice(0, 7),\n  last_at: list[0]?.commit?.committer?.date ?? null,\n  last_title: String(list[0]?.commit?.message ?? '').split('\\n')[0].slice(0, 80) } }];"
       }
     },
     {
@@ -541,7 +588,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/demo/' + $json.deploy + '/deployment.yaml?ref=' + ($json.prev_sha ?? 'main') }}",
+        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/' + $('대상 판단').item.json.manifest + '?ref=' + ($json.prev_sha ?? 'main') }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
@@ -588,7 +635,7 @@
         700
       ],
       "parameters": {
-        "jsCode": "// 배포 저장소의 deployment.yaml 에서 한 줄만 바꾼다. 증설: replicas +1 (최대 4). 롤백: 이미지 digest 를 직전 커밋의 것으로.\nconst MAX_REPLICAS = 4;\nconst req = $('요청 정리').item.json;\nconst cur = $('현재 파일').item.json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (cur.statusCode !== 200) return refuse(`배포 저장소 파일 읽기 실패 (${cur.statusCode}).`);\nconst src = Buffer.from(cur.body.content, 'base64').toString('utf8');\nlet out, what, message;\nif (req.op === 'scale') {\n  const m = src.match(/^(\\s*replicas: )(\\d+)\\s*$/m);\n  if (!m) return refuse('replicas 줄을 찾지 못했습니다.');\n  const n = Number(m[2]);\n  if (n >= MAX_REPLICAS) return refuse(`\\`${req.deploy}\\` 는 이미 replicas ${n} 입니다 (최대 ${MAX_REPLICAS}). 더 늘리지 않습니다.`);\n  out = src.replace(m[0], `${m[1]}${n + 1}`);\n  what = `replicas ${n} → ${n + 1}`;\n  message = `demo: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;\n} else {\n  // 롤백: 파일을 직전 커밋의 내용으로 되돌린다 (이미지든 설정이든 마지막 변경 하나를 취소). 무엇을 되돌리는지 커밋 제목을 보여 준다.\n  const prev = $json;\n  const pick = $('직전 커밋').item.json;\n  if (!pick.prev_sha) return refuse('이 파일의 이전 커밋이 없어 되돌릴 수 없습니다.');\n  // 롤백은 \"이 파일의 마지막 커밋 취소\" 다. 보고서가 올라온 뒤에 파일이 또 바뀌었으면(증설 승인, 수정 커밋) 취소되는 것은\n  // 보고서가 문제로 본 변경이 아니라 그 뒤의 변경이다. 보고서가 본 상태와 다르면 실행하지 않는다.\n  const changedAt = Date.parse(pick.last_at ?? '') / 1000;\n  if (changedAt && changedAt > Number(req.message_ts)) return refuse(`이 보고서가 올라온 뒤에 배포 파일이 바뀌었습니다 (\"${pick.last_title}\"). 지금 롤백하면 보고서가 본 변경이 아니라 그 변경이 취소되므로 실행하지 않았습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.`);\n  // 마지막 변경이 이미 되돌리기면 또 되돌리지 않는다 (고장 난 상태로 돌아간다)\n  if (/롤백|되돌|revert/i.test(pick.last_title)) return refuse(`마지막 변경이 이미 되돌리기입니다 (\"${pick.last_title}\"). 또 되돌리면 그 전 상태로 돌아가므로 실행하지 않았습니다.`);\n  if (prev.statusCode !== 200) return refuse(`이전 버전 파일 읽기 실패 (${prev.statusCode}).`);\n  out = Buffer.from(prev.body.content, 'base64').toString('utf8');\n  if (out === src) return refuse('직전 커밋과 내용이 같아 되돌릴 것이 없습니다.');\n  const re = /image: \\S+@sha256:([0-9a-f]{12})/;\n  const img = (src.match(re)?.[1] ?? '') !== (out.match(re)?.[1] ?? '') ? ` (이미지 ${src.match(re)?.[1]} → ${out.match(re)?.[1]})` : ' (이미지는 그대로, 설정 변경 취소)';\n  what = `마지막 변경 취소: \"${pick.last_title}\"${img}`;\n  message = `demo: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\\n\\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\\n되돌아간 상태 ${pick.prev_sha}`;\n}\nreturn [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: 'main' } } }];"
+        "jsCode": "// 배포 저장소의 deployment.yaml 에서 한 줄만 바꾼다. 증설: replicas +1 (최대 4). 롤백: 이미지 digest 를 직전 커밋의 것으로.\nconst req = $('대상 판단').item.json;\nconst MAX_REPLICAS = req.max_replicas;\nconst cur = $('현재 파일').item.json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (cur.statusCode !== 200) return refuse(`배포 저장소 파일 읽기 실패 (${cur.statusCode}).`);\nconst src = Buffer.from(cur.body.content, 'base64').toString('utf8');\nlet out, what, message;\nif (req.op === 'scale') {\n  const m = src.match(/^(\\s*replicas: )(\\d+)\\s*$/m);\n  if (!m) return refuse('replicas 줄을 찾지 못했습니다.');\n  const n = Number(m[2]);\n  if (n >= MAX_REPLICAS) return refuse(`\\`${req.deploy}\\` 는 이미 replicas ${n} 입니다 (최대 ${MAX_REPLICAS}). 더 늘리지 않습니다.`);\n  out = src.replace(m[0], `${m[1]}${n + 1}`);\n  what = `replicas ${n} → ${n + 1}`;\n  message = `${req.namespace}: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;\n} else {\n  // 롤백: 파일을 직전 커밋의 내용으로 되돌린다 (이미지든 설정이든 마지막 변경 하나를 취소). 무엇을 되돌리는지 커밋 제목을 보여 준다.\n  const prev = $json;\n  const pick = $('직전 커밋').item.json;\n  if (!pick.prev_sha) return refuse('이 파일의 이전 커밋이 없어 되돌릴 수 없습니다.');\n  // 롤백은 \"이 파일의 마지막 커밋 취소\" 다. 보고서가 올라온 뒤에 파일이 또 바뀌었으면(증설 승인, 수정 커밋) 취소되는 것은\n  // 보고서가 문제로 본 변경이 아니라 그 뒤의 변경이다. 보고서가 본 상태와 다르면 실행하지 않는다.\n  const changedAt = Date.parse(pick.last_at ?? '') / 1000;\n  if (changedAt && changedAt > Number(req.message_ts)) return refuse(`이 보고서가 올라온 뒤에 배포 파일이 바뀌었습니다 (\"${pick.last_title}\"). 지금 롤백하면 보고서가 본 변경이 아니라 그 변경이 취소되므로 실행하지 않았습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.`);\n  // 마지막 변경이 이미 되돌리기면 또 되돌리지 않는다 (고장 난 상태로 돌아간다)\n  if (/롤백|되돌|revert/i.test(pick.last_title)) return refuse(`마지막 변경이 이미 되돌리기입니다 (\"${pick.last_title}\"). 또 되돌리면 그 전 상태로 돌아가므로 실행하지 않았습니다.`);\n  if (prev.statusCode !== 200) return refuse(`이전 버전 파일 읽기 실패 (${prev.statusCode}).`);\n  out = Buffer.from(prev.body.content, 'base64').toString('utf8');\n  if (out === src) return refuse('직전 커밋과 내용이 같아 되돌릴 것이 없습니다.');\n  const re = /image: \\S+@sha256:([0-9a-f]{12})/;\n  const img = (src.match(re)?.[1] ?? '') !== (out.match(re)?.[1] ?? '') ? ` (이미지 ${src.match(re)?.[1]} → ${out.match(re)?.[1]})` : ' (이미지는 그대로, 설정 변경 취소)';\n  what = `마지막 변경 취소: \"${pick.last_title}\"${img}`;\n  message = `${req.namespace}: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\\n\\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\\n되돌아간 상태 ${pick.prev_sha}`;\n}\nreturn [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: 'main' } } }];"
       }
     },
     {
@@ -636,7 +683,7 @@
       ],
       "parameters": {
         "method": "PUT",
-        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/demo/' + $json.deploy + '/deployment.yaml' }}",
+        "url": "={{ 'https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/' + $json.manifest }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
@@ -872,7 +919,65 @@
         ],
         [
           {
+            "node": "Deployment 조치?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deployment 조치?": {
+      "main": [
+        [
+          {
+            "node": "Deployment 확인",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "답장 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deployment 확인": {
+      "main": [
+        [
+          {
+            "node": "대상 판단",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "대상 판단": {
+      "main": [
+        [
+          {
+            "node": "허용된 대상?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "허용된 대상?": {
+      "main": [
+        [
+          {
             "node": "재시작?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "답장 정리",
             "type": "main",
             "index": 0
           }
@@ -945,25 +1050,14 @@
       "main": [
         [
           {
-            "node": "Deployment 확인",
+            "node": "재시작 판단",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Git 조치?",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Deployment 확인": {
-      "main": [
-        [
-          {
-            "node": "재시작 판단",
+            "node": "현재 파일",
             "type": "main",
             "index": 0
           }
@@ -1012,24 +1106,6 @@
     },
     "재시작 결과": {
       "main": [
-        [
-          {
-            "node": "답장 정리",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Git 조치?": {
-      "main": [
-        [
-          {
-            "node": "현재 파일",
-            "type": "main",
-            "index": 0
-          }
-        ],
         [
           {
             "node": "답장 정리",

@@ -78,7 +78,7 @@ INVESTIGATE_SYSTEM = """\
 - causes: 원인 후보를 가능성 높은 순으로 최대 2개. evidence 는 실제 조회 결과(수치, 시각, 로그 문구) 최대 3개.
   - confidence 는 0~1. 0.9 이상은 서로 다른 근거 둘 이상이 같은 원인을 가리키고 시점도 맞을 때만. 근거가 하나거나 시점만 맞으면 0.6~0.8, 추정이면 0.5 이하. 다른 설명을 배제하지 못했으면 낮추고 data_gaps 에 적습니다.
 - actions: 제안 조치 최대 2개. 확신이 낮거나 조치가 필요 없으면 type "none" 하나만. rollback 은 revision, scale 은 replicas 를 채우고 나머지는 null. reason 은 한 줄.
-  - target 은 `demo/deployment/demo-app` 형식. 이 형식의 restart·rollback·scale 제안에는 Slack 에 승인 버튼이 붙고, operator 가 누르면 실행됩니다. 그래서 눌러도 되는 것만 제안합니다.
+  - target 은 `<네임스페이스>/deployment/<이름>` 형식 (예: `demo/deployment/demo-app`). 조사에서 확인한 실제 Deployment 만 씁니다. 이 형식의 restart·rollback·scale 제안에는 Slack 에 승인 버튼이 붙고, operator 가 누르면 실행됩니다 (그 Deployment 가 조치를 허용해 둔 경우에만). 그래서 눌러도 되는 것만 제안합니다.
   - restart: 메모리 누수·한 파드의 이상처럼 다시 띄우면 풀리는 것 (임시 조치임을 reason 에). rollback: 증상 시작이 배포 시각과 맞을 때만. scale: 트래픽 증가로 자원이 모자랄 때만 (누수나 코드 오류에는 제안하지 않음).
   - 보안 사건, 노드·스토리지·Vault 문제는 자동 조치 대상이 아닙니다. type "none" 으로 두고 사람이 할 일을 reason 에 씁니다.
   - 주입된 장애(`demo_chaos_active`)면 조치는 주입 해제이므로 type "none", reason 에 "/chaos/reset 으로 해제".
@@ -126,7 +126,7 @@ REPORT_SCHEMA = {
                 "required": ["type", "target", "reason", "risk", "replicas", "revision"],
                 "properties": {
                     "type": {"type": "string", "enum": ["restart", "rollback", "scale", "retrain", "none"]},
-                    "target": {"type": "string", "description": "예: demo/deployment/demo-app"},
+                    "target": {"type": "string", "description": "<네임스페이스>/deployment/<이름>. 예: demo/deployment/demo-app"},
                     "reason": {"type": "string"},
                     "risk": {"type": "string", "enum": ["low", "medium", "high"]},
                     "replicas": _NULLABLE_INT,

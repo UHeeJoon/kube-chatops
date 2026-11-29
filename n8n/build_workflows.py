@@ -265,8 +265,9 @@ const more = firing.length > 1
   ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)} ${plain(x.annotations?.summary)}`.trim()).join('\\n')
   : '';
 const meta = `\\n_${a.labels?.namespace ?? ''} · ${a.labels?.severity ?? ''} · ${kst(a.startsAt)} 시작 · 이 스레드에 자동 조사 결과가 달립니다_`;
-// 선 조치: auto_action=quarantine 알림이면 가장 최근에 시작된 대상 파드 하나를 격리한다 (demo 만)
-const target = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && x.labels?.namespace === 'demo')
+// 선 조치: auto_action=quarantine 알림이면 가장 최근에 시작된 대상 파드 하나를 격리한다.
+// 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.
+const target = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && /^[a-z0-9-]{1,63}$/.test(String(x.labels?.namespace ?? '')))
   .sort((x, y) => String(y.startsAt).localeCompare(String(x.startsAt)))[0];
 return [{ json: {
   quarantine: target ? { namespace: target.labels.namespace, pod: target.labels.pod, reason: name } : null,
@@ -287,6 +288,7 @@ const MAX_QUARANTINED = 3;
 const held = $json.statusCode === 200 ? ($json.body?.items ?? []).length : 0;
 if (held >= MAX_QUARANTINED) return [{ json: { ...q, do: false, note: `격리된 파드가 이미 ${held}개라 자동 격리를 멈춤 (상한 ${MAX_QUARANTINED}). 같은 탐지가 새 파드마다 반복되는지 사람이 확인 필요` } }];
 if (res.statusCode === 404) return [{ json: { ...q, do: false, note: '파드가 이미 없음' } }];
+if (res.statusCode === 403) return [{ json: { ...q, do: false, note: `${q.namespace} 는 자동 조치 대상 네임스페이스가 아님 (조치 계정의 RoleBinding 없음)` } }];
 if (res.statusCode !== 200) return [{ json: { ...q, do: false, note: `파드 조회 실패 (${res.statusCode})` } }];
 const labels = res.body.metadata?.labels ?? {};
 if (labels['__QL__'] === 'true') return [{ json: { ...q, do: false, already: true, note: '이미 격리됨' } }];
@@ -395,13 +397,17 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   const security = (req.alert?.alerts ?? []).some(x => x.labels?.category === 'security');
   if (security && acts.length) foot.elements.push({ type: 'mrkdwn', text: '보안 알림의 조사라 조치 제안에 승인 버튼을 붙이지 않았습니다. 원본 로그를 확인한 뒤 필요하면 직접 실행하세요.' });
   for (const a of ((sus.length || security) ? [] : acts)) {
-    const m = /(?:^|\/)(demo-app)$/.exec(String(a.target ?? '').trim());
+    // 대상은 `네임스페이스/deployment/이름`. 이름만 오면 알림의 네임스페이스를 쓴다. 여기서는 형식만 보고,
+    // 조치가 허용된 대상인지는 누른 시점에 WF-03 이 Deployment 의 어노테이션으로 확인한다 (승인 정책도 API 서버에서 다시 막는다).
+    const t = /^(?:([a-z0-9-]{1,63})\/)?(?:deployments?\/)?([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)$/.exec(String(a.target ?? '').trim());
+    const ns = t?.[1] ?? req.alert?.commonLabels?.namespace ?? (req.alert?.alerts ?? [])[0]?.labels?.namespace ?? null;
+    const m = t && /^[a-z0-9-]{1,63}$/.test(String(ns ?? '')) ? `${ns}/${t[2]}` : null;
     if (a.type === 'retrain' && !btns.some(b => b.action_id === 'mlops_retrain')) {
       btns.push({ type: 'button', action_id: 'mlops_retrain', value: 'anomaly-train', text: { type: 'plain_text', text: '재학습 시작' } });
     } else if (m && APPROVE[a.type] && !btns.some(b => b.action_id === `act_${a.type}`)) {
-      btns.push({ type: 'button', action_id: `act_${a.type}`, value: `demo/${m[1]}`, text: { type: 'plain_text', text: APPROVE[a.type][0] },
-        confirm: { title: { type: 'plain_text', text: `${a.type} demo/${m[1]}` }, confirm: { type: 'plain_text', text: '실행' }, deny: { type: 'plain_text', text: '취소' },
-          text: { type: 'mrkdwn', text: `\`demo/${m[1]}\` ${APPROVE[a.type][1]}` } } });
+      btns.push({ type: 'button', action_id: `act_${a.type}`, value: m, text: { type: 'plain_text', text: APPROVE[a.type][0] },
+        confirm: { title: { type: 'plain_text', text: `${a.type} ${m}`.slice(0, 100) }, confirm: { type: 'plain_text', text: '실행' }, deny: { type: 'plain_text', text: '취소' },
+          text: { type: 'mrkdwn', text: `\`${m}\` ${APPROVE[a.type][1]}` } } });
     }
   }
   if (btns.length) blocks.push({ type: 'actions', elements: btns });
@@ -459,7 +465,7 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     http(W, "파드 조회", (440, 700), "GET",
          f"={{{{ '{K8S}/api/v1/namespaces/' + $json.quarantine.namespace + '/pods/' + $json.quarantine.pod }}}}", None, "k8s_actions"),
     http(W, "격리 수 조회", (550, 800), "GET",
-         f"{K8S}/api/v1/namespaces/demo/pods?labelSelector={QUARANTINE_LABEL}%3Dtrue&limit=50", None, "k8s_actions"),
+         f"={{{{ '{K8S}/api/v1/namespaces/' + $('알림 정리').item.json.quarantine.namespace + '/pods?labelSelector={QUARANTINE_LABEL}%3Dtrue&limit=50' }}}}", None, "k8s_actions"),
     code(W, "격리 계획", (660, 700), QUARANTINE_PLAN),
     if_true(W, "격리 필요?", (880, 700), "={{ $json.do }}"),
     http(W, "격리", (1100, 650), "PATCH",
@@ -795,18 +801,20 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
 
 # ---------------- WF-03 actions ----------------
 # Slack 조치 버튼 → operator 확인 → 실행.
-#   sec_delete_pod  격리 파드 삭제 (격리 라벨이 붙은 demo 파드만)
+#   sec_delete_pod  격리 파드 삭제 (격리 라벨이 붙은 파드만)
 #   act_restart     Deployment 재시작 (파드 템플릿에 restartedAt 어노테이션. Argo CD 가 관리하지 않는 필드라 되돌려지지 않는다)
 #   act_scale       replicas +1  ┐ Argo CD 가 selfHeal 이라 클러스터를 직접 바꾸면 되돌려진다
 #   act_rollback    마지막 변경 취소 ┘ → 배포 저장소에 커밋한다 (검사 → release → Argo CD)
-# 안전장치: operator 만, 대상은 허용 목록(DEPLOYS)만, 1시간 넘은 보고서의 버튼은 거절, 재시작은 5분에 한 번, 증설은 최대 4,
+# 대상은 코드에 적지 않는다. 네임스페이스는 조치 계정의 RoleBinding 으로, Deployment 는 어노테이션으로 스스로 선언한다:
+#   kube-chatops.io/actions: "restart,scale,rollback"   허용할 조치
+#   kube-chatops.io/manifest: "demo/demo-app/deployment.yaml"   증설·롤백이 고치는 파일 (배포 저장소 기준 경로)
+#   kube-chatops.io/max-replicas: "4"   증설 상한 (없으면 4)
+# 안전장치: operator 만, 대상은 허용을 선언한 Deployment 만, 1시간 넘은 보고서의 버튼은 거절, 재시작은 5분에 한 번, 증설은 최대 4,
 #   롤백은 마지막 변경이 이미 되돌리기면 거절.
 # 버튼 값(대상)을 바꿔 보내도 여기서 다시 검사하므로 다른 것을 건드릴 수 없다. 모델이 쓴 문장은 실행에 쓰이지 않는다.
 W = WF["actions"]
-DEPLOY_FILE = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/demo/__D__/deployment.yaml"
-DEPLOY_COMMITS = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/commits?sha=main&per_page=2&path=demo/__D__/deployment.yaml"
+DEPLOY_REPO_API = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy"
 ACT_REQ = """
-const DEPLOYS = ['demo-app'];
 const MAX_AGE_MIN = 60;
 const ev = $json;
 const id = ev.action?.id ?? '';
@@ -814,8 +822,7 @@ const [namespace, name] = String(ev.action?.value ?? '').split('/');
 let op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';
 if (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;
-else if (op === 'delete_pod' && (namespace !== 'demo' || !/^[a-z0-9.-]{1,253}$/.test(name ?? ''))) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }
-else if (op !== 'delete_pod' && (namespace !== 'demo' || !DEPLOYS.includes(name))) { op = 'deny'; note = `조치할 수 없는 대상입니다 (허용: ${DEPLOYS.map(d => 'demo/' + d).join(', ')}).`; }
+else if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }
 // 오래된 보고서의 버튼은 받지 않는다. 그 사이 상태가 바뀌었을 수 있다 (이미 되돌린 뒤 롤백을 또 누르면 되돌림이 취소된다).
 else if (op !== 'delete_pod' && !(Date.now() / 1000 - Number(ev.message_ts) < MAX_AGE_MIN * 60)) { op = 'deny'; note = `이 보고서는 ${MAX_AGE_MIN}분이 넘었습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.`; }
 return [{ json: { ...ev, op, namespace, pod: op === 'delete_pod' ? name : null, deploy: op !== 'delete_pod' && op !== 'deny' && op !== 'unknown' ? name : null, note } }];
@@ -835,11 +842,32 @@ const ok = $json.statusCode === 200 || $json.statusCode === 202;
 return [{ json: { ...req, note: ok ? `:wastebasket: 격리 파드 \`${req.pod}\` 를 삭제했습니다 (<@${req.user_id}>).` : `삭제 실패 (${$json.statusCode}).`,
   result: ok ? 'deleted' : 'delete_failed', done: ok ? `격리 파드 \`${req.pod}\` 삭제` : null } }];
 """
-RESTART_PLAN = r"""
-// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).
+ACT_TARGET = r"""
+// 이 Deployment 가 이 조치를 허용했는지 본다. 허용은 Deployment 가 어노테이션으로 선언한다 (코드에 대상 목록이 없다).
+// 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.
 const req = $('요청 정리').item.json;
 const res = $json;
-if (res.statusCode !== 200) return [{ json: { ...req, ok: false, result: 'refused', note: `Deployment 조회 실패 (${res.statusCode}).` } }];
+const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
+const tgt = `\`${req.namespace}/${req.deploy}\``;
+if (res.statusCode === 403) return refuse(`\`${req.namespace}\` 는 조치 대상 네임스페이스가 아닙니다 (조치 계정의 RoleBinding 이 없음).`);
+if (res.statusCode === 404) return refuse(`${tgt} Deployment 가 없습니다.`);
+if (res.statusCode !== 200) return refuse(`Deployment 조회 실패 (${res.statusCode}).`);
+const ann = res.body.metadata?.annotations ?? {};
+const allowed = String(ann['kube-chatops.io/actions'] ?? '').split(',').map(x => x.trim()).filter(Boolean);
+if (!allowed.includes(req.op)) return refuse(`${tgt} 는 \`${req.op}\` 조치를 허용하지 않았습니다 (허용: ${allowed.join(', ') || '없음'}). 허용하려면 Deployment 에 어노테이션 \`kube-chatops.io/actions\` 를 넣습니다.`);
+let manifest = null, max = 4;
+if (req.op !== 'restart') {
+  manifest = String(ann['kube-chatops.io/manifest'] ?? '');
+  if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*\.ya?ml$/.test(manifest) || manifest.includes('..')) return refuse(`${tgt} 에 배포 파일 경로가 없거나 올바르지 않습니다 (어노테이션 \`kube-chatops.io/manifest\`).`);
+  const n = Number(ann['kube-chatops.io/max-replicas'] ?? 4);
+  max = Number.isInteger(n) && n >= 1 && n <= 50 ? n : 4;
+}
+return [{ json: { ...req, ok: true, manifest, max_replicas: max } }];
+"""
+RESTART_PLAN = r"""
+// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).
+const req = $('대상 판단').item.json;
+const res = $('Deployment 확인').item.json;
 const last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernetes.io/restartedAt'];
 const ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;
 if (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\`${req.deploy}\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];
@@ -856,8 +884,8 @@ return [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok 
 """
 GIT_EDIT = r"""
 // 배포 저장소의 deployment.yaml 에서 한 줄만 바꾼다. 증설: replicas +1 (최대 4). 롤백: 이미지 digest 를 직전 커밋의 것으로.
-const MAX_REPLICAS = 4;
-const req = $('요청 정리').item.json;
+const req = $('대상 판단').item.json;
+const MAX_REPLICAS = req.max_replicas;
 const cur = $('현재 파일').item.json;
 const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
 if (cur.statusCode !== 200) return refuse(`배포 저장소 파일 읽기 실패 (${cur.statusCode}).`);
@@ -870,7 +898,7 @@ if (req.op === 'scale') {
   if (n >= MAX_REPLICAS) return refuse(`\`${req.deploy}\` 는 이미 replicas ${n} 입니다 (최대 ${MAX_REPLICAS}). 더 늘리지 않습니다.`);
   out = src.replace(m[0], `${m[1]}${n + 1}`);
   what = `replicas ${n} → ${n + 1}`;
-  message = `demo: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;
+  message = `${req.namespace}: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;
 } else {
   // 롤백: 파일을 직전 커밋의 내용으로 되돌린다 (이미지든 설정이든 마지막 변경 하나를 취소). 무엇을 되돌리는지 커밋 제목을 보여 준다.
   const prev = $json;
@@ -888,13 +916,13 @@ if (req.op === 'scale') {
   const re = /image: \S+@sha256:([0-9a-f]{12})/;
   const img = (src.match(re)?.[1] ?? '') !== (out.match(re)?.[1] ?? '') ? ` (이미지 ${src.match(re)?.[1]} → ${out.match(re)?.[1]})` : ' (이미지는 그대로, 설정 변경 취소)';
   what = `마지막 변경 취소: "${pick.last_title}"${img}`;
-  message = `demo: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\n\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\n되돌아간 상태 ${pick.prev_sha}`;
+  message = `${req.namespace}: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\n\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\n되돌아간 상태 ${pick.prev_sha}`;
 }
 return [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: 'main' } } }];
 """
 PREV_REF = r"""
 // 이 파일을 바꾼 최근 커밋 2개 중 두 번째(직전 상태)를 고른다.
-const req = $('요청 정리').item.json;
+const req = $('대상 판단').item.json;
 const list = Array.isArray($json.body) ? $json.body : [];
 return [{ json: { ...req, prev_sha: list[1]?.sha ?? null, last_sha: String(list[0]?.sha ?? '').slice(0, 7),
   last_at: list[0]?.commit?.committer?.date ?? null,
@@ -932,7 +960,8 @@ AUDIT_03 = """
 return [{ json: { ...$('답장 정리').item.json.audit, slack_status: $('답장').item.json.statusCode, execution_id: $execution.id } }];
 """
 _DEPLOY_API = f"={{{{ '{K8S}/apis/apps/v1/namespaces/' + $json.namespace + '/deployments/' + $json.deploy }}}}"
-_FILE = lambda ref: "={{ '" + DEPLOY_FILE.replace("__D__", "' + $json.deploy + '") + "?ref=' + " + ref + " }}"  # noqa: E731
+_T = "$('대상 판단').item.json"
+_FILE = lambda ref: "={{ '" + DEPLOY_REPO_API + "/contents/' + " + _T + ".manifest + '?ref=' + " + ref + " }}"  # noqa: E731
 actions = workflow(W, "WF-03 actions (승인 조치)", [
     node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 300), {"inputSource": "passthrough"}),
     code(W, "요청 정리", (220, 300), ACT_REQ),
@@ -945,25 +974,27 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
          f"={{{{ '{K8S}/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}}}", None, "k8s_actions"),
     code(W, "삭제 결과", (1540, 100), ACT_DONE),
     # 재시작
-    if_true(W, "재시작?", (660, 500), "={{ $json.op === 'restart' }}"),
-    http(W, "Deployment 확인", (880, 440), "GET", _DEPLOY_API, None, "k8s_actions"),
+    if_true(W, "Deployment 조치?", (660, 500), "={{ ['restart', 'scale', 'rollback'].includes($json.op) }}"),
+    http(W, "Deployment 확인", (880, 500), "GET", _DEPLOY_API, None, "k8s_actions"),
+    code(W, "대상 판단", (880, 600), ACT_TARGET),
+    if_true(W, "허용된 대상?", (880, 700), "={{ $json.ok }}"),
+    if_true(W, "재시작?", (1100, 500), "={{ $json.op === 'restart' }}"),
     code(W, "재시작 판단", (1100, 440), RESTART_PLAN),
     if_true(W, "재시작 가능?", (1320, 440), "={{ $json.ok }}"),
     http(W, "재시작", (1540, 380), "PATCH", _DEPLOY_API, "={{ JSON.stringify($json.patch) }}", "k8s_actions",
          headers={"Content-Type": "application/merge-patch+json"}),
     code(W, "재시작 결과", (1760, 380), RESTART_DONE),
     # 증설·롤백 (배포 저장소 커밋)
-    if_true(W, "Git 조치?", (880, 700), "={{ ['scale', 'rollback'].includes($json.op) }}"),
     http(W, "현재 파일", (1100, 700), "GET", _FILE("'main'"), None, "github", headers=GH),
-    if_true(W, "롤백?", (1320, 700), "={{ $('요청 정리').item.json.op === 'rollback' }}"),
+    if_true(W, "롤백?", (1320, 700), "={{ $('대상 판단').item.json.op === 'rollback' }}"),
     http(W, "최근 커밋", (1540, 620), "GET",
-         "={{ '" + DEPLOY_COMMITS.replace("__D__", "' + $('요청 정리').item.json.deploy + '") + "' }}", None, "github", headers=GH),
+         "={{ '" + DEPLOY_REPO_API + "/commits?sha=main&per_page=2&path=' + encodeURIComponent(" + _T + ".manifest) }}", None, "github", headers=GH),
     code(W, "직전 커밋", (1760, 620), PREV_REF),
     http(W, "이전 파일", (1980, 620), "GET", _FILE("($json.prev_sha ?? 'main')"), None, "github", headers=GH),
     code(W, "파일 고치기", (2200, 700), GIT_EDIT),
     if_true(W, "커밋할 것?", (2420, 700), "={{ $json.ok }}"),
     http(W, "커밋", (2640, 640), "PUT",
-         "={{ '" + DEPLOY_FILE.replace("__D__", "' + $json.deploy + '") + "' }}", "={{ JSON.stringify($json.put) }}", "github", headers=GH),
+         "={{ '" + DEPLOY_REPO_API + "/contents/' + $json.manifest }}", "={{ JSON.stringify($json.put) }}", "github", headers=GH),
     code(W, "커밋 결과", (2860, 640), GIT_DONE),
     code(W, "답장 정리", (3080, 300), ACT_REPLY),
     http(W, "답장", (3300, 300), "POST", f"{GATEWAY}/slack/post", POST_SLACK, "gateway"),
@@ -973,13 +1004,14 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     call_audit(W, "감사 (WF-99)", (4180, 300)),
 ], links(
     ("WF-01 에서 호출", "요청 정리"), ("요청 정리", "격리 파드 삭제?"),
-    ("격리 파드 삭제?", "파드 확인", 0), ("격리 파드 삭제?", "재시작?", 1),
+    ("격리 파드 삭제?", "파드 확인", 0), ("격리 파드 삭제?", "Deployment 조치?", 1),
+    ("Deployment 조치?", "Deployment 확인", 0), ("Deployment 조치?", "답장 정리", 1),
+    ("Deployment 확인", "대상 판단"), ("대상 판단", "허용된 대상?"), ("허용된 대상?", "재시작?", 0), ("허용된 대상?", "답장 정리", 1),
     ("파드 확인", "확인"), ("확인", "격리된 파드?"), ("격리된 파드?", "삭제", 0), ("격리된 파드?", "답장 정리", 1),
     ("삭제", "삭제 결과"), ("삭제 결과", "답장 정리"),
-    ("재시작?", "Deployment 확인", 0), ("재시작?", "Git 조치?", 1),
-    ("Deployment 확인", "재시작 판단"), ("재시작 판단", "재시작 가능?"), ("재시작 가능?", "재시작", 0), ("재시작 가능?", "답장 정리", 1),
+    ("재시작?", "재시작 판단", 0), ("재시작?", "현재 파일", 1),
+    ("재시작 판단", "재시작 가능?"), ("재시작 가능?", "재시작", 0), ("재시작 가능?", "답장 정리", 1),
     ("재시작", "재시작 결과"), ("재시작 결과", "답장 정리"),
-    ("Git 조치?", "현재 파일", 0), ("Git 조치?", "답장 정리", 1),
     ("현재 파일", "롤백?"), ("롤백?", "최근 커밋", 0), ("롤백?", "파일 고치기", 1),
     ("최근 커밋", "직전 커밋"), ("직전 커밋", "이전 파일"), ("이전 파일", "파일 고치기"),
     ("파일 고치기", "커밋할 것?"), ("커밋할 것?", "커밋", 0), ("커밋할 것?", "답장 정리", 1),
