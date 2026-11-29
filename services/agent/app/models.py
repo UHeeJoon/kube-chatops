@@ -56,3 +56,17 @@ def thread_context(values: dict | None, limit: int = 500) -> str | None:
     kind = "조사 보고" if report else "질문 답"
     clip = lambda t: " ".join(str(t or "").split())[:limit]  # noqa: E731
     return f"앞의 요청: {clip(values.get('question'))}\n앞의 응답 ({kind}): {clip(last)}"
+
+
+def job_priority(alert: dict | None) -> int:
+    """대기열 우선순위 (작을수록 먼저). 보안 알림 0, 그 밖의 알림 1, 사람이 Slack 에서 한 요청 2.
+
+    알림은 지금 일어나는 일이고 보안 알림은 늦으면 피해가 커진다. 사람의 질문은 몇 초 늦어도 된다.
+    """
+    if not alert:
+        return 2
+    try:
+        labels = [a.get("labels") or {} for a in alert.get("alerts") or []]
+    except AttributeError:
+        return 1
+    return 0 if any(x.get("category") == "security" for x in labels) else 1

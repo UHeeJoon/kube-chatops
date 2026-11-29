@@ -332,7 +332,8 @@ return [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: 
 """
 REPORT = r"""
 // agent 결과 → Slack 메시지 (mrkdwn). 보고서는 상태 한 줄 + 영향/원인/조치/미확인 목록, 질문 답은 그대로.
-const req = $('조사 요청').item.json;
+// 입력은 두 곳에서 온다: 에이전트가 보낸 결과('결과 받음'), 대기열에 넣지 못한 경우('접수 실패'). 둘 다 { req, ts, statusCode, body } 모양이다.
+const req = $json.req;
 const res = $json;
 const secs = Math.round((Date.now() - req.started_at) / 1000);
 const clip = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
@@ -421,7 +422,7 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
 } else {
   result = 'error'; text = `:warning: 조사에 실패했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 후 다시 시도해 주세요.`;
 }
-return [{ json: { channel: req.channel_id, ts: $('조사 중 표시').item.json.body?.ts, text, blocks: blocks.length ? blocks : null,
+return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null,
   audit: { flow: 'wf-02-investigate', result, source: req.source, user_id: req.user_id, role: req.role,
     channel_id: req.channel_id, thread_id: req.thread_id, seconds: secs, agent_status: res.statusCode,
     mode: req.mode, cost_usd: cost, tool_calls: res.body?.tool_calls ?? 0, stopped_by: res.body?.stopped_by ?? null,
@@ -430,6 +431,21 @@ return [{ json: { channel: req.channel_id, ts: $('조사 중 표시').item.json.
     incident_id: res.body?.incident?.incident_id ?? null, injection_suspected: sus.length,
     alert: req.alert?.alerts?.[0]?.labels?.alertname ?? null,
     alert_pod: req.alert?.alerts?.[0]?.labels?.pod ?? req.alert?.alerts?.[0]?.labels?.source_workload ?? null } } }];
+"""
+# 조사는 에이전트의 대기열에 넣고 바로 끝낸다 (전에는 조사가 끝날 때까지 최대 240초 연결을 붙잡고 기다렸다).
+# 결과는 에이전트가 '조사 결과' webhook 으로 보낸다. 어느 Slack 글을 고칠지는 context 에 맡겼다가 그대로 돌려받는다.
+ENQUEUE = ("={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, "
+           "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `wf02-${$execution.id}`, "
+           "context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}")
+ENQUEUE_FAILED = """
+// 대기열에 넣지 못했다 (예산 소진 429, 에이전트 응답 없음). 결과가 올 일이 없으므로 여기서 바로 알린다.
+return [{ json: { req: $('조사 요청').item.json, ts: $('조사 중 표시').item.json.body?.ts ?? null, statusCode: $json.statusCode, body: $json.body } }];
+"""
+JOB_RESULT = """
+// 에이전트가 보낸 조사 결과. context 는 '조사 접수' 때 맡긴 값이다.
+const b = $json.body ?? {};
+if (!b.context?.req?.channel_id) throw new Error(`조사 결과에 context 가 없습니다 (job ${b.job_id})`);
+return [{ json: { req: b.context.req, ts: b.context.ts, statusCode: b.status_code, body: b.result ?? {}, job_id: b.job_id, attempts: b.attempts ?? 1 } }];
 """
 AUDIT_INV = """
 return [{ json: { ...$('보고서 만들기').item.json.audit, slack_status: $json.statusCode, execution_id: $execution.id } }];
@@ -456,10 +472,12 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     http(W, "조사 중 표시", (1100, 200), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.mode === 'answer' ? ':hourglass_flowing_sand: 확인하고 있습니다.' : ':mag: 조사하고 있습니다. 보통 30~60초 걸립니다.' }) }}",
          "gateway"),
-    http(W, "조사", (1320, 200), "POST", f"{AGENT}/investigate",
-         "={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode }) }}",
-         "agent", timeout_ms=240000),
-    code(W, "보고서 만들기", (1540, 200), REPORT),
+    http(W, "조사 접수", (1320, 200), "POST", f"{AGENT}/jobs", ENQUEUE, "agent"),
+    if_true(W, "접수됨?", (1540, 200), "={{ $json.statusCode === 202 }}"),
+    code(W, "접수 실패", (1540, 400), ENQUEUE_FAILED),
+    webhook(W, "조사 결과", (1320, 0), "job-result", "agent"),
+    code(W, "결과 받음", (1540, 0), JOB_RESULT),
+    code(W, "보고서 만들기", (1760, 200), REPORT),
     http(W, "결과 올리기", (1760, 200), "POST", f"{GATEWAY}/slack/update",
          "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}", "gateway"),
     code(W, "감사 기록", (1980, 200), AUDIT_INV),
@@ -471,7 +489,8 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     ("파드 조회", "격리 수 조회"), ("격리 수 조회", "격리 계획"), ("격리 계획", "격리 필요?"), ("격리 필요?", "격리", 0), ("격리 필요?", "격리 반영", 1),
     ("격리", "격리 반영"), ("격리 반영", "알림 글 올리기"),
     ("알림 글 올리기", "알림 스레드"), ("알림 스레드", "조사 요청"),
-    ("조사 요청", "조사 중 표시"), ("조사 중 표시", "조사"), ("조사", "보고서 만들기"), ("보고서 만들기", "결과 올리기"),
+    ("조사 요청", "조사 중 표시"), ("조사 중 표시", "조사 접수"), ("조사 접수", "접수됨?"), ("접수됨?", "접수 실패", 1), ("접수 실패", "보고서 만들기"),
+    ("조사 결과", "결과 받음"), ("결과 받음", "보고서 만들기"), ("보고서 만들기", "결과 올리기"),
     ("결과 올리기", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
 ))
 

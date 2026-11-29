@@ -1,7 +1,9 @@
 """agent — LangGraph 조사 에이전트 HTTP API (n8n 이 호출).
 
 POST /route        {text}                               → {intent, target, reply, usage}
-POST /investigate  {thread_id, question, alert?}        → {thread_id, report, usage, stopped_by}
+POST /investigate  {thread_id, question, alert?}        → {thread_id, report, usage, stopped_by}  (끝날 때까지 기다린다. 평가 스크립트용)
+POST /jobs         {thread_id, question, alert?, context?, key?} → 202 {job_id, ahead}  (대기열에 넣는다. 결과는 n8n webhook 으로 간다)
+GET  /jobs/{id}                                         → 작업 상태와 결과
 GET  /incidents    ?limit=                              → 최근 사건 목록 (조사 보고서를 사건 단위로 묶은 기록)
 GET  /incidents/{id}                                    → 사건 하나 (보고 전부 + 마크다운)
 GET  /healthz      인증 없음
@@ -35,8 +37,9 @@ from pydantic import BaseModel, Field  # noqa: E402
 from . import graph as g  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
+from .jobs import Jobs  # noqa: E402
 from .incidents import Incidents, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
-from .models import alert_name, thread_context  # noqa: E402
+from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .safety import clean_text  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
@@ -46,6 +49,7 @@ log = logging.getLogger("agent")
 REQUESTS = Counter("agent_requests_total", "API 요청 수", ["api", "status"])
 DURATION = Histogram("agent_request_duration_seconds", "API 처리 시간", ["api"], buckets=(1, 2.5, 5, 10, 20, 40, 60, 120, 180, 300))
 STOPS = Counter("agent_investigation_stops_total", "조사 종료 이유", ["reason"])
+REQUESTS.labels("jobs", "202")
 for _api in ("route", "investigate"):  # 0 으로 미리 생성 (budget.py 주석 참고)
     DURATION.labels(_api)
     for _status in ("200", "401", "429", "500"):
@@ -59,6 +63,11 @@ class InvestigateIn(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     alert: dict[str, Any] | None = None
     mode: Literal["investigate", "answer"] = Field("investigate", description="answer: 단순 조회. 짧은 답, 보고서 없음")
+
+
+class JobIn(InvestigateIn):
+    context: dict[str, Any] | None = Field(default=None, description="결과와 함께 그대로 돌려받을 값 (어느 Slack 글을 고칠지 등)")
+    key: str | None = Field(default=None, max_length=200, description="같은 key 로 다시 넣으면 처음 작업을 돌려준다 (넣는 쪽의 재시도 대비)")
 
 
 class RouteIn(BaseModel):
@@ -83,9 +92,14 @@ async def lifespan(app: FastAPI):
     app.state.graph = g.build(saver)
     app.state.sem = asyncio.Semaphore(settings.max_concurrent)
     app.state.thread_locks = weakref.WeakValueDictionary()  # thread_id → Lock. 쓰는 요청이 없으면 사라진다
+    jobs = Jobs(pool, stale_seconds=settings.job_stale_seconds, max_attempts=settings.job_max_attempts)
+    await jobs.setup()
+    app.state.jobs = jobs
+    jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
+    await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
     await pool.close()
     if _provider:
         _provider.shutdown()
@@ -104,9 +118,13 @@ def require_token(request: Request) -> None:
 
 
 async def check_budget(request: Request) -> None:
-    spent = await request.app.state.ledger.spent_today()
+    await _check_budget(request.app.state, request.url.path.strip("/"))
+
+
+async def _check_budget(state: Any, api: str) -> None:
+    spent = await state.ledger.spent_today()
     if spent >= settings.daily_budget_usd:
-        REQUESTS.labels(request.url.path.strip("/"), "429").inc()
+        REQUESTS.labels(api, "429").inc()
         raise HTTPException(429, f"오늘 LLM 예산(${settings.daily_budget_usd:.2f})을 다 썼습니다. 사용: ${spent:.2f}")
 
 
@@ -137,8 +155,48 @@ async def route(body: RouteIn, request: Request) -> dict:
 
 @app.post("/investigate", dependencies=[Depends(require_token), Depends(check_budget)])
 async def investigate(body: InvestigateIn, request: Request) -> dict:
+    return await _investigate(request.app.state, body)
+
+
+@app.post("/jobs", status_code=202, dependencies=[Depends(require_token), Depends(check_budget)])
+async def jobs_enqueue(body: JobIn, request: Request) -> dict:
+    req = body.model_dump(include={"thread_id", "question", "alert", "mode"})
+    out = await request.app.state.jobs.enqueue(thread_id=body.thread_id, priority=job_priority(body.alert), request=req, context=body.context, key=body.key)
+    REQUESTS.labels("jobs", "202").inc()
+    return out
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(require_token)])
+async def jobs_get(job_id: int, request: Request) -> dict:
+    job = await request.app.state.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, f"작업 #{job_id} 이 없습니다")
+    return job
+
+
+async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """워커가 부른다. /investigate 와 같은 일을 하고 (HTTP 상태, 본문) 으로 돌려준다."""
+    try:
+        return 200, await _investigate(state, InvestigateIn(**req))
+    except HTTPException as e:  # 예산 소진(429) 은 실패가 아니라 결과다 (횟수는 _check_budget 이 셌다)
+        return e.status_code, {"error": str(e.detail)}
+    except Exception:
+        REQUESTS.labels("investigate", "500").inc()
+        raise
+
+
+async def _deliver_result(body: dict[str, Any]) -> bool:
+    if not settings.job_callback_url:
+        return True
+    async with httpx2.AsyncClient(timeout=8) as client:
+        r = await client.post(settings.job_callback_url, json=body, headers={"Authorization": EXPECTED.decode()})
+    if r.status_code >= 300:
+        log.warning("결과 전달 거절 job=%s status=%s", body["job_id"], r.status_code)
+    return r.status_code < 300
+
+
+async def _investigate(state: Any, body: InvestigateIn) -> dict:
     usage = Usage()
-    state = request.app.state
     # 같은 스레드의 조사는 한 번에 하나만. 조사 중인 스레드에 질문이 오면 진행 중 대화(도구 호출로 끝난 상태) 위에
     # 새 메시지가 붙어 API 가 거절하거나 대화가 섞인다. 뒤에 온 요청은 앞의 것이 끝난 뒤 그 결과를 이어받아 시작한다.
     # 같은 알림이 같은 대상에 대해 금방 다시 오면 (해소됐다 다시 울림, 그룹에 같은 파드가 다시 들어옴) 새로 조사하지 않는다.
@@ -163,7 +221,7 @@ async def investigate(body: InvestigateIn, request: Request) -> dict:
         lock = state.thread_locks[body.thread_id] = asyncio.Lock()
     async with lock, state.sem:
         # 기다리는 동안 다른 요청이 예산을 다 썼을 수 있다. 실행 직전에 다시 본다 (들어올 때의 검사는 대기열 앞에서 한 것)
-        await check_budget(request)
+        await _check_budget(state, "investigate")
         with DURATION.labels("investigate").time():
             async with Toolbox() as toolbox:
                 ctx = g.Ctx(toolbox=toolbox, ledger=state.ledger, usage=usage)

@@ -53,9 +53,20 @@ const rep = codeOf(inv, '보고서 만들기');
 const body = { statusCode: 200, body: { report: { status: 'warning', headline: 'h', actions: [{ type: 'restart', target: 'demo/deployment/demo-app', reason: 'r', risk: 'low' }] }, usage: {}, injection_suspected: [] } };
 const reqOf = category => ({ started_at: Date.now(), channel_id: 'C', thread_id: 'T', alert: { alerts: [{ labels: { alertname: 'A', ...(category ? { category } : {}) } }] } });
 const hasButtons = out => JSON.stringify(out).includes('act_restart');
-assert(hasButtons(run(rep, body, { '조사 요청': reqOf(null), '조사 중 표시': { body: { ts: '1' } } })), '일반 알림: 재시작 버튼이 붙는다');
-assert(!hasButtons(run(rep, body, { '조사 요청': reqOf('security'), '조사 중 표시': { body: { ts: '1' } } })), '보안 알림: 버튼이 붙지 않는다');
+assert(hasButtons(run(rep, { ...body, req: reqOf(null), ts: '1' })), '일반 알림: 재시작 버튼이 붙는다');
+assert(!hasButtons(run(rep, { ...body, req: reqOf('security'), ts: '1' })), '보안 알림: 버튼이 붙지 않는다');
 const sus = JSON.parse(JSON.stringify(body)); sus.body.injection_suspected = ['loki__waf_blocks'];
-assert(!hasButtons(run(rep, sus, { '조사 요청': reqOf(null), '조사 중 표시': { body: { ts: '1' } } })), '지시문 의심: 버튼이 붙지 않는다');
+assert(!hasButtons(run(rep, { ...sus, req: reqOf(null), ts: '1' })), '지시문 의심: 버튼이 붙지 않는다');
 const repeat = { statusCode: 200, body: { answer: '5분 전에 같은 알림을 조사했습니다', stopped_by: 'repeat', usage: {}, incident: { incident_id: 7, report_no: null } } };
-assert(!/한도 도달/.test(JSON.stringify(run(rep, repeat, { '조사 요청': reqOf(null), '조사 중 표시': { body: { ts: '1' } } }))), '반복 알림 답에는 "한도 도달" 이 붙지 않는다');
+assert(!/한도 도달/.test(JSON.stringify(run(rep, { ...repeat, req: reqOf(null), ts: '1' }))), '반복 알림 답에는 "한도 도달" 이 붙지 않는다');
+
+// 대기열: 결과 webhook 의 본문을 보고서 입력으로 바꾼다
+const got = run(codeOf(inv, '결과 받음'), { body: { job_id: 5, status_code: 200, result: { answer: 'a', usage: {} }, context: { req: reqOf(null), ts: '9' }, attempts: 2 } })[0].json;
+assert(got.ts === '9' && got.statusCode === 200 && got.req.channel_id === 'C' && got.attempts === 2, '결과 받음: context 를 풀어 보고서 입력으로');
+const viaJob = run(rep, got)[0].json;
+assert(viaJob.ts === '9' && viaJob.channel === 'C' && /a/.test(viaJob.text), '결과 받음 → 보고서: 맡겨 둔 Slack 글을 고친다');
+const failed = run(codeOf(inv, '접수 실패'), { statusCode: 429, body: {} }, { '조사 요청': reqOf(null), '조사 중 표시': { body: { ts: '3' } } })[0].json;
+assert(/예산/.test(run(rep, failed)[0].json.text) && failed.ts === '3', '접수 실패(429): 바로 예산 안내');
+let threw = false; try { run(codeOf(inv, '결과 받음'), { body: { job_id: 6 } }); } catch { threw = true; }
+assert(threw, '결과 받음: context 없는 본문은 거절');
+assert(inv.connections['접수됨?'].main[0].length === 0 && inv.connections['접수됨?'].main[1][0].node === '접수 실패', '접수되면 여기서 끝나고, 실패만 보고로 간다');

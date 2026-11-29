@@ -48,3 +48,12 @@ def test_thread_context_carries_the_last_question_and_answer():
     got = thread_context({"messages": [{}], "question": "왜 느려?", "answer": None, "report": {"headline": "DB 지연"}})
     assert "조사 보고" in got and "DB 지연" in got
     assert len(thread_context({"messages": [{}], "question": "q", "answer": "가" * 5000}).split("\n")[1]) < 560
+
+
+def test_job_priority_puts_security_alerts_first_and_people_last():
+    from app.models import job_priority
+
+    assert job_priority({"alerts": [{"labels": {"alertname": "DemoWebshellBlocked", "category": "security"}}]}) == 0
+    assert job_priority({"alerts": [{"labels": {"alertname": "DemoHighLatency"}}]}) == 1
+    assert job_priority({"alerts": []}) == 1
+    assert job_priority(None) == 2

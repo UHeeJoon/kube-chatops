@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     daily_budget_usd: float = 5.0
     budget_timezone: str = "Asia/Seoul"
     max_concurrent: int = 2
+    # 작업 대기열 (jobs.py). 결과를 보낼 n8n webhook. 비어 있으면 보내지 않는다 (GET /jobs/{id} 로만 읽는다)
+    job_callback_url: str = ""
+    job_stale_seconds: int = 60  # 처리 중 표시가 이만큼 끊기면 다른 워커가 다시 가져간다
+    job_max_attempts: int = 2
     repeat_alert_minutes: int = 20  # 같은 알림·같은 대상을 이 시간 안에 조사했으면 다시 조사하지 않고 앞의 결과를 알려 준다 (0 이면 끔)
     # 질문 모드(단순 조회): 짧은 답, 작은 상한. 모델과 effort 는 스레드의 첫 턴에 정해 끝까지 쓴다 (바꾸면 그 스레드의 대화 캐시가 깨진다)
     answer_max_llm_calls: int = 4
