@@ -362,7 +362,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `wf02-${$execution.id}`, context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}",
+        "jsonBody": "={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}",
         "options": {
           "timeout": 30000,
           "response": {

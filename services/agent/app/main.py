@@ -92,7 +92,8 @@ async def lifespan(app: FastAPI):
     app.state.graph = g.build(saver)
     app.state.sem = asyncio.Semaphore(settings.max_concurrent)
     app.state.thread_locks = weakref.WeakValueDictionary()  # thread_id → Lock. 쓰는 요청이 없으면 사라진다
-    jobs = Jobs(pool, stale_seconds=settings.job_stale_seconds, max_attempts=settings.job_max_attempts, retention_days=settings.job_retention_days)
+    jobs = Jobs(pool, stale_seconds=settings.job_stale_seconds, max_attempts=settings.job_max_attempts, retention_days=settings.job_retention_days,
+                timeout_seconds=settings.job_timeout_seconds, aging_seconds=settings.job_aging_seconds, redeliver_hours=settings.job_redeliver_hours)
     await jobs.setup()
     app.state.jobs = jobs
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)

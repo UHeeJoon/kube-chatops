@@ -7,11 +7,14 @@
 진행 중이던 조사와 줄 서 있던 요청이 모두 사라졌고, 보안 알림과 단순 질문이 들어온 순서대로 섰다.
 
 - 꺼내기: `FOR UPDATE SKIP LOCKED` 로 한 작업은 한 워커만 가져간다. 우선순위(작을수록 먼저) → 들어온 순서.
+  aging_seconds 넘게 기다린 작업은 우선순위와 상관없이 맨 앞으로 온다 (알림이 계속 와도 사람의 요청이 끝없이 밀리지 않게).
+- 시간 제한: 조사 하나가 timeout_seconds 를 넘으면 끊고 실패로 알린다. 전에는 n8n 의 연결 시간 제한(240초)이 이 일을 했다.
 - 스레드 순서: 한 스레드에서는 가장 오래된 미완료 작업만 꺼낼 수 있다. 같은 대화 위에 조사 둘이 동시에 돌지 않는다.
 - 재시도: 처리 중인 워커는 주기적으로 살아 있다는 표시(heartbeat)를 남긴다. 표시가 끊긴 작업(파드가 죽음)은 다른 워커가 다시 가져간다.
   같은 스레드로 다시 조사하므로 앞의 시도가 저장한 대화(체크포인트) 위에서 이어 간다. 시도 횟수를 넘으면 실패로 끝낸다.
 - 정상 종료(배포): 처리 중이던 작업을 대기 상태로 돌려놓아 새 파드가 바로 이어받는다. 이때는 시도 횟수를 쓰지 않는다.
-- 결과 전달: 한 작업의 결과는 한 번만 전달된 것으로 표시한다. n8n 이 내려가 있으면 다시 보낸다.
+- 결과 전달: 한 작업의 결과는 한 번만 전달된 것으로 표시한다. n8n 이 내려가 있으면 다시 보낸다
+  (처음 10분은 15초마다, 그 뒤로는 5분마다, redeliver_hours 까지. 그 뒤에는 포기하고 지표에 남긴다).
 - 정리: 끝난 지 retention_days 가 지난 작업 행은 한 시간에 한 번 지운다. 대기 중이거나 처리 중인 작업은 지우지 않는다.
   (결과와 보고서는 사건 기록과 감사 로그에 따로 남는다. 이 테이블은 전달이 끝나면 다시 읽지 않는다.)
 
@@ -39,6 +42,7 @@ OLDEST = Gauge("agent_job_oldest_queued_seconds", "가장 오래 기다린 작�
 WAIT = Histogram("agent_job_wait_seconds", "작업이 들어와서 처리를 시작하기까지", ["priority"], buckets=(0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600))
 OUTCOME = Counter("agent_job_outcomes_total", "작업 처리 결과. done | failed(시도 한도) | retried(끊긴 작업을 다시 가져감) | requeued(종료하며 돌려놓음)", ["outcome"])
 DELIVERY_FAILURES = Counter("agent_job_delivery_failures_total", "결과 전달 실패 (다시 보낸다)")
+ABANDONED = Gauge("agent_job_results_abandoned", "재전송 기간이 지나도록 전달하지 못한 결과 수 (보관 기간 안)")
 PURGED = Counter("agent_jobs_purged_total", "보관 기간이 지나 지운 작업 행")
 for _s in ("queued", "running", "undelivered"):
     DEPTH.labels(_s)
@@ -64,9 +68,11 @@ SCHEMA = (
       status_code int,
       result jsonb,
       delivered_at timestamptz,
-      delivery_attempts int not null default 0
+      delivery_attempts int not null default 0,
+      delivery_tried_at timestamptz
     )
     """,
+    "alter table agent_jobs add column if not exists delivery_tried_at timestamptz",
     "create index if not exists agent_jobs_open on agent_jobs (priority, id) where status in ('queued', 'running')",
     "create index if not exists agent_jobs_undelivered on agent_jobs (id) where delivered_at is null and status in ('done', 'failed')",
 )
@@ -77,7 +83,7 @@ where id = (
   select j.id from agent_jobs j
   where (j.status = 'queued' or (j.status = 'running' and j.heartbeat_at < now() - make_interval(secs => %(stale)s)))
     and not exists (select 1 from agent_jobs o where o.thread_id = j.thread_id and o.status in ('queued', 'running') and o.id < j.id)
-  order by j.priority, j.id
+  order by case when j.created_at < now() - make_interval(secs => %(aging)s) then -1 else j.priority end, j.id
   for update of j skip locked
   limit 1)
 returning id, thread_id, priority, request, context, attempts, extract(epoch from now() - created_at)::float as waited
@@ -95,9 +101,9 @@ def envelope(job: dict[str, Any]) -> dict[str, Any]:
 
 class Jobs:
     def __init__(self, pool: AsyncConnectionPool, *, stale_seconds: int = 60, heartbeat_seconds: int = 10, max_attempts: int = 2,
-                 retention_days: int = 7) -> None:
+                 retention_days: int = 7, timeout_seconds: float = 300, aging_seconds: int = 120, redeliver_hours: int = 24) -> None:
         self.pool = pool
-        self.retention_days = retention_days
+        self.retention_days, self.timeout_seconds, self.aging_seconds, self.redeliver_hours = retention_days, timeout_seconds, aging_seconds, redeliver_hours
         self.stale_seconds, self.heartbeat_seconds, self.max_attempts = stale_seconds, heartbeat_seconds, max_attempts
         self.worker = f"{socket.gethostname()}-{os.getpid()}"
         self.wake = asyncio.Event()
@@ -136,7 +142,7 @@ class Jobs:
 
     async def claim(self) -> dict[str, Any] | None:
         async with self.pool.connection() as conn:
-            return await (await conn.execute(CLAIM, {"worker": self.worker, "stale": self.stale_seconds})).fetchone()
+            return await (await conn.execute(CLAIM, {"worker": self.worker, "stale": self.stale_seconds, "aging": self.aging_seconds})).fetchone()
 
     async def _beat(self, job_id: int) -> None:
         while True:
@@ -173,14 +179,16 @@ class Jobs:
         if not ok:
             DELIVERY_FAILURES.inc()
         async with self.pool.connection() as conn:
-            await conn.execute("update agent_jobs set delivery_attempts = delivery_attempts + 1, delivered_at = case when %s then now() else null end where id = %s",
+            await conn.execute("update agent_jobs set delivery_attempts = delivery_attempts + 1, delivery_tried_at = now(), delivered_at = case when %s then now() else null end where id = %s",
                                (ok, job["id"]))
 
-    async def _redeliver(self, deliver: Deliver, max_delivery_attempts: int = 40) -> None:
+    async def _redeliver(self, deliver: Deliver, fast_attempts: int = 40) -> None:
+        """전달하지 못한 결과를 다시 보낸다. 방금 끝난 것(20초 안)은 워커가 보내는 중일 수 있어 건너뛴다."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "select id, status_code, result, context, attempts from agent_jobs where delivered_at is null and status in ('done', 'failed') "
-                "and delivery_attempts < %s and finished_at between now() - interval '1 hour' and now() - interval '20 seconds' order by id limit 10", (max_delivery_attempts,))
+                "and finished_at between now() - make_interval(hours => %s) and now() - interval '20 seconds' "
+                "and (delivery_attempts < %s or delivery_tried_at < now() - interval '5 minutes') order by id limit 10", (self.redeliver_hours, fast_attempts))
             rows = await cur.fetchall()
         for job in rows:
             await self._deliver(job, deliver)
@@ -201,12 +209,14 @@ class Jobs:
         async with self.pool.connection() as conn:
             row = await (await conn.execute(
                 "select count(*) filter (where status = 'queued') as queued, count(*) filter (where status = 'running') as running, "
-                "count(*) filter (where status in ('done', 'failed') and delivered_at is null and finished_at > now() - interval '1 hour') as undelivered, "
+                "count(*) filter (where status in ('done', 'failed') and delivered_at is null and finished_at > now() - make_interval(hours => %(h)s)) as undelivered, "
+                "count(*) filter (where status in ('done', 'failed') and delivered_at is null and finished_at <= now() - make_interval(hours => %(h)s)) as abandoned, "
                 "coalesce(extract(epoch from now() - min(created_at) filter (where status = 'queued')), 0)::float as oldest from agent_jobs "
-                "where status in ('queued', 'running') or (delivered_at is null and finished_at > now() - interval '1 hour')")).fetchone()
+                "where status in ('queued', 'running') or delivered_at is null", {"h": self.redeliver_hours})).fetchone()
         for s in ("queued", "running", "undelivered"):
             DEPTH.labels(s).set(row[s])
         OLDEST.set(row["oldest"])
+        ABANDONED.set(row["abandoned"])
 
     # ── 워커 ─────────────────────────────────────────────────────────
 
@@ -214,41 +224,48 @@ class Jobs:
         while not self.stopping:
             try:
                 job = await self.claim()
-            except Exception:  # noqa: BLE001 — DB 가 잠시 끊겨도 워커는 계속 돈다
-                log.exception("작업 꺼내기 실패")
-                job = None
-            if job is None:
-                self.wake.clear()
-                try:  # 새 작업이 들어오면 바로, 아니면 주기적으로 (끊긴 작업 확인)
-                    await asyncio.wait_for(self.wake.wait(), timeout=5)
-                except TimeoutError:
-                    pass
+                if job is not None:
+                    await self._handle(job, run, deliver)
+                    continue
+            except Exception:  # noqa: BLE001 — DB 가 잠시 끊겨도 워커는 계속 돈다. 처리 중이던 작업은 표시가 끊겨 다시 꺼내진다
+                log.exception("워커 오류 (계속 돈다)")
+                await asyncio.sleep(1)  # DB 가 내려가 있을 때 빠르게 헛돌지 않게
                 continue
-            WAIT.labels(str(job["priority"])).observe(job["waited"])
-            if job["attempts"] > 1:
-                OUTCOME.labels("retried").inc()
-                log.warning("끊긴 작업을 다시 처리 job=%s attempts=%s thread=%s", job["id"], job["attempts"], job["thread_id"])
-            beat = asyncio.create_task(self._beat(job["id"]))
-            try:
-                if job["attempts"] > self.max_attempts:
-                    code, result = 500, {"error": f"조사가 {self.max_attempts}번 중간에 끊겼습니다"}
-                else:
-                    code, result = await run(job["request"])
-            except asyncio.CancelledError:
-                beat.cancel()
-                await asyncio.shield(self.requeue(job["id"]))
-                raise
-            except Exception as e:  # noqa: BLE001
-                log.exception("작업 처리 실패 job=%s", job["id"])
-                code, result = 500, {"error": type(e).__name__}
-            finally:
-                beat.cancel()
-            done = await self.finish(job["id"], code, result)
-            if done is None:
-                log.warning("작업을 다른 워커가 가져감 job=%s (결과를 버린다)", job["id"])
-                continue
-            OUTCOME.labels("done" if code < 500 else "failed").inc()
-            await self._deliver(done, deliver)
+            self.wake.clear()
+            try:  # 새 작업이 들어오면 바로, 아니면 주기적으로 (끊긴 작업 확인)
+                await asyncio.wait_for(self.wake.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+    async def _handle(self, job: dict[str, Any], run: Run, deliver: Deliver) -> None:
+        WAIT.labels(str(job["priority"])).observe(job["waited"])
+        if job["attempts"] > 1:
+            OUTCOME.labels("retried").inc()
+            log.warning("끊긴 작업을 다시 처리 job=%s attempts=%s thread=%s", job["id"], job["attempts"], job["thread_id"])
+        beat = asyncio.create_task(self._beat(job["id"]))
+        try:
+            if job["attempts"] > self.max_attempts:
+                code, result = 500, {"error": f"조사가 {self.max_attempts}번 중간에 끊겼습니다"}
+            else:
+                code, result = await asyncio.wait_for(run(job["request"]), timeout=self.timeout_seconds)
+        except asyncio.CancelledError:
+            beat.cancel()
+            await asyncio.shield(self.requeue(job["id"]))
+            raise
+        except TimeoutError:
+            log.error("작업 시간 초과 job=%s thread=%s (%ss)", job["id"], job["thread_id"], self.timeout_seconds)
+            code, result = 504, {"error": f"조사가 {int(self.timeout_seconds)}초 안에 끝나지 않았습니다"}
+        except Exception as e:  # noqa: BLE001
+            log.exception("작업 처리 실패 job=%s", job["id"])
+            code, result = 500, {"error": type(e).__name__}
+        finally:
+            beat.cancel()
+        done = await self.finish(job["id"], code, result)
+        if done is None:
+            log.warning("작업을 다른 워커가 가져감 job=%s (결과를 버린다)", job["id"])
+            return
+        OUTCOME.labels("done" if code < 500 else "failed").inc()
+        await self._deliver(done, deliver)
 
     async def _housekeep(self, deliver: Deliver) -> None:
         tick = 0

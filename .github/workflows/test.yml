@@ -98,12 +98,20 @@ jobs:
 
   agent:
     runs-on: ubuntu-latest
+    services:
+      postgres: # 작업 대기열(app/jobs.py) 시험용. 꺼내는 순서, 끊긴 작업 재처리, 종료 시 되돌리기
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest
-      - name: 에이전트 단위 테스트 (인용 검증. 의존성 없는 모듈만)
+      - run: pip install pytest "psycopg[binary]" psycopg_pool prometheus_client
+      - name: 에이전트 단위 테스트 (의존성 없는 모듈 + 작업 대기열은 실제 Postgres 에서)
         working-directory: services/agent
+        env:
+          JOBS_TEST_DSN: "host=localhost port=5432 dbname=postgres user=postgres password=postgres"
         run: python -m pytest -q tests

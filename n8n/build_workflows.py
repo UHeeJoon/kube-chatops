@@ -433,9 +433,10 @@ return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.le
     alert_pod: req.alert?.alerts?.[0]?.labels?.pod ?? req.alert?.alerts?.[0]?.labels?.source_workload ?? null } } }];
 """
 # 조사는 에이전트의 대기열에 넣고 바로 끝낸다 (전에는 조사가 끝날 때까지 최대 240초 연결을 붙잡고 기다렸다).
+# key 는 같은 실행이 두 번 넣는 것을 막는다. 실행 번호만 쓰면 n8n DB 를 새로 만들었을 때 예전 작업과 겹쳐 새 요청이 처리되지 않으므로 스레드를 붙인다.
 # 결과는 에이전트가 '조사 결과' webhook 으로 보낸다. 어느 Slack 글을 고칠지는 context 에 맡겼다가 그대로 돌려받는다.
 ENQUEUE = ("={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, "
-           "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `wf02-${$execution.id}`, "
+           "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, "
            "context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}")
 ENQUEUE_FAILED = """
 // 대기열에 넣지 못했다 (예산 소진 429, 에이전트 응답 없음). 결과가 올 일이 없으므로 여기서 바로 알린다.
