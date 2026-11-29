@@ -378,7 +378,10 @@
           "id": "kcagentapi000001",
           "name": "agent API"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
     },
     {
       "id": "fd6d1c02-2a4f-57b1-9f8e-3c2bbae45a21",

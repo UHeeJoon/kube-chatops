@@ -14,7 +14,7 @@ AI는 조사와 제안만 하고, 쓰기 권한은 승인 뒤 n8n만 가집니�
 | 경로 | 내용 | 언어 |
 |---|---|---|
 | `services/chat-gateway` | Slack Socket Mode 수신, n8n으로 전달 | Python |
-| `services/agent` | LangGraph 에이전트 (`/route`, `/investigate`) | Python |
+| `services/agent` | LangGraph 에이전트 (`/route`, `/jobs` 작업 대기열, `/investigate`) | Python |
 | `services/mcp-prometheus` | 메트릭 조회 MCP 서버 | Python |
 | `services/mcp-loki` | 로그 검색 MCP 서버 | Python |
 | `services/mcp-k8s` | 파드, 이벤트, 롤아웃 조회 MCP 서버 (읽기 전용) | Python |

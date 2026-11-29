@@ -473,7 +473,8 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     http(W, "조사 중 표시", (1100, 200), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.mode === 'answer' ? ':hourglass_flowing_sand: 확인하고 있습니다.' : ':mag: 조사하고 있습니다. 보통 30~60초 걸립니다.' }) }}",
          "gateway"),
-    http(W, "조사 접수", (1320, 200), "POST", f"{AGENT}/jobs", ENQUEUE, "agent"),
+    # 에이전트 파드가 바뀌는 순간에는 연결이 거절될 수 있다. key 가 같아 다시 넣어도 작업은 하나다.
+    http(W, "조사 접수", (1320, 200), "POST", f"{AGENT}/jobs", ENQUEUE, "agent") | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 2000},
     if_true(W, "접수됨?", (1540, 200), "={{ $json.statusCode === 202 }}"),
     code(W, "접수 실패", (1540, 400), ENQUEUE_FAILED),
     webhook(W, "조사 결과", (1320, 0), "job-result", "agent"),

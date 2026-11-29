@@ -108,18 +108,23 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="kube-chatops agent", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz")
+def _api(request: Request) -> str:
+    """지표 라벨용 API 이름. 경로의 첫 마디만 쓴다 (jobs/12, incidents/7 처럼 번호가 라벨이 되면 시계열이 끝없이 늘어난다)."""
+    return request.url.path.strip("/").split("/")[0] or "root"
+
+
 EXPECTED = f"Bearer {settings.api_token.get_secret_value()}".encode()
 
 
 def require_token(request: Request) -> None:
     got = request.headers.get("authorization", "").encode()
     if not hmac.compare_digest(got, EXPECTED):
-        REQUESTS.labels(request.url.path.strip("/"), "401").inc()
+        REQUESTS.labels(_api(request), "401").inc()
         raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
 
 async def check_budget(request: Request) -> None:
-    await _check_budget(request.app.state, request.url.path.strip("/"))
+    await _check_budget(request.app.state, _api(request))
 
 
 async def _check_budget(state: Any, api: str) -> None:
@@ -286,5 +291,5 @@ async def incidents_get(incident_id: int, request: Request) -> dict:
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception) -> JSONResponse:
     log.exception("unhandled error")
-    REQUESTS.labels(request.url.path.strip("/"), "500").inc()
+    REQUESTS.labels(_api(request), "500").inc()
     return JSONResponse({"error": type(exc).__name__}, status_code=500)

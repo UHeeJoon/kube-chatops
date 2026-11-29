@@ -70,3 +70,5 @@ assert(/예산/.test(run(rep, failed)[0].json.text) && failed.ts === '3', '접�
 let threw = false; try { run(codeOf(inv, '결과 받음'), { body: { job_id: 6 } }); } catch { threw = true; }
 assert(threw, '결과 받음: context 없는 본문은 거절');
 assert(inv.connections['접수됨?'].main[0].length === 0 && inv.connections['접수됨?'].main[1][0].node === '접수 실패', '접수되면 여기서 끝나고, 실패만 보고로 간다');
+const enq = inv.nodes.find(n => n.name === '조사 접수');
+assert(enq.retryOnFail === true && enq.maxTries === 3 && /key:/.test(enq.parameters.jsonBody), '조사 접수: 연결 실패는 같은 key 로 다시 시도');
