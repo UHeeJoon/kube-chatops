@@ -25,13 +25,17 @@ env:
   DEPLOY_REPO: UHeeJoon/kube-chatops-deploy
 
 jobs:
+  # 시험을 통과한 커밋만 빌드한다. test.yml 을 그대로 불러 같은 검사를 한다.
+  test:
+    uses: ./.github/workflows/test.yml
+
   changes:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       any: ${{ steps.find.outputs.any }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: find
@@ -57,7 +61,7 @@ jobs:
           echo "빌드 대상: $(echo $dirs)"
 
   build:
-    needs: changes
+    needs: [test, changes]
     if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -68,15 +72,15 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.path }}
           # MCP 서버 Dockerfile 이 COPY --from=mcp-common 으로 공통 패키지를 가져간다 (다른 서비스는 쓰지 않음)
@@ -87,28 +91,30 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           provenance: false
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: 서명
         run: cosign sign --yes "${{ env.REGISTRY }}/${{ matrix.name }}@${{ steps.push.outputs.digest }}"
       - name: digest 기록
         run: |
           mkdir -p out
           echo "${{ env.REGISTRY }}/${{ matrix.name }}@${{ steps.push.outputs.digest }}" > "out/${{ matrix.name }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digest-${{ matrix.name }}
           path: out/${{ matrix.name }}
 
+  # 한 서비스의 빌드가 실패해도 성공한 서비스는 반영한다 (digest 파일이 있는 것만 바뀐다). 시험이 실패했으면 하지 않는다.
   bump:
-    needs: build
+    needs: [test, build]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digest-*
           merge-multiple: true
           path: digests
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ env.DEPLOY_REPO }}
           ssh-key: ${{ secrets.DEPLOY_REPO_KEY }}
@@ -120,6 +126,7 @@ jobs:
           git config user.email "kube-chatops-ci@users.noreply.github.com"
           changed=()
           for f in ../digests/*; do
+            [ -e "$f" ] || continue # 성공한 빌드가 없음
             name=$(basename "$f"); ref=$(cat "$f"); repo=${ref%@*}
             files=$(grep -rlE "${repo}@sha256:[0-9a-f]{64}" --include='*.yaml' . || true)
             if [ -z "$files" ]; then echo "::warning::$name 을 쓰는 매니페스트 없음 (처음 배포라면 직접 추가)"; continue; fi
