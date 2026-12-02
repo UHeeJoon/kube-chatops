@@ -4,7 +4,7 @@ Slack에서 쿠버네티스 장애를 조사하고, 사람이 승인하면 조�
 
 ```
 Slack → chat-gateway → n8n → agent (LangGraph) ─MCP→ prometheus · loki · k8s · anomaly · runbook
-                              └ 사람 승인 후에만 실행: restart (Argo CD) / rollback · scale (배포 저장소 PR)
+                              └ 사람 승인 후에만 실행: restart (쿠버네티스 API PATCH) / rollback · scale (배포 저장소 main 에 커밋)
 ```
 
 AI는 조사와 제안만 하고, 쓰기 권한은 승인 뒤 n8n만 가집니다.
@@ -25,16 +25,16 @@ AI는 조사와 제안만 하고, 쓰기 권한은 승인 뒤 n8n만 가집니�
 | `services/mlflow` | MLflow 서버 이미지 (PostgreSQL, S3 드라이버 포함) | |
 | `ml/anomaly-train` | 이상 탐지 학습 파이프라인 단계 (extract → train → evaluate → register) | Python |
 | `ml/anomaly-serve` | KServe 커스텀 예측 서버 (MLflow pyfunc 모델) | Python |
-| `n8n/workflows` | n8n 워크플로 export (JSON) | |
-| `docs/runbooks` | 장애 대응 런북 (mcp-runbook 수집 대상) | Markdown |
-| `scenarios` | 장애 시나리오와 주입 시각 기록 (모델 평가 정답) | |
+| `n8n/workflows` | n8n 워크플로 (JSON, `n8n/build_workflows.py` 가 만든다) | |
+| `services/mcp-runbook/runbooks` | 장애 대응 런북 (mcp-runbook 수집 대상) | Markdown |
+| `scenarios` | 장애 시나리오와 주입 시각 기록 자리 (아직 비어 있음) | |
 
 ## 배포
 
 이 저장소는 코드와 이미지 빌드만 담당합니다. 쿠버네티스 매니페스트는 별도 배포 저장소에 둡니다.
 
 ```
-main push → GitHub Actions: 바뀐 서비스만 빌드 → ghcr.io 푸시 → cosign 서명 → 배포 저장소에 digest bump
+main push → GitHub Actions: 시험(test.yml) 통과 → 바뀐 서비스만 빌드 → ghcr.io 푸시 → cosign 서명 → 배포 저장소에 digest bump
 ```
 
 플랫폼(Argo CD, Vault, 모니터링)은 [`UHeeJoon/homelab`](https://github.com/UHeeJoon/homelab)에서 관리합니다.
