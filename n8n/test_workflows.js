@@ -50,16 +50,24 @@ assert(out[0].json.ok === false && /이전 버전/.test(out[0].json.note), '롤�
 out = run(edit, cur, { '대상 판단': { ...req, op: 'scale', max_replicas: 2 }, '현재 파일': cur });
 assert(out[0].json.ok === false && /최대 2/.test(out[0].json.note), '증설 상한은 Deployment 가 선언한 값을 따른다');
 
-// 대상은 코드에 적혀 있지 않다: 요청 정리는 형식만 보고, 허용 여부는 Deployment 의 어노테이션으로 정한다
+// 승인 버튼의 값은 제안 id 뿐이다. 대상은 agent 의 제안에서 오고, 허용 여부는 Deployment 의 어노테이션으로 정한다
 const areq = codeOf(act, '요청 정리');
+const PID = 'p:' + 'a1'.repeat(16);
 const click = (id, value, role = 'operator') => run(areq, { role, action: { id, value }, message_ts: String(Date.now() / 1000) })[0].json;
-assert(click('act_restart', 'shop/cart-api').op === 'restart' && click('act_restart', 'shop/cart-api').namespace === 'shop', '다른 네임스페이스·이름도 요청으로 받는다');
-assert(click('act_restart', 'shop/../x').op === 'deny' && click('act_restart', 'Shop/x').op === 'deny' && click('act_restart', 'x').op === 'deny', '형식이 틀린 대상은 거절');
-assert(click('sec_delete_pod', 'shop/cart-api-1').op === 'delete_pod' && click('sec_delete_pod', 'shop/a b').op === 'deny', '격리 파드 삭제도 형식만 본다');
-assert(click('act_restart', 'demo/demo-app', 'viewer').op === 'deny', 'operator 가 아니면 거절');
+assert(click('act_restart', PID).op === 'restart' && click('act_restart', PID).proposal === 'a1'.repeat(16) && click('act_restart', PID).namespace === null, '조치 버튼: 제안 id 만 받는다');
+assert(click('act_restart', 'shop/cart-api').op === 'deny' && click('act_scale', 'p:zz').op === 'deny' && click('act_rollback', PID + 'x').op === 'deny', '대상을 직접 적은 값·틀린 id 는 거절');
+assert(click('sec_delete_pod', 'shop/cart-api-1').op === 'delete_pod' && click('sec_delete_pod', 'shop/cart-api-1').pod === 'cart-api-1' && click('sec_delete_pod', 'shop/a b').op === 'deny', '격리 파드 삭제는 형식만 본다');
+assert(click('act_restart', PID, 'viewer').op === 'deny', 'operator 가 아니면 거절');
+const use = codeOf(act, '제안 확인');
+const used = (statusCode, body = {}) => run(use, { statusCode, body }, { '요청 정리': { op: 'restart', proposal: 'x', user_id: 'U1' } })[0].json;
+assert(used(200, { namespace: 'shop', name: 'cart-api' }).ok === true && used(200, { namespace: 'shop', name: 'cart-api' }).deploy === 'cart-api', '제안 사용: 대상은 agent 가 돌려준 것');
+assert(used(409, { used_by: 'U9<!channel>' }).ok === false && /이미 실행/.test(used(409, { used_by: 'U9<!channel>' }).note) && !/<!channel>/.test(used(409, { used_by: 'U9<!channel>' }).note), '두 번째 누름은 거절');
+assert(/만료/.test(used(410).note) && /버튼이 아닙니다/.test(used(404).note) && /확인하지 못했/.test(used(500).note), '만료·모름·agent 오류는 거절');
+const flow = act.connections;
+assert(flow['Deployment 조치?'].main[0][0].node === '제안 사용' && flow['제안 유효?'].main[0][0].node === 'Deployment 확인' && flow['제안 유효?'].main[1][0].node === '답장 정리', '제안을 쓴 뒤에만 Deployment 를 본다');
 const tgt = codeOf(act, '대상 판단');
 const dep = ann => ({ statusCode: 200, body: { metadata: { annotations: ann } } });
-const judge = (op, res) => run(tgt, res, { '요청 정리': { op, namespace: 'shop', deploy: 'cart-api', user_id: 'U1' } })[0].json;
+const judge = (op, res) => run(tgt, res, { '제안 확인': { op, namespace: 'shop', deploy: 'cart-api', user_id: 'U1' } })[0].json;
 assert(judge('restart', dep({ 'kube-chatops.io/actions': 'restart, scale' })).ok === true, '허용을 선언한 Deployment 는 재시작한다');
 assert(judge('restart', dep({})).ok === false && judge('restart', dep(undefined)).ok === false, '선언이 없는 Deployment 는 거절');
 assert(judge('rollback', dep({ 'kube-chatops.io/actions': 'restart,scale', 'kube-chatops.io/manifest': 'a/b.yaml' })).ok === false, '선언에 없는 조치는 거절');
@@ -151,8 +159,26 @@ const enq = inv.nodes.find(n => n.name === '조사 접수');
 assert(enq.retryOnFail === true && enq.maxTries === 3 && /key:/.test(enq.parameters.jsonBody), '조사 접수: 연결 실패는 같은 key 로 다시 시도');
 
 // 승인 버튼의 대상: 보고서가 쓴 네임스페이스/이름이 그대로 버튼 값이 된다 (허용 여부는 WF-03 이 누른 시점에 확인)
+// 버튼 값은 자리표시이고, 대상은 함께 나가는 제안 목록에 있다
 const btnValue = (target, r = reqOf(null)) => { const b = JSON.parse(JSON.stringify(body)); b.body.report.actions[0].target = target;
-  return (JSON.stringify(run(rep, { ...b, req: r, ts: '1' })).match(/"action_id":"act_restart","value":"([^"]*)"/) ?? [])[1] ?? null; };
+  const o = run(rep, { ...b, req: r, ts: '1' })[0].json;
+  const v = (JSON.stringify(o).match(/"action_id":"act_restart","value":"__P(\d+)__"/) ?? [])[1];
+  const p = v === undefined ? null : o.proposals[Number(v)];
+  return p && p.action === 'restart' ? `${p.namespace}/${p.name}` : null; };
+{
+  // 버튼 확정: 자리표시를 제안 id 로, 이미 실행한 것은 "승인함" 으로, 등록 실패면 승인 버튼을 뺀다
+  const two = JSON.parse(JSON.stringify(body)); two.body.report.actions.push({ type: 'scale', target: 'demo/demo-app', reason: 'r', risk: 'low' });
+  const drawn = run(rep, { ...two, req: reqOf(null), ts: '1764000000.000100' })[0].json;
+  assert(drawn.proposals.length === 2 && JSON.stringify(drawn.blocks).includes('__P1__'), '보고서: 승인 버튼마다 제안');
+  const fin = codeOf(inv, '버튼 확정');
+  const okRes = { statusCode: 200, body: { proposals: [{ id: 'f'.repeat(32), used: false }, { id: 'e'.repeat(32), used: true, used_by: 'U7' }] } };
+  const done = JSON.stringify(run(fin, okRes, { '보고서 만들기': drawn })[0].json.blocks);
+  assert(done.includes(`"value":"p:${'f'.repeat(32)}"`) && !done.includes('__P') && !done.includes('act_scale') && /<@U7> 승인함/.test(done), '버튼 확정: id 로 바꾸고 실행한 것은 승인함으로');
+  const fail = JSON.stringify(run(fin, { statusCode: 503 }, { '보고서 만들기': drawn })[0].json.blocks);
+  assert(!fail.includes('act_restart') && !fail.includes('__P') && /승인 버튼을 만들지 못했습니다/.test(fail), '버튼 확정: 등록 실패면 승인 버튼을 뺀다');
+  const reg = inv.nodes.find(n => n.name === '제안 등록');
+  assert(/proposals/.test(reg.parameters.url) && reg.retryOnFail === true && inv.connections['보고서 만들기'].main[0][0].node === '제안 있음?', '보고서 → 제안 등록 → 버튼 확정 → 결과 올리기');
+}
 assert(btnValue('demo/deployment/demo-app') === 'demo/demo-app', '버튼 값: 네임스페이스/이름');
 assert(btnValue('shop/deployment/cart-api') === 'shop/cart-api' && btnValue('shop/cart-api') === 'shop/cart-api', '다른 네임스페이스의 대상도 버튼이 붙는다');
 const nsReq = reqOf(null); nsReq.alert.commonLabels = { namespace: 'shop' };

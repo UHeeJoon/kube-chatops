@@ -26,7 +26,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const MAX_AGE_MIN = 60;\nconst ev = $json;\nconst id = ev.action?.id ?? '';\nconst [namespace, name] = String(ev.action?.value ?? '').split('/');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n// 오래된 보고서의 버튼은 받지 않는다. 그 사이 상태가 바뀌었을 수 있다 (이미 되돌린 뒤 롤백을 또 누르면 되돌림이 취소된다).\nelse if (op !== 'delete_pod' && !(Date.now() / 1000 - Number(ev.message_ts) < MAX_AGE_MIN * 60)) { op = 'deny'; note = `이 보고서는 ${MAX_AGE_MIN}분이 넘었습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.`; }\nreturn [{ json: { ...ev, op, namespace, pod: op === 'delete_pod' ? name : null, deploy: op !== 'delete_pod' && op !== 'deny' && op !== 'unknown' ? name : null, note } }];"
+        "jsCode": "const ev = $json;\nconst id = ev.action?.id ?? '';\nconst value = String(ev.action?.value ?? '');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nlet namespace = null, pod = null, proposal = null;\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (op === 'delete_pod') {\n  // 격리 파드 삭제: 값은 네임스페이스/파드. 격리 라벨이 붙은 파드만 지우므로(다음 단계) 제안에 묶지 않는다.\n  [namespace, pod] = value.split('/');\n  if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(pod ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n} else {\n  // 재시작·증설·롤백: 값은 제안 id 뿐이다. 대상은 agent 에 저장된 제안에서 가져오고, 제안은 한 번만 쓰인다 (제안 사용).\n  proposal = (/^p:([0-9a-f]{32})$/.exec(value) ?? [])[1] ?? null;\n  if (!proposal) { op = 'deny'; note = '이 버튼은 예전 형식이거나 올바르지 않습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.'; }\n}\nreturn [{ json: { ...ev, op, namespace, pod, proposal, deploy: null, note } }];"
       }
     },
     {
@@ -220,6 +220,90 @@
       }
     },
     {
+      "id": "0831b449-d272-55ae-9e33-adc4b25cc573",
+      "name": "제안 사용",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        770,
+        560
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://agent.aiops.svc:8080/proposals/use",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ id: $json.proposal, action: $json.op, user_id: $json.user_id, channel: $json.channel_id, message_ts: $json.message_ts }) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcagentapi000001",
+          "name": "agent API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "f34239fa-8f00-5dff-8249-bf2efd8f2ce1",
+      "name": "제안 확인",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        770,
+        620
+      ],
+      "parameters": {
+        "jsCode": "// 제안을 쓴 결과. 대상(네임스페이스, 이름)은 여기서 처음 정해진다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (res.statusCode === 200 && res.body?.namespace && res.body?.name) return [{ json: { ...req, ok: true, namespace: res.body.namespace, deploy: res.body.name } }];\nif (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);\nif (res.statusCode === 410) return refuse('이 보고서의 승인은 1시간이 지나 만료됐습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.');\nif (res.statusCode === 404) return refuse('이 보고서의 승인 버튼이 아닙니다.');\nreturn refuse(`승인을 확인하지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 뒤 다시 누르세요.`);"
+      }
+    },
+    {
+      "id": "7cd0c006-cc06-5850-956e-2d94f58e06a3",
+      "name": "제안 유효?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        770,
+        680
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "099e81e8-26de-56da-bdfc-bc4104dbb33d",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
       "id": "040d698c-363f-58c6-bb83-78b4379f2f29",
       "name": "Deployment 확인",
       "type": "n8n-nodes-base.httpRequest",
@@ -260,7 +344,7 @@
         600
       ],
       "parameters": {
-        "jsCode": "// 이 Deployment 가 이 조치를 허용했는지 본다. 허용은 Deployment 가 어노테이션으로 선언한다 (코드에 대상 목록이 없다).\n// 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nconst tgt = `\\`${req.namespace}/${req.deploy}\\``;\nif (res.statusCode === 403) return refuse(`\\`${req.namespace}\\` 는 조치 대상 네임스페이스가 아닙니다 (조치 계정의 RoleBinding 이 없음).`);\nif (res.statusCode === 404) return refuse(`${tgt} Deployment 가 없습니다.`);\nif (res.statusCode !== 200) return refuse(`Deployment 조회 실패 (${res.statusCode}).`);\nconst ann = res.body.metadata?.annotations ?? {};\nconst allowed = String(ann['kube-chatops.io/actions'] ?? '').split(',').map(x => x.trim()).filter(Boolean);\nif (!allowed.includes(req.op)) return refuse(`${tgt} 는 \\`${req.op}\\` 조치를 허용하지 않았습니다 (허용: ${allowed.join(', ') || '없음'}). 허용하려면 Deployment 에 어노테이션 \\`kube-chatops.io/actions\\` 를 넣습니다.`);\nlet manifest = null, max = 4;\nif (req.op !== 'restart') {\n  manifest = String(ann['kube-chatops.io/manifest'] ?? '');\n  if (!/^[A-Za-z0-9._-]+(\\/[A-Za-z0-9._-]+)*\\.ya?ml$/.test(manifest) || manifest.includes('..')) return refuse(`${tgt} 에 배포 파일 경로가 없거나 올바르지 않습니다 (어노테이션 \\`kube-chatops.io/manifest\\`).`);\n  // 파드에 어노테이션을 달 수 있는 사람이 다른 파일(보안 정책 등)을 가리키게 하지 못하도록, 그 네임스페이스의 폴더 안만 허용한다.\n  // 파일 안에 이 Deployment 가 있는지는 파일을 읽은 뒤(파일 고치기) 다시 본다.\n  if (!manifest.startsWith(`${req.namespace}/`)) return refuse(`${tgt} 의 배포 파일 \\`${manifest}\\` 이 \\`${req.namespace}/\\` 폴더 밖에 있어 고치지 않습니다.`);\n  const n = Number(ann['kube-chatops.io/max-replicas'] ?? 4);\n  max = Number.isInteger(n) && n >= 1 && n <= 50 ? n : 4;\n}\nreturn [{ json: { ...req, ok: true, manifest, max_replicas: max } }];"
+        "jsCode": "// 이 Deployment 가 이 조치를 허용했는지 본다. 허용은 Deployment 가 어노테이션으로 선언한다 (코드에 대상 목록이 없다).\n// 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.\nconst req = $('제안 확인').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nconst tgt = `\\`${req.namespace}/${req.deploy}\\``;\nif (res.statusCode === 403) return refuse(`\\`${req.namespace}\\` 는 조치 대상 네임스페이스가 아닙니다 (조치 계정의 RoleBinding 이 없음).`);\nif (res.statusCode === 404) return refuse(`${tgt} Deployment 가 없습니다.`);\nif (res.statusCode !== 200) return refuse(`Deployment 조회 실패 (${res.statusCode}).`);\nconst ann = res.body.metadata?.annotations ?? {};\nconst allowed = String(ann['kube-chatops.io/actions'] ?? '').split(',').map(x => x.trim()).filter(Boolean);\nif (!allowed.includes(req.op)) return refuse(`${tgt} 는 \\`${req.op}\\` 조치를 허용하지 않았습니다 (허용: ${allowed.join(', ') || '없음'}). 허용하려면 Deployment 에 어노테이션 \\`kube-chatops.io/actions\\` 를 넣습니다.`);\nlet manifest = null, max = 4;\nif (req.op !== 'restart') {\n  manifest = String(ann['kube-chatops.io/manifest'] ?? '');\n  if (!/^[A-Za-z0-9._-]+(\\/[A-Za-z0-9._-]+)*\\.ya?ml$/.test(manifest) || manifest.includes('..')) return refuse(`${tgt} 에 배포 파일 경로가 없거나 올바르지 않습니다 (어노테이션 \\`kube-chatops.io/manifest\\`).`);\n  // 파드에 어노테이션을 달 수 있는 사람이 다른 파일(보안 정책 등)을 가리키게 하지 못하도록, 그 네임스페이스의 폴더 안만 허용한다.\n  // 파일 안에 이 Deployment 가 있는지는 파일을 읽은 뒤(파일 고치기) 다시 본다.\n  if (!manifest.startsWith(`${req.namespace}/`)) return refuse(`${tgt} 의 배포 파일 \\`${manifest}\\` 이 \\`${req.namespace}/\\` 폴더 밖에 있어 고치지 않습니다.`);\n  const n = Number(ann['kube-chatops.io/max-replicas'] ?? 4);\n  max = Number.isInteger(n) && n >= 1 && n <= 50 ? n : 4;\n}\nreturn [{ json: { ...req, ok: true, manifest, max_replicas: max } }];"
       }
     },
     {
@@ -927,6 +1011,46 @@
       ]
     },
     "Deployment 조치?": {
+      "main": [
+        [
+          {
+            "node": "제안 사용",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "답장 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "제안 사용": {
+      "main": [
+        [
+          {
+            "node": "제안 확인",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "제안 확인": {
+      "main": [
+        [
+          {
+            "node": "제안 유효?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "제안 유효?": {
       "main": [
         [
           {

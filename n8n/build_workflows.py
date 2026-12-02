@@ -371,6 +371,8 @@ const sec = t => ({ type: 'section', text: { type: 'mrkdwn', text: clip(t, 2900)
 const sus = res.body?.injection_suspected ?? [];
 if (sus.length) foot.elements.push({ type: 'mrkdwn', text: `:warning: 조사한 데이터에 *지시처럼 보이는 문장* 이 있었음 (${sus.map(x => '`' + x + '`').join(', ')}). 에이전트는 따르지 않도록 되어 있지만, 결론과 조치 제안을 원본 로그로 한 번 확인하세요. 이 보고서에는 승인 버튼을 붙이지 않았습니다.` });
 let blocks = [], text, result;
+// 승인 버튼마다 제안 하나. 버튼 값은 자리표시(__P0__ …)로 두고, '제안 등록' 이 agent 에 저장한 id 로 바꾼다 ('버튼 확정').
+const proposals = [];
 if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질문 답, 또는 보고서 없이 글로 끝난 조사
   result = 'answer';
   const a = toSlack(res.body.answer);
@@ -419,7 +421,9 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
     if (a.type === 'retrain' && !btns.some(b => b.action_id === 'mlops_retrain')) {
       btns.push({ type: 'button', action_id: 'mlops_retrain', value: 'anomaly-train', text: { type: 'plain_text', text: '재학습 시작' } });
     } else if (m && APPROVE[a.type] && !btns.some(b => b.action_id === `act_${a.type}`)) {
-      btns.push({ type: 'button', action_id: `act_${a.type}`, value: m, text: { type: 'plain_text', text: APPROVE[a.type][0] },
+      const [pns, pname] = m.split('/');
+      proposals.push({ action: a.type, namespace: pns, name: pname });
+      btns.push({ type: 'button', action_id: `act_${a.type}`, value: `__P${proposals.length - 1}__`, text: { type: 'plain_text', text: APPROVE[a.type][0] },
         confirm: { title: { type: 'plain_text', text: `${a.type} ${m}`.slice(0, 100) }, confirm: { type: 'plain_text', text: '실행' }, deny: { type: 'plain_text', text: '취소' },
           text: { type: 'mrkdwn', text: `\`${m}\` ${APPROVE[a.type][1]}` } } });
     }
@@ -442,7 +446,7 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
 } else {
   result = 'error'; text = `:warning: 조사에 실패했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 후 다시 시도해 주세요.`;
 }
-return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null,
+return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null, proposals,
   audit: { flow: 'wf-02-investigate', result, source: req.source, user_id: req.user_id, role: req.role,
     channel_id: req.channel_id, thread_id: req.thread_id, seconds: secs, agent_status: res.statusCode,
     mode: req.mode, cost_usd: cost, tool_calls: res.body?.tool_calls ?? 0, stopped_by: res.body?.stopped_by ?? null,
@@ -467,6 +471,30 @@ JOB_RESULT = """
 const b = $json.body ?? {};
 if (!b.context?.req?.channel_id) throw new Error(`조사 결과에 context 가 없습니다 (job ${b.job_id})`);
 return [{ json: { req: b.context.req, ts: b.context.ts, statusCode: b.status_code, body: b.result ?? {}, job_id: b.job_id, attempts: b.attempts ?? 1 } }];
+"""
+PROPOSALS_DONE = r"""
+// 자리표시 버튼 값을 제안 id 로 바꾼다. 이미 실행한 제안(결과가 다시 와서 다시 그리는 경우)은 버튼 대신 "승인됨" 한 줄로.
+// 등록에 실패하면 승인 버튼을 빼고 그렇다고 적는다 (id 없는 버튼은 WF-03 이 받지 않는다).
+const p = $('보고서 만들기').item.json;
+const got = $json.statusCode === 200 ? ($json.body?.proposals ?? []) : null;
+const ok = got && got.length === p.proposals.length;
+const blocks = [];
+for (const b of p.blocks ?? []) {
+  if (b.type !== 'actions') { blocks.push(b); continue; }
+  const keep = [], used = [];
+  for (const e of b.elements ?? []) {
+    const m = /^__P(\d+)__$/.exec(String(e.value ?? ''));
+    if (!m) { keep.push(e); continue; }
+    if (!ok) continue;
+    const g = got[Number(m[1])];
+    if (g.used) used.push(`:white_check_mark: ${e.text?.text ?? e.action_id} · <@${String(g.used_by ?? '').replace(/[^A-Z0-9]/g, '')}> 승인함`);
+    else keep.push({ ...e, value: `p:${g.id}` });
+  }
+  if (keep.length) blocks.push({ ...b, elements: keep });
+  if (used.length) blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: used.join(' · ') }] });
+  if (!ok) blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: `:warning: 승인 버튼을 만들지 못했습니다 (agent ${$json.statusCode ?? '연결 실패'}). 필요하면 다시 조사를 요청하세요.` }] });
+}
+return [{ json: { ...p, blocks } }];
 """
 AUDIT_INV = """
 return [{ json: { ...$('보고서 만들기').item.json.audit, slack_status: $json.statusCode, execution_id: $execution.id } }];
@@ -496,6 +524,11 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     webhook(W, "조사 결과", (1320, 0), "job-result", "agent", respond="lastNode"),
     code(W, "결과 받음", (1540, 0), JOB_RESULT),
     code(W, "보고서 만들기", (1760, 200), REPORT),
+    if_true(W, "제안 있음?", (1870, 300), "={{ ($json.proposals ?? []).length > 0 && !!$json.ts }}"),
+    http(W, "제안 등록", (1980, 400), "POST", f"{AGENT}/proposals",
+         "={{ JSON.stringify({ channel: $json.channel, message_ts: $json.ts, items: $json.proposals }) }}", "agent", timeout_ms=10000)
+    | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 2000},
+    code(W, "버튼 확정", (2090, 400), PROPOSALS_DONE),
     http(W, "결과 올리기", (1760, 200), "POST", f"{GATEWAY}/slack/update",
          "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}", "gateway"),
     code(W, "감사 기록", (1980, 200), AUDIT_INV),
@@ -507,7 +540,8 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     ("격리 목록", "격리 (WF-05)"), ("격리 (WF-05)", "격리 반영"), ("격리 반영", "알림 글 올리기"),
     ("알림 글 올리기", "알림 스레드"), ("알림 스레드", "조사 요청"),
     ("조사 요청", "조사 중 표시"), ("조사 중 표시", "조사 접수"), ("조사 접수", "접수됨?"), ("접수됨?", "접수 실패", 1), ("접수 실패", "보고서 만들기"),
-    ("조사 결과", "결과 받음"), ("결과 받음", "보고서 만들기"), ("보고서 만들기", "결과 올리기"),
+    ("조사 결과", "결과 받음"), ("결과 받음", "보고서 만들기"), ("보고서 만들기", "제안 있음?"), ("제안 있음?", "제안 등록", 0), ("제안 있음?", "결과 올리기", 1),
+    ("제안 등록", "버튼 확정"), ("버튼 확정", "결과 올리기"),
     ("결과 올리기", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
 ))
 
@@ -818,23 +852,40 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
 #   kube-chatops.io/actions: "restart,scale,rollback"   허용할 조치
 #   kube-chatops.io/manifest: "demo/demo-app/deployment.yaml"   증설·롤백이 고치는 파일 (배포 저장소 기준 경로)
 #   kube-chatops.io/max-replicas: "4"   증설 상한 (없으면 4)
-# 안전장치: operator 만, 대상은 허용을 선언한 Deployment 만, 1시간 넘은 보고서의 버튼은 거절, 재시작은 5분에 한 번, 증설은 최대 4,
-#   롤백은 마지막 변경이 이미 되돌리기면 거절.
-# 버튼 값(대상)을 바꿔 보내도 여기서 다시 검사하므로 다른 것을 건드릴 수 없다. 모델이 쓴 문장은 실행에 쓰이지 않는다.
+# 안전장치: operator 만, 대상은 허용을 선언한 Deployment 만, 승인은 보고서가 등록한 제안 하나에 묶여 한 번만·1시간 안에만
+#   (agent /proposals), 재시작은 5분에 한 번, 증설은 최대 Deployment 가 선언한 값, 롤백은 마지막 변경이 이미 되돌리기면 거절.
+# 버튼 값은 제안 id 뿐이라 바꿔 보내도 다른 대상을 고를 수 없다. 모델이 쓴 문장은 실행에 쓰이지 않는다.
 W = WF["actions"]
 DEPLOY_REPO_API = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy"
 ACT_REQ = """
-const MAX_AGE_MIN = 60;
 const ev = $json;
 const id = ev.action?.id ?? '';
-const [namespace, name] = String(ev.action?.value ?? '').split('/');
+const value = String(ev.action?.value ?? '');
 let op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';
+let namespace = null, pod = null, proposal = null;
 if (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;
-else if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }
-// 오래된 보고서의 버튼은 받지 않는다. 그 사이 상태가 바뀌었을 수 있다 (이미 되돌린 뒤 롤백을 또 누르면 되돌림이 취소된다).
-else if (op !== 'delete_pod' && !(Date.now() / 1000 - Number(ev.message_ts) < MAX_AGE_MIN * 60)) { op = 'deny'; note = `이 보고서는 ${MAX_AGE_MIN}분이 넘었습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.`; }
-return [{ json: { ...ev, op, namespace, pod: op === 'delete_pod' ? name : null, deploy: op !== 'delete_pod' && op !== 'deny' && op !== 'unknown' ? name : null, note } }];
+else if (op === 'delete_pod') {
+  // 격리 파드 삭제: 값은 네임스페이스/파드. 격리 라벨이 붙은 파드만 지우므로(다음 단계) 제안에 묶지 않는다.
+  [namespace, pod] = value.split('/');
+  if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(pod ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }
+} else {
+  // 재시작·증설·롤백: 값은 제안 id 뿐이다. 대상은 agent 에 저장된 제안에서 가져오고, 제안은 한 번만 쓰인다 (제안 사용).
+  proposal = (/^p:([0-9a-f]{32})$/.exec(value) ?? [])[1] ?? null;
+  if (!proposal) { op = 'deny'; note = '이 버튼은 예전 형식이거나 올바르지 않습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.'; }
+}
+return [{ json: { ...ev, op, namespace, pod, proposal, deploy: null, note } }];
+"""
+PROPOSAL_USE = r"""
+// 제안을 쓴 결과. 대상(네임스페이스, 이름)은 여기서 처음 정해진다.
+const req = $('요청 정리').item.json;
+const res = $json;
+const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
+if (res.statusCode === 200 && res.body?.namespace && res.body?.name) return [{ json: { ...req, ok: true, namespace: res.body.namespace, deploy: res.body.name } }];
+if (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);
+if (res.statusCode === 410) return refuse('이 보고서의 승인은 1시간이 지나 만료됐습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.');
+if (res.statusCode === 404) return refuse('이 보고서의 승인 버튼이 아닙니다.');
+return refuse(`승인을 확인하지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 뒤 다시 누르세요.`);
 """
 ACT_CHECK = r"""
 const req = $('요청 정리').item.json;
@@ -854,7 +905,7 @@ return [{ json: { ...req, note: ok ? `:wastebasket: 격리 파드 \`${req.pod}\`
 ACT_TARGET = r"""
 // 이 Deployment 가 이 조치를 허용했는지 본다. 허용은 Deployment 가 어노테이션으로 선언한다 (코드에 대상 목록이 없다).
 // 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.
-const req = $('요청 정리').item.json;
+const req = $('제안 확인').item.json;
 const res = $json;
 const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
 const tgt = `\`${req.namespace}/${req.deploy}\``;
@@ -1003,6 +1054,12 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     code(W, "삭제 결과", (1540, 100), ACT_DONE),
     # 재시작
     if_true(W, "Deployment 조치?", (660, 500), "={{ ['restart', 'scale', 'rollback'].includes($json.op) }}"),
+    # 제안을 한 번 쓴다 (연타·동시 승인·버튼 값 위조를 agent DB 의 조건부 update 하나로 막는다). 연결 실패만 다시 시도한다.
+    http(W, "제안 사용", (770, 560), "POST", f"{AGENT}/proposals/use",
+         "={{ JSON.stringify({ id: $json.proposal, action: $json.op, user_id: $json.user_id, channel: $json.channel_id, message_ts: $json.message_ts }) }}",
+         "agent", timeout_ms=10000) | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 1000},
+    code(W, "제안 확인", (770, 620), PROPOSAL_USE),
+    if_true(W, "제안 유효?", (770, 680), "={{ $json.ok }}"),
     http(W, "Deployment 확인", (880, 500), "GET", _DEPLOY_API, None, "k8s_actions"),
     code(W, "대상 판단", (880, 600), ACT_TARGET),
     if_true(W, "허용된 대상?", (880, 700), "={{ $json.ok }}"),
@@ -1033,7 +1090,8 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
 ], links(
     ("WF-01 에서 호출", "요청 정리"), ("요청 정리", "격리 파드 삭제?"),
     ("격리 파드 삭제?", "파드 확인", 0), ("격리 파드 삭제?", "Deployment 조치?", 1),
-    ("Deployment 조치?", "Deployment 확인", 0), ("Deployment 조치?", "답장 정리", 1),
+    ("Deployment 조치?", "제안 사용", 0), ("Deployment 조치?", "답장 정리", 1),
+    ("제안 사용", "제안 확인"), ("제안 확인", "제안 유효?"), ("제안 유효?", "Deployment 확인", 0), ("제안 유효?", "답장 정리", 1),
     ("Deployment 확인", "대상 판단"), ("대상 판단", "허용된 대상?"), ("허용된 대상?", "재시작?", 0), ("허용된 대상?", "답장 정리", 1),
     ("파드 확인", "확인"), ("확인", "격리된 파드?"), ("격리된 파드?", "삭제", 0), ("격리된 파드?", "답장 정리", 1),
     ("삭제", "삭제 결과"), ("삭제 결과", "답장 정리"),

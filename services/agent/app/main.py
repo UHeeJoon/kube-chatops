@@ -40,6 +40,7 @@ from .config import settings  # noqa: E402
 from .jobs import Jobs  # noqa: E402
 from .incidents import Incidents, busy_answer, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
 from .models import alert_name, job_priority, thread_context  # noqa: E402
+from .proposals import Invalid, Proposals  # noqa: E402
 from .safety import clean_text  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
@@ -88,7 +89,9 @@ async def lifespan(app: FastAPI):
     await ledger.setup()
     incidents = Incidents(pool)
     await incidents.setup()
-    app.state.pool, app.state.ledger, app.state.incidents = pool, ledger, incidents
+    proposals = Proposals(pool)
+    await proposals.setup()
+    app.state.pool, app.state.ledger, app.state.incidents, app.state.proposals = pool, ledger, incidents, proposals
     app.state.graph = g.build(saver)
     app.state.sem = asyncio.Semaphore(settings.max_concurrent)
     app.state.thread_locks = weakref.WeakValueDictionary()  # thread_id → Lock. 쓰는 요청이 없으면 사라진다
@@ -311,6 +314,27 @@ async def incidents_get(incident_id: int, request: Request) -> dict:
         raise HTTPException(404, f"사건 #{incident_id} 이 없습니다")
     # Slack 으로 나가는 글이다. 사건 기록에는 요청 주소 같은 공격자가 만든 글이 원문으로 들어 있으므로 조사 보고와 같은 정리를 거친다
     return {"incident": inc, "markdown": clean_text(to_markdown(inc))}
+
+
+# 승인 버튼의 제안 (proposals.py). n8n 만 부른다: WF-02 가 보고서를 그릴 때 등록, WF-03 이 버튼을 누른 시점에 한 번 쓴다.
+@app.post("/proposals", dependencies=[Depends(require_token)])
+async def proposals_register(request: Request) -> dict:
+    body = await request.json()
+    try:
+        return {"proposals": await request.app.state.proposals.register(body.get("channel"), body.get("message_ts"), body.get("items"))}
+    except Invalid as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@app.post("/proposals/use", dependencies=[Depends(require_token)])
+async def proposals_use(request: Request) -> JSONResponse:
+    body = await request.json()
+    try:
+        code, out = await request.app.state.proposals.use(body.get("id"), body.get("action"), body.get("user_id"), body.get("channel"), body.get("message_ts"))
+    except Invalid as e:
+        raise HTTPException(400, str(e)) from None
+    REQUESTS.labels("proposals", str(code)).inc()
+    return JSONResponse(out, status_code=code)
 
 
 @app.exception_handler(Exception)
