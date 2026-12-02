@@ -38,7 +38,7 @@ from . import graph as g  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .jobs import Jobs  # noqa: E402
-from .incidents import Incidents, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
+from .incidents import Incidents, busy_answer, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
 from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .safety import clean_text  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
@@ -222,6 +222,31 @@ async def _investigate(state: Any, body: InvestigateIn) -> dict:
             return {"thread_id": body.thread_id, "mode": body.mode, "answer": repeat_answer(name, prior, settings.repeat_alert_minutes), "report": None,
                     "stopped_by": "repeat", "tool_calls": 0, "usage": _usage(usage), "model": None, "effort": None,
                     "incident": {"incident_id": prior["incident_id"], "report_no": None}, "injection_suspected": []}
+    # 보고서가 아직 없어도 같은 알림·같은 대상을 다른 스레드가 조사 중이면 새로 조사하지 않는다 (동시에 온 알림 묶음 둘).
+    claim = None
+    if body.alert and body.mode == "investigate":
+        try:
+            claim, busy = await state.incidents.claim(body.alert, body.thread_id)
+        except Exception:  # noqa: BLE001 — 확인하지 못하면 평소대로 조사한다
+            log.exception("조사 중 표시 실패 thread=%s", body.thread_id)
+            busy = None
+        if busy:
+            STOPS.labels("repeat").inc()
+            REQUESTS.labels("investigate", "200").inc()
+            log.info("investigate thread=%s busy in thread=%s age=%ss", body.thread_id, busy["thread_id"], busy["age_seconds"])
+            return {"thread_id": body.thread_id, "mode": body.mode, "answer": busy_answer(alert_name(body.alert), busy["age_seconds"]), "report": None,
+                    "stopped_by": "repeat", "tool_calls": 0, "usage": _usage(usage), "model": None, "effort": None,
+                    "incident": None, "injection_suspected": []}
+    try:
+        return await _investigate_claimed(state, body, usage)
+    finally:
+        try:
+            await state.incidents.release(claim)
+        except Exception:  # noqa: BLE001 — 남은 표시는 15분 뒤 무시된다
+            log.exception("조사 중 표시 지우기 실패 thread=%s", body.thread_id)
+
+
+async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) -> dict:
     lock = state.thread_locks.get(body.thread_id)
     if lock is None:
         lock = state.thread_locks[body.thread_id] = asyncio.Lock()

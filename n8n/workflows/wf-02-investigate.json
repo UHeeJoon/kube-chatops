@@ -50,7 +50,7 @@
         400
       ],
       "parameters": {
-        "jsCode": "// Alertmanager webhook (그룹 하나 = 요청 하나). firing 알림만 조사한다.\nconst g = $json.body ?? {};\nconst firing = (g.alerts ?? []).filter(a => a.status === 'firing');\nif (!firing.length) return [];\nconst a = firing[0];\n// 알림의 라벨·주석에는 공격자가 만든 글이 들어올 수 있다 (요청 경로, 파드 이름). Slack 이 해석하는 표기(<!channel>, <@U..>, <주소|글자>)를 뺀다\nconst plain = v => String(v ?? '').replace(/<[^>]*>/g, ' ').slice(0, 300);\nconst name = plain(a.labels?.alertname ?? 'alert');\nconst summary = plain(a.annotations?.summary);\nconst kst = t => new Date(t).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false });\n// 알림이 하나면 한 줄, 여러 개면 대상별 목록\nconst head = `:rotating_light: *${name}* · ${summary}`;\nconst more = firing.length > 1\n  ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)} ${plain(x.annotations?.summary)}`.trim()).join('\\n')\n  : '';\nconst meta = `\\n_${a.labels?.namespace ?? ''} · ${a.labels?.severity ?? ''} · ${kst(a.startsAt)} 시작 · 이 스레드에 자동 조사 결과가 달립니다_`;\n// 선 조치: auto_action=quarantine 알림이면 가장 최근에 시작된 대상 파드 하나를 격리한다.\n// 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.\nconst target = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && /^[a-z0-9-]{1,63}$/.test(String(x.labels?.namespace ?? '')))\n  .sort((x, y) => String(y.startsAt).localeCompare(String(x.startsAt)))[0];\nreturn [{ json: {\n  quarantine: target ? { namespace: target.labels.namespace, pod: target.labels.pod, reason: name } : null,\n  title: head + more + meta,\n  question: `알림 '${name}' 이(가) 발생했다. ${summary} 원인을 조사해줘.`,\n  alert: { status: g.status, commonLabels: g.commonLabels, commonAnnotations: g.commonAnnotations,\n           alerts: firing.slice(0, 5).map(x => ({ labels: x.labels, annotations: x.annotations, startsAt: x.startsAt })) },\n} }];"
+        "jsCode": "// Alertmanager webhook (그룹 하나 = 요청 하나). firing 알림만 조사한다.\nconst g = $json.body ?? {};\nconst firing = (g.alerts ?? []).filter(a => a.status === 'firing');\nif (!firing.length) return [];\nconst a = firing[0];\n// 알림의 라벨·주석에는 공격자가 만든 글이 들어올 수 있다 (요청 경로, 파드 이름). Slack 이 해석하는 표기(<!channel>, <@U..>, <주소|글자>)를 뺀다\nconst plain = v => String(v ?? '').replace(/<[^>]*>/g, ' ').slice(0, 300);\nconst name = plain(a.labels?.alertname ?? 'alert');\nconst summary = plain(a.annotations?.summary);\nconst kst = t => new Date(t).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false });\n// 알림이 하나면 한 줄, 여러 개면 대상별 목록\nconst head = `:rotating_light: *${name}* · ${summary}`;\nconst more = firing.length > 1\n  ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)} ${plain(x.annotations?.summary)}`.trim()).join('\\n')\n  : '';\nconst meta = `\\n_${a.labels?.namespace ?? ''} · ${a.labels?.severity ?? ''} · ${kst(a.startsAt)} 시작 · 이 스레드에 자동 조사 결과가 달립니다_`;\n// 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).\n// 최근에 시작된 것부터, 같은 파드는 한 번, 최대 5개. 실제 격리는 WF-05 가 하나씩 하고 상한(3개)도 거기서 본다.\n// 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.\nconst seen = new Set();\nconst targets = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && /^[a-z0-9-]{1,63}$/.test(String(x.labels?.namespace ?? '')))\n  .sort((x, y) => String(y.startsAt).localeCompare(String(x.startsAt)))\n  .filter(x => { const k = `${x.labels.namespace}/${x.labels.pod}`; if (seen.has(k)) return false; seen.add(k); return true; })\n  .slice(0, 5)\n  .map(x => ({ namespace: x.labels.namespace, pod: x.labels.pod, reason: name }));\nreturn [{ json: {\n  quarantine: targets[0] ?? null,\n  quarantines: targets,\n  title: head + more + meta,\n  question: `알림 '${name}' 이(가) 발생했다. ${summary} 원인을 조사해줘.`,\n  alert: { status: g.status, commonLabels: g.commonLabels, commonAnnotations: g.commonAnnotations,\n           alerts: firing.slice(0, 5).map(x => ({ labels: x.labels, annotations: x.annotations, startsAt: x.startsAt })) },\n} }];"
       }
     },
     {
@@ -73,7 +73,7 @@
           "conditions": [
             {
               "id": "0a0b459d-4e83-5efc-be20-f6fcf2966052",
-              "leftValue": "={{ !!$json.quarantine }}",
+              "leftValue": "={{ ($json.quarantines ?? []).length > 0 }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -88,154 +88,36 @@
       }
     },
     {
-      "id": "91af286a-07d9-5816-a8ad-a09d177a58ca",
-      "name": "파드 조회",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "id": "3696cb5a-b68d-540e-a1a0-61e3bbd4f5d5",
+      "name": "격리 목록",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         440,
         700
       ],
       "parameters": {
-        "method": "GET",
-        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $json.quarantine.namespace + '/pods/' + $json.quarantine.pod }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "options": {
-          "timeout": 30000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "kck8sactions0001",
-          "name": "kubernetes: demo 보안 조치"
-        }
+        "jsCode": "return ($json.quarantines ?? []).map(q => ({ json: q }));"
       }
     },
     {
-      "id": "2d54b573-cfdd-5fd5-9ba6-b1288846cc2d",
-      "name": "격리 수 조회",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        550,
-        800
-      ],
-      "parameters": {
-        "method": "GET",
-        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $('알림 정리').item.json.quarantine.namespace + '/pods?labelSelector=security.kube-chatops/quarantine%3Dtrue&limit=50' }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "options": {
-          "timeout": 30000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "kck8sactions0001",
-          "name": "kubernetes: demo 보안 조치"
-        }
-      }
-    },
-    {
-      "id": "c306b481-eefc-5e12-b65a-70068f784eac",
-      "name": "격리 계획",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
+      "id": "6991fe25-97b0-5bca-9033-95c8a1550b59",
+      "name": "격리 (WF-05)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
       "position": [
         660,
         700
       ],
       "parameters": {
-        "jsCode": "// 격리 계획: 파드의 라벨을 전부 떼고(→ Deployment·Service 에서 빠지고 새 파드가 대신 뜸) 격리 라벨을 붙인다.\n// 떼어 낸 라벨은 어노테이션에 남겨 어느 앱이었는지 알 수 있게 한다. 파드는 지우지 않는다 (증거 보존).\nconst q = $('알림 정리').item.json.quarantine;\nconst res = $('파드 조회').item.json;\n// 상한: 이미 격리된 파드가 많으면 더 격리하지 않는다. 격리하면 새 파드가 대신 뜨므로, 새 파드마다 걸리는 오탐이면 격리가 끝없이 쌓인다.\n// 목록 조회가 실패하면 상한 없이 진행한다 (격리 자체가 안전 조치라 막는 쪽보다 하는 쪽이 낫다).\nconst MAX_QUARANTINED = 3;\nconst held = $json.statusCode === 200 ? ($json.body?.items ?? []).length : 0;\nif (held >= MAX_QUARANTINED) return [{ json: { ...q, do: false, note: `격리된 파드가 이미 ${held}개라 자동 격리를 멈춤 (상한 ${MAX_QUARANTINED}). 같은 탐지가 새 파드마다 반복되는지 사람이 확인 필요` } }];\nif (res.statusCode === 404) return [{ json: { ...q, do: false, note: '파드가 이미 없음' } }];\nif (res.statusCode === 403) return [{ json: { ...q, do: false, note: `${q.namespace} 는 자동 조치 대상 네임스페이스가 아님 (조치 계정의 RoleBinding 없음)` } }];\nif (res.statusCode !== 200) return [{ json: { ...q, do: false, note: `파드 조회 실패 (${res.statusCode})` } }];\nconst labels = res.body.metadata?.labels ?? {};\nif (labels['security.kube-chatops/quarantine'] === 'true') return [{ json: { ...q, do: false, already: true, note: '이미 격리됨' } }];\nconst patch = { metadata: {\n  labels: { ...Object.fromEntries(Object.keys(labels).map(k => [k, null])), 'security.kube-chatops/quarantine': 'true' },\n  annotations: { 'security.kube-chatops/original-labels': JSON.stringify(labels),\n                 'security.kube-chatops/quarantined-at': new Date().toISOString(),\n                 'security.kube-chatops/reason': q.reason } } };\nreturn [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, patch } }];"
-      }
-    },
-    {
-      "id": "57aca9d6-836b-504a-b2f9-0d247d504ef9",
-      "name": "격리 필요?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2.2,
-      "position": [
-        880,
-        700
-      ],
-      "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "loose",
-            "version": 2
-          },
-          "conditions": [
-            {
-              "id": "25e67ca2-8c4d-5a33-a265-1bcafa7ff178",
-              "leftValue": "={{ $json.do }}",
-              "rightValue": "",
-              "operator": {
-                "type": "boolean",
-                "operation": "true",
-                "singleValue": true
-              }
-            }
-          ],
-          "combinator": "and"
+        "workflowId": {
+          "__rl": true,
+          "value": "kcwf05quaran0001",
+          "mode": "id"
         },
-        "options": {}
-      }
-    },
-    {
-      "id": "edc06d74-63e4-512f-a68e-95d16f1d8fe1",
-      "name": "격리",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        1100,
-        650
-      ],
-      "parameters": {
-        "method": "PATCH",
-        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Content-Type",
-              "value": "application/merge-patch+json"
-            }
-          ]
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify($json.patch) }}",
+        "mode": "each",
         "options": {
-          "timeout": 30000,
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
-            }
-          }
-        }
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "kck8sactions0001",
-          "name": "kubernetes: demo 보안 조치"
+          "waitForSubWorkflow": true
         }
       }
     },
@@ -245,11 +127,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1320,
+        880,
         700
       ],
       "parameters": {
-        "jsCode": "// 격리 결과를 알림 글과 조사 질문에 넣는다\nconst p = $('알림 정리').item.json;\nconst plan = $('격리 계획').item.json;\nlet q = { ...p.quarantine, done: false, note: plan.note ?? '' };\nif (plan.do) q = { ...q, app: plan.app, node: plan.node, done: $json.statusCode === 200,\n  note: $json.statusCode === 200 ? '격리함' : `격리 실패 (${$json.statusCode} ${JSON.stringify($json.body?.message ?? '').slice(0, 120)})` };\nelse if (plan.already) q.done = true;\nconst line = q.done\n  ? `\n:lock: *선 조치: 파드 격리* \\`${q.pod}\\` · 모든 통신 차단, 서비스에서 제외 (새 파드가 대신 뜸), 파드는 증거로 남김`\n  : `\n:warning: 격리하지 못함: \\`${q.pod}\\` · ${q.note}`;\nconst question = p.question + (q.done\n  ? ` 자동 조치로 파드 ${q.pod} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`\n  : ` 파드 ${q.pod} 자동 격리는 실패했다: ${q.note}.`);\nreturn [{ json: { ...p, title: p.title + line, question, quarantine: q } }];"
+        "jsCode": "// 격리 결과를 알림 글과 조사 질문에 넣는다 (대상마다 WF-05 를 한 번씩 부른 결과)\nconst p = $('알림 정리').first().json;\nconst rs = $input.all().map(x => x.json);\nconst ok = rs.filter(r => r.done), bad = rs.filter(r => !r.done);\nconst names = xs => xs.map(r => `\\`${r.pod}\\``).join(', ');\nlet line = '';\nif (ok.length) line += `\n:lock: *선 조치: 파드 격리* ${names(ok)} · 모든 통신 차단, 서비스에서 제외 (새 파드가 대신 뜸), 파드는 증거로 남김`;\nfor (const r of bad) line += `\n:warning: 격리하지 못함: \\`${r.pod}\\` · ${r.note}`;\nlet question = p.question;\nif (ok.length) question += ` 자동 조치로 파드 ${ok.map(r => r.pod).join(', ')} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`;\nif (bad.length) question += ` 자동 격리에 실패한 파드: ${bad.map(r => `${r.pod} (${r.note})`).join('; ')}.`;\nreturn [{ json: { ...p, title: p.title + line, question, quarantine: rs[0] ?? null, quarantines: rs } }];"
       }
     },
     {
@@ -296,7 +178,7 @@
         400
       ],
       "parameters": {
-        "jsCode": "const p = $('격리 반영').isExecuted ? $('격리 반영').item.json : $('알림 정리').item.json;\nif ($json.statusCode !== 200) throw new Error(`알림 글 올리기 실패: ${$json.statusCode} ${JSON.stringify($json.body).slice(0, 200)}`);\nreturn [{ json: { channel_id: $json.body.channel, thread_id: $json.body.ts, question: p.question, alert: p.alert,\n  quarantine: p.quarantine ?? null, user_id: 'alertmanager', role: 'system', source: 'alert', started_at: Date.now() } }];"
+        "jsCode": "const p = $('격리 반영').isExecuted ? $('격리 반영').first().json : $('알림 정리').first().json;\nif ($json.statusCode !== 200) throw new Error(`알림 글 올리기 실패: ${$json.statusCode} ${JSON.stringify($json.body).slice(0, 200)}`);\nreturn [{ json: { channel_id: $json.body.channel, thread_id: $json.body.ts, question: p.question, alert: p.alert,\n  quarantine: p.quarantine ?? null, user_id: 'alertmanager', role: 'system', source: 'alert', started_at: Date.now() } }];"
       }
     },
     {
@@ -443,7 +325,7 @@
         "httpMethod": "POST",
         "path": "job-result",
         "authentication": "headerAuth",
-        "responseMode": "onReceived",
+        "responseMode": "lastNode",
         "options": {}
       },
       "credentials": {
@@ -586,7 +468,7 @@
       "main": [
         [
           {
-            "node": "파드 조회",
+            "node": "격리 목록",
             "type": "main",
             "index": 0
           }
@@ -600,58 +482,18 @@
         ]
       ]
     },
-    "파드 조회": {
+    "격리 목록": {
       "main": [
         [
           {
-            "node": "격리 수 조회",
+            "node": "격리 (WF-05)",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "격리 수 조회": {
-      "main": [
-        [
-          {
-            "node": "격리 계획",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "격리 계획": {
-      "main": [
-        [
-          {
-            "node": "격리 필요?",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "격리 필요?": {
-      "main": [
-        [
-          {
-            "node": "격리",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "격리 반영",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "격리": {
+    "격리 (WF-05)": {
       "main": [
         [
           {

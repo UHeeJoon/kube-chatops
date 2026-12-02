@@ -23,6 +23,10 @@ try:
     from app.jobs import ABANDONED, DEPTH, Jobs
 except ImportError:
     Jobs = None
+try:  # 사건 저장소는 도구 모음(httpx2 등)까지 불러온다. 없으면 그 시험만 건너뛴다
+    from app.incidents import Incidents
+except Exception:  # noqa: BLE001 — 의존성이 없거나 설정(환경 변수)이 없으면
+    Incidents = None
 if pytest is not None:
     pytestmark = pytest.mark.skipif(not DSN or Jobs is None, reason="JOBS_TEST_DSN 또는 psycopg 없음")
 
@@ -111,8 +115,30 @@ async def test_only_the_owner_finishes_and_requeue_keeps_the_attempt(q, pool):
     assert await q.finish(job, 200, {}) is None
     q.worker = mine
     await q.requeue(job)
-    row = (await sql(pool, "select status, attempts from agent_jobs where id = %s", job))[0]
-    assert (row["status"], row["attempts"]) == ("queued", 0)
+    row = (await sql(pool, "select status, attempts, requeues from agent_jobs where id = %s", job))[0]
+    assert (row["status"], row["attempts"], row["requeues"]) == ("queued", 0, 1)
+
+
+@with_jobs(max_requeues=2)
+async def test_a_job_put_back_too_many_times_fails_instead_of_running_again(q, pool):
+    ran, sent = [], []
+
+    async def run(req):
+        ran.append(req)
+        return 200, {}
+
+    async def deliver(body):
+        sent.append(body)
+        return True
+
+    job = await put(q, "T")
+    await sql(pool, "update agent_jobs set requeues = 3 where id = %s", job)
+    q.start(run, deliver, workers=1)
+    await asyncio.sleep(0.5)
+    await q.stop(grace=0.1)
+    row = (await sql(pool, "select status, status_code from agent_jobs where id = %s", job))[0]
+    assert (row["status"], row["status_code"], ran) == ("failed", 500, [])
+    assert sent and "미뤄졌습니다" in sent[0]["result"]["error"]
 
 
 @with_jobs(max_attempts=2, timeout_seconds=0.3)
@@ -197,6 +223,27 @@ async def test_undelivered_results_are_sent_again_for_a_day(q, pool):
     assert DEPTH.labels("undelivered")._value.get() == 1 and ABANDONED._value.get() == 1
 
 
+@with_jobs(redeliver_hours=24)
+async def test_redelivery_skips_rows_another_replica_just_took_and_never_unsets_success(q, pool):
+    sent = []
+
+    async def deliver(body):
+        sent.append(body["job_id"])
+        return False
+
+    free, taken, done = [await put(q, t) for t in ("a", "b", "c")]
+    await sql(pool, "update agent_jobs set status = 'done', status_code = 200, finished_at = now() - interval '1 minute'")
+    # 다른 복제본이 방금 잡아 보내는 중
+    await sql(pool, "update agent_jobs set delivery_attempts = 1, delivery_tried_at = now() - interval '2 seconds' where id = %s", taken)
+    await sql(pool, "update agent_jobs set delivered_at = now() where id = %s", done)
+    await q._redeliver(deliver)
+    assert sent == [free]
+    # 다른 복제본이 이미 보냈다: 이쪽의 실패가 성공 기록을 지우지 않는다
+    job = (await sql(pool, "select id, status_code, result, context, attempts from agent_jobs where id = %s", done))[0]
+    await q._deliver(job, deliver)
+    assert (await sql(pool, "select delivered_at from agent_jobs where id = %s", done))[0]["delivered_at"] is not None
+
+
 @with_jobs(retention_days=7)
 async def test_purge_removes_only_old_finished_jobs(q, pool):
     old_done, old_failed, recent, waiting, running = [await put(q, t) for t in "abcde"]
@@ -207,3 +254,33 @@ async def test_purge_removes_only_old_finished_jobs(q, pool):
     await sql(pool, "update agent_jobs set status = 'running', created_at = now() - interval '30 days' where id = %s", running)
     assert await q.purge() == 2
     assert sorted(r["id"] for r in await sql(pool, "select id from agent_jobs")) == [recent, waiting, running]
+
+
+@with_jobs()
+async def test_the_same_alert_is_not_investigated_twice_at_once(q, pool):
+    if Incidents is None:
+        pytest.skip("app.incidents 의존성 없음")
+    inc = Incidents(pool)
+    await inc.setup()
+
+    def alert(*pods, name="DemoPodRestarting"):
+        return {"alerts": [{"labels": {"alertname": name, "namespace": "demo", "pod": p}} for p in pods]}
+
+    first, busy = await inc.claim(alert("a"), "T1")
+    assert first and busy is None
+    # 동시에 같은 알림·같은 파드: 다른 스레드가 조사 중
+    claim, busy = await inc.claim(alert("a"), "T2")
+    assert claim is None and busy["thread_id"] == "T1"
+    # 새 파드가 합류했거나 다른 알림이면 따로 조사한다
+    wider = (await inc.claim(alert("a", "b"), "T3"))[0]
+    assert wider
+    assert (await inc.claim(alert("a", name="DemoHighLatency"), "T4"))[0]
+    # a·b 를 조사 중인 것이 있으면 a 만의 알림도 그쪽에 맡긴다
+    await inc.release(first)
+    assert (await inc.claim(alert("a"), "T5"))[1]["thread_id"] == "T3"
+    # 끝나면 표시가 지워진다
+    await inc.release(wider)
+    assert (await inc.claim(alert("a"), "T5"))[0]
+    # 끝나지 못하고 오래된 표시는 무시한다
+    await sql(pool, "update incident_inflight set at = now() - interval '20 minutes'")
+    assert (await inc.claim(alert("a"), "T6"))[0]

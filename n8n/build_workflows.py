@@ -41,7 +41,7 @@ CRED = {
     "k8s_actions": {"id": "kck8sactions0001", "name": "kubernetes: demo 보안 조치"},
 }
 WF = {"intake": "kcwf01intake0001", "investigate": "kcwf02investig01", "actions": "kcwf03actions001", "mlops": "kcwf04mlops00001",
-      "audit": "kcwf99audit00001"}
+      "quarantine": "kcwf05quaran0001", "audit": "kcwf99audit00001"}
 QUARANTINE_LABEL = "security.kube-chatops/quarantine"  # 이 라벨이 붙은 파드는 demo/security 의 CiliumNetworkPolicy 가 모든 통신을 막는다
 
 # Slack 사용자 ID → 역할. viewer: 조사와 조회, operator: viewer + 조치 승인 (Day 6).
@@ -105,10 +105,11 @@ def call_audit(wf: str, name: str, pos) -> dict:
     )
 
 
-def webhook(wf: str, name: str, pos, path: str, cred: str) -> dict:
+def webhook(wf: str, name: str, pos, path: str, cred: str, respond: str = "onReceived") -> dict:
+    """respond="lastNode" 면 흐름이 끝난 뒤에 답한다. 흐름이 실패하면 500 을 주므로 보낸 쪽이 다시 보낼 수 있다."""
     return node(
         wf, name, "n8n-nodes-base.webhook", 2, pos,
-        {"httpMethod": "POST", "path": path, "authentication": "headerAuth", "responseMode": "onReceived", "options": {}},
+        {"httpMethod": "POST", "path": path, "authentication": "headerAuth", "responseMode": respond, "options": {}},
         credentials={"httpHeaderAuth": CRED[cred]},
         webhookId=nid(wf, name + "/hook"),
     )
@@ -265,12 +266,18 @@ const more = firing.length > 1
   ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)} ${plain(x.annotations?.summary)}`.trim()).join('\\n')
   : '';
 const meta = `\\n_${a.labels?.namespace ?? ''} · ${a.labels?.severity ?? ''} · ${kst(a.startsAt)} 시작 · 이 스레드에 자동 조사 결과가 달립니다_`;
-// 선 조치: auto_action=quarantine 알림이면 가장 최근에 시작된 대상 파드 하나를 격리한다.
+// 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
+// 최근에 시작된 것부터, 같은 파드는 한 번, 최대 5개. 실제 격리는 WF-05 가 하나씩 하고 상한(3개)도 거기서 본다.
 // 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.
-const target = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && /^[a-z0-9-]{1,63}$/.test(String(x.labels?.namespace ?? '')))
-  .sort((x, y) => String(y.startsAt).localeCompare(String(x.startsAt)))[0];
+const seen = new Set();
+const targets = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[a-z0-9.-]{1,253}$/.test(String(x.labels?.pod ?? '')) && /^[a-z0-9-]{1,63}$/.test(String(x.labels?.namespace ?? '')))
+  .sort((x, y) => String(y.startsAt).localeCompare(String(x.startsAt)))
+  .filter(x => { const k = `${x.labels.namespace}/${x.labels.pod}`; if (seen.has(k)) return false; seen.add(k); return true; })
+  .slice(0, 5)
+  .map(x => ({ namespace: x.labels.namespace, pod: x.labels.pod, reason: name }));
 return [{ json: {
-  quarantine: target ? { namespace: target.labels.namespace, pod: target.labels.pod, reason: name } : null,
+  quarantine: targets[0] ?? null,
+  quarantines: targets,
   title: head + more + meta,
   question: `알림 '${name}' 이(가) 발생했다. ${summary} 원인을 조사해줘.`,
   alert: { status: g.status, commonLabels: g.commonLabels, commonAnnotations: g.commonAnnotations,
@@ -280,7 +287,7 @@ return [{ json: {
 QUARANTINE_PLAN = """
 // 격리 계획: 파드의 라벨을 전부 떼고(→ Deployment·Service 에서 빠지고 새 파드가 대신 뜸) 격리 라벨을 붙인다.
 // 떼어 낸 라벨은 어노테이션에 남겨 어느 앱이었는지 알 수 있게 한다. 파드는 지우지 않는다 (증거 보존).
-const q = $('알림 정리').item.json.quarantine;
+const q = $('WF-02 에서 호출').item.json;
 const res = $('파드 조회').item.json;
 // 상한: 이미 격리된 파드가 많으면 더 격리하지 않는다. 격리하면 새 파드가 대신 뜨므로, 새 파드마다 걸리는 오탐이면 격리가 끝없이 쌓인다.
 // 목록 조회가 실패하면 상한 없이 진행한다 (격리 자체가 안전 조치라 막는 쪽보다 하는 쪽이 낫다).
@@ -299,26 +306,33 @@ const patch = { metadata: {
                  'security.kube-chatops/reason': q.reason } } };
 return [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, patch } }];
 """.replace("__QL__", QUARANTINE_LABEL)
-QUARANTINE_DONE = r"""
-// 격리 결과를 알림 글과 조사 질문에 넣는다
-const p = $('알림 정리').item.json;
+QUARANTINE_RESULT = r"""
+// 파드 하나의 격리 결과 (WF-02 의 격리 반영이 모은다)
+const q = $('WF-02 에서 호출').item.json;
 const plan = $('격리 계획').item.json;
-let q = { ...p.quarantine, done: false, note: plan.note ?? '' };
-if (plan.do) q = { ...q, app: plan.app, node: plan.node, done: $json.statusCode === 200,
-  note: $json.statusCode === 200 ? '격리함' : `격리 실패 (${$json.statusCode} ${JSON.stringify($json.body?.message ?? '').slice(0, 120)})` };
-else if (plan.already) q.done = true;
-const line = q.done
-  ? `
-:lock: *선 조치: 파드 격리* \`${q.pod}\` · 모든 통신 차단, 서비스에서 제외 (새 파드가 대신 뜸), 파드는 증거로 남김`
-  : `
-:warning: 격리하지 못함: \`${q.pod}\` · ${q.note}`;
-const question = p.question + (q.done
-  ? ` 자동 조치로 파드 ${q.pod} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`
-  : ` 파드 ${q.pod} 자동 격리는 실패했다: ${q.note}.`);
-return [{ json: { ...p, title: p.title + line, question, quarantine: q } }];
+if (!plan.do) return [{ json: { ...q, done: !!plan.already, note: plan.note ?? '' } }];
+const ok = $json.statusCode === 200;
+return [{ json: { ...q, app: plan.app, node: plan.node, done: ok,
+  note: ok ? '격리함' : `격리 실패 (${$json.statusCode} ${JSON.stringify($json.body?.message ?? '').slice(0, 120)})` } }];
+"""
+QUARANTINE_DONE = r"""
+// 격리 결과를 알림 글과 조사 질문에 넣는다 (대상마다 WF-05 를 한 번씩 부른 결과)
+const p = $('알림 정리').first().json;
+const rs = $input.all().map(x => x.json);
+const ok = rs.filter(r => r.done), bad = rs.filter(r => !r.done);
+const names = xs => xs.map(r => `\`${r.pod}\``).join(', ');
+let line = '';
+if (ok.length) line += `
+:lock: *선 조치: 파드 격리* ${names(ok)} · 모든 통신 차단, 서비스에서 제외 (새 파드가 대신 뜸), 파드는 증거로 남김`;
+for (const r of bad) line += `
+:warning: 격리하지 못함: \`${r.pod}\` · ${r.note}`;
+let question = p.question;
+if (ok.length) question += ` 자동 조치로 파드 ${ok.map(r => r.pod).join(', ')} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`;
+if (bad.length) question += ` 자동 격리에 실패한 파드: ${bad.map(r => `${r.pod} (${r.note})`).join('; ')}.`;
+return [{ json: { ...p, title: p.title + line, question, quarantine: rs[0] ?? null, quarantines: rs } }];
 """
 ALERT_THREAD = """
-const p = $('격리 반영').isExecuted ? $('격리 반영').item.json : $('알림 정리').item.json;
+const p = $('격리 반영').isExecuted ? $('격리 반영').first().json : $('알림 정리').first().json;
 if ($json.statusCode !== 200) throw new Error(`알림 글 올리기 실패: ${$json.statusCode} ${JSON.stringify($json.body).slice(0, 200)}`);
 return [{ json: { channel_id: $json.body.channel, thread_id: $json.body.ts, question: p.question, alert: p.alert,
   quarantine: p.quarantine ?? null, user_id: 'alertmanager', role: 'system', source: 'alert', started_at: Date.now() } }];
@@ -461,17 +475,12 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 100), {"inputSource": "passthrough"}),
     webhook(W, "Alertmanager", (0, 400), "alert", "hook_alert"),
     code(W, "알림 정리", (220, 400), ALERT_PREP),
-    if_true(W, "격리 대상?", (220, 600), "={{ !!$json.quarantine }}"),
-    http(W, "파드 조회", (440, 700), "GET",
-         f"={{{{ '{K8S}/api/v1/namespaces/' + $json.quarantine.namespace + '/pods/' + $json.quarantine.pod }}}}", None, "k8s_actions"),
-    http(W, "격리 수 조회", (550, 800), "GET",
-         f"={{{{ '{K8S}/api/v1/namespaces/' + $('알림 정리').item.json.quarantine.namespace + '/pods?labelSelector={QUARANTINE_LABEL}%3Dtrue&limit=50' }}}}", None, "k8s_actions"),
-    code(W, "격리 계획", (660, 700), QUARANTINE_PLAN),
-    if_true(W, "격리 필요?", (880, 700), "={{ $json.do }}"),
-    http(W, "격리", (1100, 650), "PATCH",
-         f"={{{{ '{K8S}/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}}}", "={{ JSON.stringify($json.patch) }}",
-         "k8s_actions", headers={"Content-Type": "application/merge-patch+json"}),
-    code(W, "격리 반영", (1320, 700), QUARANTINE_DONE),
+    if_true(W, "격리 대상?", (220, 600), "={{ ($json.quarantines ?? []).length > 0 }}"),
+    code(W, "격리 목록", (440, 700), "return ($json.quarantines ?? []).map(q => ({ json: q }));"),
+    # 대상마다 차례로 부른다: 상한(3개)이 앞의 격리를 센다. IF 로 나뉜 항목이 다음 단계를 두 번 돌리지 않는다.
+    node(W, "격리 (WF-05)", "n8n-nodes-base.executeWorkflow", 1.2, (660, 700),
+         {"workflowId": {"__rl": True, "value": WF["quarantine"], "mode": "id"}, "mode": "each", "options": {"waitForSubWorkflow": True}}),
+    code(W, "격리 반영", (880, 700), QUARANTINE_DONE),
     http(W, "알림 글 올리기", (440, 400), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify({ text: $json.title }) }}", "gateway"),
     code(W, "알림 스레드", (660, 400), ALERT_THREAD),
@@ -483,7 +492,8 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     http(W, "조사 접수", (1320, 200), "POST", f"{AGENT}/jobs", ENQUEUE, "agent") | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 2000},
     if_true(W, "접수됨?", (1540, 200), "={{ $json.statusCode === 202 }}"),
     code(W, "접수 실패", (1540, 400), ENQUEUE_FAILED),
-    webhook(W, "조사 결과", (1320, 0), "job-result", "agent"),
+    # 결과는 Slack 글을 고친 뒤에 답한다. 중간에 실패하면 agent 가 전달 실패로 보고 다시 보낸다 (같은 글을 다시 고치므로 두 번 와도 된다).
+    webhook(W, "조사 결과", (1320, 0), "job-result", "agent", respond="lastNode"),
     code(W, "결과 받음", (1540, 0), JOB_RESULT),
     code(W, "보고서 만들기", (1760, 200), REPORT),
     http(W, "결과 올리기", (1760, 200), "POST", f"{GATEWAY}/slack/update",
@@ -493,9 +503,8 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
 ], links(
     ("WF-01 에서 호출", "조사 요청"),
     ("Alertmanager", "알림 정리"), ("알림 정리", "격리 대상?"),
-    ("격리 대상?", "파드 조회", 0), ("격리 대상?", "알림 글 올리기", 1),
-    ("파드 조회", "격리 수 조회"), ("격리 수 조회", "격리 계획"), ("격리 계획", "격리 필요?"), ("격리 필요?", "격리", 0), ("격리 필요?", "격리 반영", 1),
-    ("격리", "격리 반영"), ("격리 반영", "알림 글 올리기"),
+    ("격리 대상?", "격리 목록", 0), ("격리 대상?", "알림 글 올리기", 1),
+    ("격리 목록", "격리 (WF-05)"), ("격리 (WF-05)", "격리 반영"), ("격리 반영", "알림 글 올리기"),
     ("알림 글 올리기", "알림 스레드"), ("알림 스레드", "조사 요청"),
     ("조사 요청", "조사 중 표시"), ("조사 중 표시", "조사 접수"), ("조사 접수", "접수됨?"), ("접수됨?", "접수 실패", 1), ("접수 실패", "보고서 만들기"),
     ("조사 결과", "결과 받음"), ("결과 받음", "보고서 만들기"), ("보고서 만들기", "결과 올리기"),
@@ -859,6 +868,9 @@ let manifest = null, max = 4;
 if (req.op !== 'restart') {
   manifest = String(ann['kube-chatops.io/manifest'] ?? '');
   if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*\.ya?ml$/.test(manifest) || manifest.includes('..')) return refuse(`${tgt} 에 배포 파일 경로가 없거나 올바르지 않습니다 (어노테이션 \`kube-chatops.io/manifest\`).`);
+  // 파드에 어노테이션을 달 수 있는 사람이 다른 파일(보안 정책 등)을 가리키게 하지 못하도록, 그 네임스페이스의 폴더 안만 허용한다.
+  // 파일 안에 이 Deployment 가 있는지는 파일을 읽은 뒤(파일 고치기) 다시 본다.
+  if (!manifest.startsWith(`${req.namespace}/`)) return refuse(`${tgt} 의 배포 파일 \`${manifest}\` 이 \`${req.namespace}/\` 폴더 밖에 있어 고치지 않습니다.`);
   const n = Number(ann['kube-chatops.io/max-replicas'] ?? 4);
   max = Number.isInteger(n) && n >= 1 && n <= 50 ? n : 4;
 }
@@ -890,13 +902,25 @@ const cur = $('현재 파일').item.json;
 const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
 if (cur.statusCode !== 200) return refuse(`배포 저장소 파일 읽기 실패 (${cur.statusCode}).`);
 const src = Buffer.from(cur.body.content, 'base64').toString('utf8');
+// 파일을 문서(---)로 나눠, 이 Deployment(종류, 이름, 네임스페이스)의 문서만 고친다. 다른 문서의 replicas 를 바꾸지 않게.
+const block = (d, key) => (d.match(new RegExp(`^${key}:[ \\t]*\\n((?:[ \\t]+.*(?:\\n|$)|[ \\t]*\\n)*)`, 'm')) ?? [])[1] ?? '';
+const field = (b, key) => (b.match(new RegExp(`^  ${key}:[ \\t]*["']?([^"'\\s#]+)["']?[ \\t]*(?:#.*)?$`, 'm')) ?? [])[1] ?? null;
+const isTarget = d => /^kind:[ \t]*Deployment[ \t]*$/m.test(d) && field(block(d, 'metadata'), 'name') === req.deploy
+  && [null, req.namespace].includes(field(block(d, 'metadata'), 'namespace'));
+const parts = src.split(/(^---[ \t]*$)/m);
+const docs = parts.filter((p, i) => i % 2 === 0 && p.trim());
+const at = parts.findIndex((p, i) => i % 2 === 0 && isTarget(p));
+if (at < 0) return refuse(`배포 파일 \`${req.manifest}\` 에 Deployment \`${req.namespace}/${req.deploy}\` 가 없어 고치지 않습니다.`);
 let out, what, message;
 if (req.op === 'scale') {
-  const m = src.match(/^(\s*replicas: )(\d+)\s*$/m);
-  if (!m) return refuse('replicas 줄을 찾지 못했습니다.');
+  const doc = parts[at];
+  const spec = block(doc, 'spec');
+  const m = spec.match(/^(  replicas:[ \t]*)(\d+)[ \t]*$/m);
+  if (!m) return refuse('이 Deployment 의 spec 에서 replicas 줄을 찾지 못했습니다.');
   const n = Number(m[2]);
   if (n >= MAX_REPLICAS) return refuse(`\`${req.deploy}\` 는 이미 replicas ${n} 입니다 (최대 ${MAX_REPLICAS}). 더 늘리지 않습니다.`);
-  out = src.replace(m[0], `${m[1]}${n + 1}`);
+  parts[at] = doc.replace(spec, spec.replace(m[0], `${m[1]}${n + 1}`));
+  out = parts.join('');
   what = `replicas ${n} → ${n + 1}`;
   message = `${req.namespace}: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;
 } else {
@@ -911,7 +935,11 @@ if (req.op === 'scale') {
   // 마지막 변경이 이미 되돌리기면 또 되돌리지 않는다 (고장 난 상태로 돌아간다)
   if (/롤백|되돌|revert/i.test(pick.last_title)) return refuse(`마지막 변경이 이미 되돌리기입니다 ("${pick.last_title}"). 또 되돌리면 그 전 상태로 돌아가므로 실행하지 않았습니다.`);
   if (prev.statusCode !== 200) return refuse(`이전 버전 파일 읽기 실패 (${prev.statusCode}).`);
+  // 롤백은 파일 전체를 되돌린다. 다른 리소스까지 되돌리지 않게, 이 Deployment 하나만 든 파일에서만 한다.
+  if (docs.length !== 1) return refuse(`배포 파일 \`${req.manifest}\` 에 리소스가 ${docs.length}개 들어 있어 파일 전체를 되돌리지 않습니다. 사람이 직접 되돌리세요.`);
   out = Buffer.from(prev.body.content, 'base64').toString('utf8');
+  const before = out.split(/^---[ \t]*$/m).filter(p => p.trim());
+  if (before.length !== 1 || !isTarget(before[0])) return refuse(`이전 버전의 \`${req.manifest}\` 가 이 Deployment 하나만 든 파일이 아니라 되돌리지 않습니다.`);
   if (out === src) return refuse('직전 커밋과 내용이 같아 되돌릴 것이 없습니다.');
   const re = /image: \S+@sha256:([0-9a-f]{12})/;
   const img = (src.match(re)?.[1] ?? '') !== (out.match(re)?.[1] ?? '') ? ` (이미지 ${src.match(re)?.[1]} → ${out.match(re)?.[1]})` : ' (이미지는 그대로, 설정 변경 취소)';
@@ -934,7 +962,7 @@ const ok = [200, 201].includes($json.statusCode);
 const sha = ok ? $json.body.commit.sha : '';
 return [{ json: { ...req, result: ok ? (req.op === 'scale' ? 'scale_committed' : 'rollback_committed') : 'commit_failed',
   done: ok ? `\`${req.op}\` ${req.namespace}/${req.deploy} (${req.what})` : null,
-  note: ok ? `:rocket: <@${req.user_id}> 승인으로 \`${req.namespace}/${req.deploy}\` ${req.what} 커밋을 올렸습니다 (<${$json.body.commit.html_url}|${sha.slice(0, 7)}>). 배포 검사 → release → Argo CD 반영까지 3~5분 걸립니다.`
+  note: ok ? `:rocket: <@${req.user_id}> 승인으로 \`${req.namespace}/${req.deploy}\` ${req.what} 커밋을 올렸습니다 (파일 \`${req.manifest}\`) (<${$json.body.commit.html_url}|${sha.slice(0, 7)}>). 배포 검사 → release → Argo CD 반영까지 3~5분 걸립니다.`
     : `커밋 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];
 """
 ACT_REPLY = r"""
@@ -1020,6 +1048,24 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     ("카드 고치기", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
 ))
 
+# ---------------- WF-05 quarantine ----------------
+# WF-02 가 격리할 파드마다 한 번씩 부른다. 파드 하나: 조회 → 상한 확인 → 라벨 바꾸기 → 결과.
+W = WF["quarantine"]
+_POD = f"={{{{ '{K8S}/api/v1/namespaces/' + $('WF-02 에서 호출').item.json.namespace + '/pods/' + $('WF-02 에서 호출').item.json.pod }}}}"
+quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
+    node(W, "WF-02 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 300), {"inputSource": "passthrough"}),
+    http(W, "파드 조회", (220, 300), "GET", _POD, None, "k8s_actions"),
+    http(W, "격리 수 조회", (440, 300), "GET",
+         f"={{{{ '{K8S}/api/v1/namespaces/' + $('WF-02 에서 호출').item.json.namespace + '/pods?labelSelector={QUARANTINE_LABEL}%3Dtrue&limit=50' }}}}", None, "k8s_actions"),
+    code(W, "격리 계획", (660, 300), QUARANTINE_PLAN),
+    if_true(W, "격리 필요?", (880, 300), "={{ $json.do }}"),
+    # 연결이 끊기면(API 서버 재시작 등) 다시 시도한다. 같은 라벨 바꾸기라 두 번 해도 결과가 같다.
+    http(W, "격리", (1100, 200), "PATCH", _POD, "={{ JSON.stringify($json.patch) }}",
+         "k8s_actions", headers={"Content-Type": "application/merge-patch+json"}) | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 2000},
+    code(W, "결과", (1320, 300), QUARANTINE_RESULT),
+], links(("WF-02 에서 호출", "파드 조회"), ("파드 조회", "격리 수 조회"), ("격리 수 조회", "격리 계획"), ("격리 계획", "격리 필요?"),
+         ("격리 필요?", "격리", 0), ("격리 필요?", "결과", 1), ("격리", "결과")))
+
 # ---------------- WF-99 audit ----------------
 W = WF["audit"]
 ON_ERROR = """
@@ -1032,6 +1078,13 @@ ERROR_NOTICE = r"""
 // 워크플로가 중간에 실패하면 사용자는 아무 답도 받지 못한다 ("조사하고 있습니다" 가 그대로 남거나 버튼을 눌러도 무응답).
 // 어느 스레드였는지는 여기서 알 수 없으므로 알림 채널에 한 줄 올린다. 오류 글은 줄이고 Slack 서식 문자를 뺀다.
 const e = $json;
+// 같은 흐름의 같은 단계 실패는 30분에 한 번만 알린다. 결과 전달은 실패하면 agent 가 다시 보내므로 같은 실패가 되풀이된다.
+const seen = $getWorkflowStaticData('global');
+const key = `${e.flow}|${e.failed_node}`;
+const now = Date.now();
+for (const k of Object.keys(seen)) if (now - seen[k] > 30 * 60e3) delete seen[k];
+if (seen[key]) return [];
+seen[key] = now;
 const msg = String(e.error ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 200);
 return [{ json: { text: `:x: 자동화 흐름 *${String(e.flow).replace(/[<>`*_~|]/g, ' ')}* 가 \`${String(e.failed_node ?? '?').replace(/[<>`*_~|]/g, ' ')}\` 단계에서 실패했습니다. 진행 중이던 조사나 버튼 처리가 끝나지 않았을 수 있습니다.\n_${msg} · 실행 ${e.execution_id ?? '?'}_` } }];
 """
@@ -1050,7 +1103,7 @@ audit = workflow(W, "WF-99 audit (감사 로그)", [
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     for wf, fname in ((intake, "wf-01-intake.json"), (investigate, "wf-02-investigate.json"), (actions, "wf-03-actions.json"),
-                      (mlops, "wf-04-mlops.json"),
+                      (mlops, "wf-04-mlops.json"), (quarantine, "wf-05-quarantine.json"),
                       (audit, "wf-99-audit.json")):
         (OUT / fname).write_text(json.dumps(wf, ensure_ascii=False, indent=2) + "\n")
         print(fname, len(wf["nodes"]), "nodes")

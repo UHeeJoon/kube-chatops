@@ -84,7 +84,7 @@
         400
       ],
       "parameters": {
-        "jsCode": "// 워크플로가 중간에 실패하면 사용자는 아무 답도 받지 못한다 (\"조사하고 있습니다\" 가 그대로 남거나 버튼을 눌러도 무응답).\n// 어느 스레드였는지는 여기서 알 수 없으므로 알림 채널에 한 줄 올린다. 오류 글은 줄이고 Slack 서식 문자를 뺀다.\nconst e = $json;\nconst msg = String(e.error ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 200);\nreturn [{ json: { text: `:x: 자동화 흐름 *${String(e.flow).replace(/[<>`*_~|]/g, ' ')}* 가 \\`${String(e.failed_node ?? '?').replace(/[<>`*_~|]/g, ' ')}\\` 단계에서 실패했습니다. 진행 중이던 조사나 버튼 처리가 끝나지 않았을 수 있습니다.\\n_${msg} · 실행 ${e.execution_id ?? '?'}_` } }];"
+        "jsCode": "// 워크플로가 중간에 실패하면 사용자는 아무 답도 받지 못한다 (\"조사하고 있습니다\" 가 그대로 남거나 버튼을 눌러도 무응답).\n// 어느 스레드였는지는 여기서 알 수 없으므로 알림 채널에 한 줄 올린다. 오류 글은 줄이고 Slack 서식 문자를 뺀다.\nconst e = $json;\n// 같은 흐름의 같은 단계 실패는 30분에 한 번만 알린다. 결과 전달은 실패하면 agent 가 다시 보내므로 같은 실패가 되풀이된다.\nconst seen = $getWorkflowStaticData('global');\nconst key = `${e.flow}|${e.failed_node}`;\nconst now = Date.now();\nfor (const k of Object.keys(seen)) if (now - seen[k] > 30 * 60e3) delete seen[k];\nif (seen[key]) return [];\nseen[key] = now;\nconst msg = String(e.error ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 200);\nreturn [{ json: { text: `:x: 자동화 흐름 *${String(e.flow).replace(/[<>`*_~|]/g, ' ')}* 가 \\`${String(e.failed_node ?? '?').replace(/[<>`*_~|]/g, ' ')}\\` 단계에서 실패했습니다. 진행 중이던 조사나 버튼 처리가 끝나지 않았을 수 있습니다.\\n_${msg} · 실행 ${e.execution_id ?? '?'}_` } }];"
       }
     },
     {

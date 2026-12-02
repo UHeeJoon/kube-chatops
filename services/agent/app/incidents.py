@@ -70,7 +70,20 @@ SCHEMA = (
     "alter table incidents add column if not exists category text not null default 'ops'",
     "alter table incidents add column if not exists pods text[] not null default '{}'",
     "create index if not exists incidents_last_at on incidents (last_at desc)",
+    # 지금 조사 중인 알림 (12-03). 보고서가 나오기 전에 같은 알림이 또 오면 둘 다 조사하지 않게 한다. 조사가 끝나면 지운다.
+    """
+    create table if not exists incident_inflight (
+      id bigserial primary key,
+      thread_id text not null,
+      alertname text not null,
+      namespace text not null,
+      alert jsonb,
+      at timestamptz not null default now()
+    )
+    """,
 )
+# 조사 중 표시가 이보다 오래되면 끝나지 못한 것(파드가 죽음)으로 보고 무시한다. 작업 제한(300초)보다 넉넉하게.
+INFLIGHT_MINUTES = 15
 SEVERITY_RANK = {"critical": 3, "warning": 2, "ok": 1}
 # 타임라인 스냅숏에 쓰는 도구 (있을 때만 부른다. demo 의 보안·요청 기록)
 TIMELINE_TOOLS = (
@@ -126,12 +139,24 @@ async def snapshot(toolbox: Toolbox, alert: dict[str, Any] | None) -> dict[str, 
     return out
 
 
+# 알림이 무엇에 대한 것인지 알려 주는 라벨. 파드 라벨이 없는 알림(Deployment, 노드, PVC …)도 대상을 구분한다.
+TARGET_LABELS = ("pod", "deployment", "statefulset", "daemonset", "job_name", "service", "node", "instance", "persistentvolumeclaim")
+
+
 def alert_pods(alert: dict[str, Any] | None) -> set[str]:
-    return {str(a.get("labels", {}).get("pod")) for a in (alert or {}).get("alerts") or [] if a.get("labels", {}).get("pod")}
+    """알림의 대상들 ("라벨=값"). 이름은 예전 그대로 둔다."""
+    out: set[str] = set()
+    for a in (alert or {}).get("alerts") or []:
+        labels = a.get("labels") or {}
+        out |= {f"{k}={labels[k]}" for k in TARGET_LABELS if labels.get(k)}
+    return out
 
 
 def same_target(new: set[str], old: set[str]) -> bool:
-    """새 알림이 앞의 조사와 같은 대상인가. 새로 나타난 파드가 하나라도 있으면 다른 일로 본다 (다시 조사한다)."""
+    """새 알림이 앞의 조사와 같은 대상인가. 새로 나타난 대상이 하나라도 있으면 다른 일로 본다 (다시 조사한다).
+    대상 라벨이 없는 알림은 앞의 것에도 없을 때만 같다고 본다 (빈 집합은 무엇에나 포함되므로 따로 본다)."""
+    if not new:
+        return not old
     return new <= old
 
 
@@ -141,6 +166,12 @@ def repeat_answer(alertname: str, prior: dict[str, Any], minutes: int) -> str:
     return (f"{ago}분 전에 같은 알림(`{alertname}`)을 같은 대상에 대해 조사했습니다 (사건 #{prior['incident_id']}).\n"
             f"그때의 결론: {str(report.get('headline') or '')[:300]}\n"
             f"{minutes}분 안에 다시 온 알림이라 새로 조사하지 않았습니다. 상황이 달라졌으면 이 스레드에서 봇을 불러 다시 조사를 요청하세요.")
+
+
+def busy_answer(alertname: str, age_seconds: int) -> str:
+    ago = max(1, round(age_seconds / 60))
+    return (f"같은 알림(`{alertname}`)을 같은 대상에 대해 {ago}분 전부터 다른 스레드에서 조사하고 있습니다.\n"
+            "새로 조사하지 않았습니다. 그쪽 보고를 보세요. 상황이 다르면 이 스레드에서 봇을 불러 다시 조사를 요청하세요.")
 
 
 class Incidents:
@@ -214,6 +245,32 @@ class Incidents:
                 if same_target(alert_pods(alert), alert_pods(row["alert"])):
                     return {"incident_id": row["incident_id"], "age_seconds": row["age_seconds"], "report": row["report"]}
         return None
+
+    async def claim(self, alert: dict[str, Any], thread_id: str) -> tuple[int | None, dict[str, Any] | None]:
+        """조사를 시작한다고 표시한다. 같은 알림·같은 대상을 다른 스레드가 조사 중이면 (None, 그 조사) 를 돌려준다.
+        같은 알림 이름·네임스페이스끼리는 트랜잭션 잠금으로 줄을 세워, 동시에 온 둘이 모두 표시하지 못하게 한다."""
+        labels = (alert.get("alerts") or [{}])[0].get("labels") or {}
+        alertname, namespace = labels.get("alertname"), labels.get("namespace") or "-"
+        if not alertname:
+            return None, None
+        async with self.pool.connection() as conn, conn.transaction():
+            await conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"inflight|{alertname}|{namespace}",))
+            await conn.execute("delete from incident_inflight where at < now() - make_interval(mins => %s)", (INFLIGHT_MINUTES,))
+            cur = await conn.execute(
+                "select thread_id, alert, extract(epoch from now() - at)::int as age_seconds from incident_inflight "
+                "where alertname = %s and namespace = %s and thread_id <> %s order by at", (alertname, namespace, thread_id))
+            for row in await cur.fetchall():
+                if same_target(alert_pods(alert), alert_pods(row["alert"])):
+                    return None, {"thread_id": row["thread_id"], "age_seconds": row["age_seconds"]}
+            cur = await conn.execute("insert into incident_inflight (thread_id, alertname, namespace, alert) values (%s, %s, %s, %s) returning id",
+                                     (thread_id, alertname, namespace, Jsonb(alert)))
+            return (await cur.fetchone())["id"], None
+
+    async def release(self, claim_id: int | None) -> None:
+        if claim_id is None:
+            return
+        async with self.pool.connection() as conn:
+            await conn.execute("delete from incident_inflight where id = %s", (claim_id,))
 
     async def list(self, limit: int) -> list[dict[str, Any]]:
         async with self.pool.connection() as conn:

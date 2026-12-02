@@ -1,0 +1,271 @@
+{
+  "id": "kcwf05quaran0001",
+  "name": "WF-05 quarantine (파드 격리)",
+  "active": true,
+  "nodes": [
+    {
+      "id": "185f7988-232b-5ada-b40e-e7ca4688a7cd",
+      "name": "WF-02 에서 호출",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "200ae115-5875-59d2-8e3f-6dac85a14798",
+      "name": "파드 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $('WF-02 에서 호출').item.json.namespace + '/pods/' + $('WF-02 에서 호출').item.json.pod }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
+      "id": "6d5e47e6-c902-5e7c-8689-99363f73ee73",
+      "name": "격리 수 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $('WF-02 에서 호출').item.json.namespace + '/pods?labelSelector=security.kube-chatops/quarantine%3Dtrue&limit=50' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
+      "id": "6ef6f60b-11cd-5054-b738-ecacd0b4d54e",
+      "name": "격리 계획",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// 격리 계획: 파드의 라벨을 전부 떼고(→ Deployment·Service 에서 빠지고 새 파드가 대신 뜸) 격리 라벨을 붙인다.\n// 떼어 낸 라벨은 어노테이션에 남겨 어느 앱이었는지 알 수 있게 한다. 파드는 지우지 않는다 (증거 보존).\nconst q = $('WF-02 에서 호출').item.json;\nconst res = $('파드 조회').item.json;\n// 상한: 이미 격리된 파드가 많으면 더 격리하지 않는다. 격리하면 새 파드가 대신 뜨므로, 새 파드마다 걸리는 오탐이면 격리가 끝없이 쌓인다.\n// 목록 조회가 실패하면 상한 없이 진행한다 (격리 자체가 안전 조치라 막는 쪽보다 하는 쪽이 낫다).\nconst MAX_QUARANTINED = 3;\nconst held = $json.statusCode === 200 ? ($json.body?.items ?? []).length : 0;\nif (held >= MAX_QUARANTINED) return [{ json: { ...q, do: false, note: `격리된 파드가 이미 ${held}개라 자동 격리를 멈춤 (상한 ${MAX_QUARANTINED}). 같은 탐지가 새 파드마다 반복되는지 사람이 확인 필요` } }];\nif (res.statusCode === 404) return [{ json: { ...q, do: false, note: '파드가 이미 없음' } }];\nif (res.statusCode === 403) return [{ json: { ...q, do: false, note: `${q.namespace} 는 자동 조치 대상 네임스페이스가 아님 (조치 계정의 RoleBinding 없음)` } }];\nif (res.statusCode !== 200) return [{ json: { ...q, do: false, note: `파드 조회 실패 (${res.statusCode})` } }];\nconst labels = res.body.metadata?.labels ?? {};\nif (labels['security.kube-chatops/quarantine'] === 'true') return [{ json: { ...q, do: false, already: true, note: '이미 격리됨' } }];\nconst patch = { metadata: {\n  labels: { ...Object.fromEntries(Object.keys(labels).map(k => [k, null])), 'security.kube-chatops/quarantine': 'true' },\n  annotations: { 'security.kube-chatops/original-labels': JSON.stringify(labels),\n                 'security.kube-chatops/quarantined-at': new Date().toISOString(),\n                 'security.kube-chatops/reason': q.reason } } };\nreturn [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, patch } }];"
+      }
+    },
+    {
+      "id": "caed63cc-3085-5bcc-a56f-15b83914d2c9",
+      "name": "격리 필요?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "aa41beef-fc80-5c80-9294-0024cd7dd653",
+              "leftValue": "={{ $json.do }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "413d3091-d8bc-539a-8af9-5e024ed073c0",
+      "name": "격리",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $('WF-02 에서 호출').item.json.namespace + '/pods/' + $('WF-02 에서 호출').item.json.pod }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/merge-patch+json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.patch) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "7f73b8c3-8108-5a8e-a4ac-60d80fceb961",
+      "name": "결과",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// 파드 하나의 격리 결과 (WF-02 의 격리 반영이 모은다)\nconst q = $('WF-02 에서 호출').item.json;\nconst plan = $('격리 계획').item.json;\nif (!plan.do) return [{ json: { ...q, done: !!plan.already, note: plan.note ?? '' } }];\nconst ok = $json.statusCode === 200;\nreturn [{ json: { ...q, app: plan.app, node: plan.node, done: ok,\n  note: ok ? '격리함' : `격리 실패 (${$json.statusCode} ${JSON.stringify($json.body?.message ?? '').slice(0, 120)})` } }];"
+      }
+    }
+  ],
+  "connections": {
+    "WF-02 에서 호출": {
+      "main": [
+        [
+          {
+            "node": "파드 조회",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "파드 조회": {
+      "main": [
+        [
+          {
+            "node": "격리 수 조회",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 수 조회": {
+      "main": [
+        [
+          {
+            "node": "격리 계획",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 계획": {
+      "main": [
+        [
+          {
+            "node": "격리 필요?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 필요?": {
+      "main": [
+        [
+          {
+            "node": "격리",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "결과",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리": {
+      "main": [
+        [
+          {
+            "node": "결과",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "kcwf99audit00001"
+  },
+  "pinData": {},
+  "tags": []
+}

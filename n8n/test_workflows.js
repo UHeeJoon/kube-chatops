@@ -3,14 +3,21 @@ const fs = require('fs');
 const dir = process.argv[2];
 const load = f => JSON.parse(fs.readFileSync(`${dir}/${f}`, 'utf8'));
 const codeOf = (wf, name) => wf.nodes.find(n => n.name === name).parameters.jsCode;
-const run = (code, $json, nodes = {}) => new Function('$json', '$', '$execution', 'Buffer', code)($json, n => ({ item: { json: nodes[n] }, isExecuted: n in nodes }), { id: 'x1' }, Buffer);
+// nodes: 노드 이름 → 출력 (배열이면 항목 여럿). input: 이 노드에 들어온 항목들 (없으면 $json 하나)
+const items = v => (Array.isArray(v) ? v : [v]).map(json => ({ json }));
+const staticData = {};
+const run = (code, $json, nodes = {}, input) => new Function('$json', '$', '$input', '$execution', 'Buffer', '$getWorkflowStaticData', code)(
+  $json, n => ({ item: { json: nodes[n] }, first: () => items(nodes[n])[0], all: () => items(nodes[n]), isExecuted: n in nodes }),
+  { all: () => items(input ?? $json), first: () => items(input ?? $json)[0] }, { id: 'x1' }, Buffer, () => staticData);
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exitCode = 1; } else console.log('ok  ', m); };
 const b64 = s => Buffer.from(s).toString('base64');
 
 const act = load('wf-03-actions.json');
 const req = { op: 'rollback', deploy: 'demo-app', namespace: 'demo', user_id: 'U1', message_ts: '1000', manifest: 'demo/demo-app/deployment.yaml', max_replicas: 4 };
-const cur = { statusCode: 200, body: { content: b64('image: x@sha256:aaaaaaaaaaaa1\nreplicas: 2\n'), sha: 's' } };
-const prev = { statusCode: 200, body: { content: b64('image: x@sha256:bbbbbbbbbbbb1\nreplicas: 2\n') } };
+const depDoc = (img, replicas = 2, name = 'demo-app') => `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ${name}\n  namespace: demo\nspec:\n  replicas: ${replicas}\n  template:\n    spec:\n      containers:\n        - image: x@sha256:${img}\n`;
+const file = text => ({ statusCode: 200, body: { content: b64(text), sha: 's' } });
+const cur = file(depDoc('aaaaaaaaaaaa1'));
+const prev = file(depDoc('bbbbbbbbbbbb1'));
 const edit = codeOf(act, '파일 고치기');
 let pick = run(codeOf(act, '직전 커밋'), { body: [{ sha: 'abcdef123', commit: { message: 'demo: 새 이미지', committer: { date: new Date(900e3).toISOString() } } }, { sha: 'p1' }] }, { '대상 판단': req });
 assert(pick[0].json.last_at && pick[0].json.prev_sha === 'p1', '직전 커밋: 시각과 이전 sha');
@@ -21,6 +28,24 @@ out = run(edit, prev, { '대상 판단': req, '현재 파일': cur, '직전 커�
 assert(out[0].json.ok === false && /보고서가 올라온 뒤/.test(out[0].json.note), '보고서 뒤에 바뀐 파일은 롤백하지 않는다');
 out = run(edit, cur, { '대상 판단': { ...req, op: 'scale' }, '현재 파일': cur });
 assert(out[0].json.ok === true && /replicas 2 → 3/.test(out[0].json.what), '증설은 그대로 동작');
+
+// 여러 문서가 든 파일: 이 Deployment 의 spec.replicas 만 바꾼다
+const pdb = 'apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: x\nspec:\n  replicas: 7\n';
+const multi = file(`${pdb}---\n${depDoc('aaaaaaaaaaaa1', 2)}---\n${depDoc('cccccccccccc1', 1, 'other')}`);
+out = run(edit, multi, { '대상 판단': { ...req, op: 'scale' }, '현재 파일': multi });
+const after = Buffer.from(out[0].json.put?.content ?? '', 'base64').toString();
+assert(out[0].json.ok === true && /replicas: 7/.test(after) && /name: demo-app\n  namespace: demo\nspec:\n  replicas: 3/.test(after) && /name: other\n  namespace: demo\nspec:\n  replicas: 1/.test(after), '증설: 여러 문서 중 이 Deployment 의 replicas 만');
+const none = file(depDoc('aaaaaaaaaaaa1', 2, 'someone-else'));
+out = run(edit, none, { '대상 판단': { ...req, op: 'scale' }, '현재 파일': none });
+assert(out[0].json.ok === false && /Deployment `demo\/demo-app` 가 없어/.test(out[0].json.note), '파일에 이 Deployment 가 없으면 고치지 않는다');
+const policy = file('apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: demo-app\nspec:\n  replicas: 1\n');
+out = run(edit, policy, { '대상 판단': { ...req, op: 'scale' }, '현재 파일': policy });
+assert(out[0].json.ok === false, '같은 이름의 다른 종류(보안 정책)는 고치지 않는다');
+pick = run(codeOf(act, '직전 커밋'), { body: [{ sha: 'abcdef123', commit: { message: 'demo: 새 이미지', committer: { date: new Date(900e3).toISOString() } } }, { sha: 'p1' }] }, { '대상 판단': req });
+out = run(edit, multi, { '대상 판단': req, '현재 파일': multi, '직전 커밋': pick[0].json });
+assert(out[0].json.ok === false && /리소스가 3개/.test(out[0].json.note), '롤백: 여러 리소스가 든 파일은 되돌리지 않는다');
+out = run(edit, policy, { '대상 판단': req, '현재 파일': cur, '직전 커밋': pick[0].json });
+assert(out[0].json.ok === false && /이전 버전/.test(out[0].json.note), '롤백: 이전 버전이 이 Deployment 가 아니면 되돌리지 않는다');
 
 out = run(edit, cur, { '대상 판단': { ...req, op: 'scale', max_replicas: 2 }, '현재 파일': cur });
 assert(out[0].json.ok === false && /최대 2/.test(out[0].json.note), '증설 상한은 Deployment 가 선언한 값을 따른다');
@@ -44,6 +69,8 @@ assert(j.ok === true && j.manifest === 'shop/cart-api/deployment.yaml' && j.max_
 assert(judge('scale', dep({ 'kube-chatops.io/actions': 'scale' })).ok === false, '파일 경로가 없으면 증설 거절');
 for (const bad of ['../other/deployment.yaml', 'a/../../b.yaml', '/etc/x.yaml', 'a/b.yaml?ref=x', 'a/b.json', 'a b.yaml'])
   assert(judge('scale', dep({ 'kube-chatops.io/actions': 'scale', 'kube-chatops.io/manifest': bad })).ok === false, `이상한 파일 경로는 거절: ${bad}`);
+for (const outside of ['security/policy.yaml', 'demo-other/x/deployment.yaml', 'mlops/x.yaml'])
+  assert(judge('scale', dep({ 'kube-chatops.io/actions': 'scale', 'kube-chatops.io/manifest': outside })).ok === false, `네임스페이스 폴더 밖의 파일은 거절: ${outside}`);
 assert(JSON.stringify(act).includes('demo-app') === false, 'WF-03 에 앱 이름이 박혀 있지 않다');
 
 const inv = load('wf-02-investigate.json');
@@ -57,20 +84,46 @@ const err = run(codeOf(aud, '오류 정리'), { workflow: { name: 'WF-02 <!chann
 const note = run(codeOf(aud, '오류 알림 글'), err[0].json);
 assert(/WF-02/.test(note[0].json.text) && !/<!channel>|<@U1>/.test(note[0].json.text) && /실행 77/.test(note[0].json.text), '오류 알림 글: 서식 문자 제거');
 assert(aud.connections['오류 정리'].main[0].length === 2, '오류 정리 → 감사 + 알림');
+assert(run(codeOf(aud, '오류 알림 글'), err[0].json).length === 0, '같은 흐름·단계의 오류 알림은 30분에 한 번');
+assert(run(codeOf(aud, '오류 알림 글'), { ...err[0].json, failed_node: '다른 단계' }).length === 1, '다른 단계의 오류는 알린다');
+const hook = inv.nodes.find(n => n.name === '조사 결과'), alertHook = inv.nodes.find(n => n.name === 'Alertmanager');
+assert(hook.parameters.responseMode === 'lastNode' && alertHook.parameters.responseMode === 'onReceived', '결과 webhook 은 흐름이 끝난 뒤 답한다 (실패하면 agent 가 다시 보낸다)');
 
 // 알림 글: Slack 표기 제거
 const dirty = alertOf('demo-app-abc-1'); dirty.body.alerts[0].annotations.summary = '공격 <!channel> <@U1> <http://evil|여기>';
 assert(!/<!channel>|<@U1>|<http/.test(run(prep, dirty)[0].json.title), '알림 글에서 Slack 표기 제거');
 
-// 격리 상한
-const plan = codeOf(inv, '격리 계획');
-const q = { quarantine: { namespace: 'demo', pod: 'demo-app-abc-1', reason: 'DemoCompromiseBlocked' } };
+// 격리 상한 (WF-05 가 파드 하나씩)
+const qwf = load('wf-05-quarantine.json');
+const plan = codeOf(qwf, '격리 계획');
+const q = { 'WF-02 에서 호출': { namespace: 'demo', pod: 'demo-app-abc-1', reason: 'DemoCompromiseBlocked' } };
 const podRes = { statusCode: 200, body: { metadata: { labels: { 'app.kubernetes.io/name': 'demo-app' } }, spec: { nodeName: 'n1' } } };
 const listOf = n => ({ statusCode: 200, body: { items: Array(n).fill({}) } });
-assert(run(plan, listOf(1), { '알림 정리': q, '파드 조회': podRes })[0].json.do === true, '격리 1개: 격리한다');
-const capped = run(plan, listOf(3), { '알림 정리': q, '파드 조회': podRes })[0].json;
+assert(run(plan, listOf(1), { ...q, '파드 조회': podRes })[0].json.do === true, '격리 1개: 격리한다');
+const capped = run(plan, listOf(3), { ...q, '파드 조회': podRes })[0].json;
 assert(capped.do === false && /상한/.test(capped.note), '격리 3개: 상한으로 멈춘다');
-assert(run(plan, { statusCode: 403 }, { '알림 정리': q, '파드 조회': podRes })[0].json.do === true, '목록 조회 실패: 상한 없이 격리한다');
+assert(run(plan, { statusCode: 403 }, { ...q, '파드 조회': podRes })[0].json.do === true, '목록 조회 실패: 상한 없이 격리한다');
+
+
+// 묶음 하나에 레플리카 둘: 둘 다 격리 대상이고, 같은 파드는 한 번
+const two = alertOf('demo-app-abc-1'); two.body.alerts.push({ ...two.body.alerts[0], startsAt: '2026-11-28T00:01:00Z', labels: { ...two.body.alerts[0].labels, pod: 'demo-app-abc-2' } }, two.body.alerts[0]);
+const prepped = run(prep, two)[0].json;
+assert(prepped.quarantines.map(x => x.pod).join() === 'demo-app-abc-2,demo-app-abc-1', '묶음 안의 격리 대상 파드를 모두, 최근 것부터, 한 번씩');
+assert(JSON.stringify(run(codeOf(inv, '격리 목록'), prepped).map(x => x.json.pod)) === '["demo-app-abc-2","demo-app-abc-1"]', '격리 목록: 대상마다 항목 하나');
+const wf05 = inv.nodes.find(n => n.name === '격리 (WF-05)');
+assert(wf05.parameters.mode === 'each' && wf05.parameters.options.waitForSubWorkflow === true && wf05.parameters.workflowId.value === qwf.id, '대상마다 WF-05 를 차례로 부르고 결과를 기다린다');
+const merged = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [
+  { namespace: 'demo', pod: 'demo-app-abc-2', done: true, note: '격리함' },
+  { namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '격리된 파드가 이미 3개라 자동 격리를 멈춤' }])[0].json;
+assert(/선 조치: 파드 격리\* `demo-app-abc-2`/.test(merged.title) && /격리하지 못함: `demo-app-abc-1` · 격리된 파드가 이미 3개/.test(merged.title), '격리 반영: 된 것과 못 한 것을 모두 글에');
+assert(/demo-app-abc-2 를 이미 격리/.test(merged.question) && /실패한 파드: demo-app-abc-1/.test(merged.question), '격리 반영: 조사 질문에도');
+const res05 = codeOf(qwf, '결과');
+assert(run(res05, { statusCode: 200 }, { ...q, '격리 계획': { do: true, app: 'demo-app' } })[0].json.done === true, 'WF-05 결과: 라벨 바꾸기 성공');
+assert(run(res05, { statusCode: 422, body: { message: 'x' } }, { ...q, '격리 계획': { do: true } })[0].json.done === false, 'WF-05 결과: 실패');
+assert(run(res05, {}, { ...q, '격리 계획': { do: false, already: true, note: '이미 격리됨' } })[0].json.done === true, 'WF-05 결과: 이미 격리된 것은 된 것으로');
+const patch05 = qwf.nodes.find(n => n.name === '격리');
+assert(patch05.retryOnFail === true && patch05.maxTries === 3, 'WF-05 격리: 연결 실패는 다시 시도');
+assert(qwf.connections['격리 필요?'].main[1][0].node === '결과' && qwf.connections['격리'].main[0][0].node === '결과', 'WF-05: 두 갈래 모두 결과로');
 
 // 보고서: 보안 알림 조사에는 승인 버튼이 없다
 const rep = codeOf(inv, '보고서 만들기');
