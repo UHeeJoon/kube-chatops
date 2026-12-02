@@ -133,6 +133,15 @@ const patch05 = qwf.nodes.find(n => n.name === '격리');
 assert(patch05.retryOnFail === true && patch05.maxTries === 3, 'WF-05 격리: 연결 실패는 다시 시도');
 assert(qwf.connections['격리 필요?'].main[1][0].node === '결과' && qwf.connections['격리'].main[0][0].node === '결과', 'WF-05: 두 갈래 모두 결과로');
 
+// 재시작: 읽은 판을 조건으로 걸어 동시에 두 번 재시작하지 않는다
+{
+  const plan = run(codeOf(act, '재시작 판단'), {}, { '대상 판단': { op: 'restart', namespace: 'demo', deploy: 'demo-app', user_id: 'U1' },
+    'Deployment 확인': { statusCode: 200, body: { metadata: { resourceVersion: '123' }, spec: { replicas: 2, template: { metadata: { annotations: {} } } } } } })[0].json;
+  assert(plan.ok && plan.patch.metadata.resourceVersion === '123', '재시작 PATCH 에 resourceVersion 조건');
+  const conflict = run(codeOf(act, '재시작 결과'), { statusCode: 409, body: {} }, { '재시작 판단': plan })[0].json;
+  assert(conflict.done === null && /방금 바뀌어/.test(conflict.note), '재시작 409: 겹친 승인은 하지 않았다고 알린다');
+}
+
 // 보고서: 보안 알림 조사에는 승인 버튼이 없다
 const rep = codeOf(inv, '보고서 만들기');
 const body = { statusCode: 200, body: { report: { status: 'warning', headline: 'h', actions: [{ type: 'restart', target: 'demo/deployment/demo-app', reason: 'r', risk: 'low' }] }, usage: {}, injection_suspected: [] } };

@@ -425,7 +425,7 @@
         440
       ],
       "parameters": {
-        "jsCode": "// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).\nconst req = $('대상 판단').item.json;\nconst res = $('Deployment 확인').item.json;\nconst last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernetes.io/restartedAt'];\nconst ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;\nif (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\\`${req.deploy}\\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];\nconst now = new Date().toISOString();\nreturn [{ json: { ...req, ok: true, replicas: res.body.spec?.replicas ?? null,\n  patch: { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];"
+        "jsCode": "// 지금 상태를 보고 재시작해도 되는지 정한다. 5분 안에 다시 시작한 적이 있으면 거절 (버튼 연타, 재시작 반복 방지).\nconst req = $('대상 판단').item.json;\nconst res = $('Deployment 확인').item.json;\nconst last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernetes.io/restartedAt'];\nconst ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;\nif (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\\`${req.deploy}\\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];\nconst now = new Date().toISOString();\n// 읽은 판(resourceVersion)을 조건으로 건다. 다른 보고서의 재시작 승인이 그 사이 먼저 바꿨으면 API 서버가 409 로 거절한다.\nreturn [{ json: { ...req, ok: true, replicas: res.body.spec?.replicas ?? null,\n  patch: { metadata: { resourceVersion: res.body.metadata?.resourceVersion }, spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];"
       }
     },
     {
@@ -515,7 +515,7 @@
         380
       ],
       "parameters": {
-        "jsCode": "const req = $('재시작 판단').item.json;\nconst ok = $json.statusCode === 200;\nreturn [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\\`restart\\` ${req.namespace}/${req.deploy}` : null,\n  note: ok ? `:arrows_counterclockwise: <@${req.user_id}> 승인으로 \\`${req.namespace}/${req.deploy}\\` 를 재시작합니다 (파드 ${req.replicas ?? '?'}개를 하나씩 교체, 1분쯤 걸림).`\n    : `재시작 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];"
+        "jsCode": "const req = $('재시작 판단').item.json;\nconst ok = $json.statusCode === 200;\nreturn [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\\`restart\\` ${req.namespace}/${req.deploy}` : null,\n  note: ok ? `:arrows_counterclockwise: <@${req.user_id}> 승인으로 \\`${req.namespace}/${req.deploy}\\` 를 재시작합니다 (파드 ${req.replicas ?? '?'}개를 하나씩 교체, 1분쯤 걸림).`\n    : $json.statusCode === 409 ? `\\`${req.namespace}/${req.deploy}\\` 가 방금 바뀌어(다른 승인으로 재시작 중일 수 있음) 재시작하지 않았습니다. 상태를 본 뒤 필요하면 다시 조사하세요.`\n    : `재시작 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];"
       }
     },
     {

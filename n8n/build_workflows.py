@@ -935,14 +935,16 @@ const last = res.body.spec?.template?.metadata?.annotations?.['kubectl.kubernete
 const ago = last ? (Date.now() - Date.parse(last)) / 60000 : Infinity;
 if (ago < 5) return [{ json: { ...req, ok: false, result: 'refused', note: `\`${req.deploy}\` 는 ${Math.round(ago)}분 전에 재시작했습니다. 5분 안에는 다시 하지 않습니다.` } }];
 const now = new Date().toISOString();
+// 읽은 판(resourceVersion)을 조건으로 건다. 다른 보고서의 재시작 승인이 그 사이 먼저 바꿨으면 API 서버가 409 로 거절한다.
 return [{ json: { ...req, ok: true, replicas: res.body.spec?.replicas ?? null,
-  patch: { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];
+  patch: { metadata: { resourceVersion: res.body.metadata?.resourceVersion }, spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now, 'kube-chatops/restarted-by': `slack:${req.user_id}` } } } } } } }];
 """
 RESTART_DONE = r"""
 const req = $('재시작 판단').item.json;
 const ok = $json.statusCode === 200;
 return [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\`restart\` ${req.namespace}/${req.deploy}` : null,
   note: ok ? `:arrows_counterclockwise: <@${req.user_id}> 승인으로 \`${req.namespace}/${req.deploy}\` 를 재시작합니다 (파드 ${req.replicas ?? '?'}개를 하나씩 교체, 1분쯤 걸림).`
+    : $json.statusCode === 409 ? `\`${req.namespace}/${req.deploy}\` 가 방금 바뀌어(다른 승인으로 재시작 중일 수 있음) 재시작하지 않았습니다. 상태를 본 뒤 필요하면 다시 조사하세요.`
     : `재시작 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];
 """
 GIT_EDIT = r"""
