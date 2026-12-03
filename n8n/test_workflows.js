@@ -109,11 +109,16 @@ const qwf = load('wf-05-quarantine.json');
 const plan = codeOf(qwf, '격리 계획');
 const q = { 'WF-02 에서 호출': { namespace: 'demo', pod: 'demo-app-abc-1', reason: 'DemoCompromiseBlocked' } };
 const podRes = { statusCode: 200, body: { metadata: { labels: { 'app.kubernetes.io/name': 'demo-app' } }, spec: { nodeName: 'n1' } } };
-const listOf = n => ({ statusCode: 200, body: { items: Array(n).fill({}) } });
+const qPod = app => ({ metadata: { annotations: { 'security.kube-chatops/original-labels': JSON.stringify({ 'app.kubernetes.io/name': app }) } } });
+const listOf = (n, app = 'demo-app') => ({ statusCode: 200, body: { items: Array(n).fill(qPod(app)) } });
 assert(run(plan, listOf(1), { ...q, '파드 조회': podRes })[0].json.do === true, '격리 1개: 격리한다');
 const capped = run(plan, listOf(3), { ...q, '파드 조회': podRes })[0].json;
 assert(capped.do === false && /상한/.test(capped.note), '격리 3개: 상한으로 멈춘다');
 assert(run(plan, { statusCode: 403 }, { ...q, '파드 조회': podRes })[0].json.do === true, '목록 조회 실패: 상한 없이 격리한다');
+assert(run(plan, listOf(5, 'attack-lab'), { ...q, '파드 조회': podRes })[0].json.do === true, '다른 앱의 격리 파드는 상한에 세지 않는다');
+const mixed = { statusCode: 200, body: { items: [...listOf(2).body.items, ...listOf(4, 'attack-lab').body.items, { metadata: {} }] } };
+assert(run(plan, mixed, { ...q, '파드 조회': podRes })[0].json.do === true, '같은 앱 2개 + 다른 것: 격리한다');
+assert(run(plan, listOf(3), { ...q, '파드 조회': { ...podRes, body: { ...podRes.body, metadata: { labels: {} } } } })[0].json.do === false, '앱 라벨이 없으면 전부 센다');
 
 
 // 묶음 하나에 레플리카 둘: 둘 다 격리 대상이고, 같은 파드는 한 번

@@ -293,9 +293,13 @@ const q = $('WF-02 에서 호출').item.json;
 const res = $('파드 조회').item.json;
 // 상한: 이미 격리된 파드가 많으면 더 격리하지 않는다. 격리하면 새 파드가 대신 뜨므로, 새 파드마다 걸리는 오탐이면 격리가 끝없이 쌓인다.
 // 목록 조회가 실패하면 상한 없이 진행한다 (격리 자체가 안전 조치라 막는 쪽보다 하는 쪽이 낫다).
+// 상한은 같은 앱(원래 라벨의 app.kubernetes.io/name)의 격리 파드만 센다 (12-03, 보안 검토 9).
+// 다른 앱이나 공격 재현(attack-lab)이 남긴 격리 파드로 이 앱의 자동 격리가 멈추지 않게. 앱 라벨이 없으면 전부 센다.
 const MAX_QUARANTINED = 3;
-const held = $json.statusCode === 200 ? ($json.body?.items ?? []).length : 0;
-if (held >= MAX_QUARANTINED) return [{ json: { ...q, do: false, note: `격리된 파드가 이미 ${held}개라 자동 격리를 멈춤 (상한 ${MAX_QUARANTINED}). 같은 탐지가 새 파드마다 반복되는지 사람이 확인 필요` } }];
+const app = res.statusCode === 200 ? (res.body.metadata?.labels?.['app.kubernetes.io/name'] ?? null) : null;
+const appOf = p => { try { return JSON.parse(p.metadata?.annotations?.['security.kube-chatops/original-labels'] ?? '{}')['app.kubernetes.io/name'] ?? null; } catch { return null; } };
+const held = $json.statusCode === 200 ? ($json.body?.items ?? []).filter(p => app === null || appOf(p) === app).length : 0;
+if (held >= MAX_QUARANTINED) return [{ json: { ...q, do: false, note: `${app ?? '이 네임스페이스'} 의 격리된 파드가 이미 ${held}개라 자동 격리를 멈춤 (상한 ${MAX_QUARANTINED}). 같은 탐지가 새 파드마다 반복되는지 사람이 확인 필요` } }];
 if (res.statusCode === 404) return [{ json: { ...q, do: false, note: '파드가 이미 없음' } }];
 if (res.statusCode === 403) return [{ json: { ...q, do: false, note: `${q.namespace} 는 자동 조치 대상 네임스페이스가 아님 (조치 계정의 RoleBinding 없음)` } }];
 if (res.statusCode !== 200) return [{ json: { ...q, do: false, note: `파드 조회 실패 (${res.statusCode})` } }];
