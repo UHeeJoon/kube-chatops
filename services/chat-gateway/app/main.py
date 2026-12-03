@@ -235,6 +235,7 @@ async def _kubescope_answer(reply_to: int, key: str, text: str, blocks: list[dic
     if token is None or not token.get_secret_value():
         raise RuntimeError("KUBESCOPE_HOOK_TOKEN 이 없습니다")
     async with state["session"].post(
+        # run(실행 내역)은 KubeScope c694248 부터 받는다. 그 전 KubeScope 는 모르는 필드라 답 전체를 거절한다 (배포 순서: KubeScope 먼저).
         settings.kubescope_hook_url, json=kubescope.answer(reply_to, key, text, blocks, run),
         headers={"Authorization": f"Bearer {token.get_secret_value()}"},
         timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
