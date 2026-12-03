@@ -69,3 +69,17 @@ def test_actions_names_and_payload_key():
     assert names(f":white_check_mark: 재시작 · <@kubescope:{uid}> 승인", {uid: "김서연"}) == ":white_check_mark: 재시작 · *김서연* (KubeScope) 승인"
     assert rename([{"text": {"text": f"<@kubescope:{uid}>"}}], {})[0]["text"]["text"] == "*KubeScope 사용자* (KubeScope)"
     assert names("<@U0B330BGTJA> 승인", {uid: "x"}) == "<@U0B330BGTJA> 승인"
+
+
+def test_run_of_cleans_and_answer_carries_it():
+    from app.kubescope import answer, run_of
+
+    assert run_of(None) is None and run_of({"run": "x"}) is None
+    run = run_of({"run": {"result": "answer", "seconds": "12.5", "cost_usd": 0.0123, "llm_calls": 3, "tool_calls": 2, "model": "m",
+                          "tools": [{"tool": "k8s__get_events", "args": {"namespace": "demo"}, "status": "ok", "ms": 80}, "junk"],
+                          "denied": ["loki__search_logs"], "extra": "dropped"}})
+    assert run["seconds"] == 12.5 and run["llm_calls"] == 3 and len(run["tools"]) == 1 and "extra" not in run
+    assert answer(5, "k", "답", None, run)["run"]["tools"][0]["tool"] == "k8s__get_events"
+    assert "run" not in answer(5, "k", "답", None)
+    big = run_of({"run": {"tools": [{"tool": "t", "args": {"q": "x" * 2000}} for _ in range(50)]}})
+    assert all(t["args"] == {} for t in big["tools"])

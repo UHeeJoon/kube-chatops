@@ -38,6 +38,8 @@ class Toolbox:
         # 나머지 도구는 scope 안에서만. KubeScope 토큰이 없으면 KubeScope 도구를 빼고 시작한다.
         self.delegation = delegation
         self.denied: list[str] = []  # 범위 밖이라 부르지 않은 도구 (감사·보고용)
+        # 이번 요청에서 부른 도구: 이름, 인자, 결과(ok|error|denied), 걸린 ms. 돌려받은 내용은 넣지 않는다 (감사 기록용)
+        self.calls: list[dict[str, Any]] = []
         self._stack = AsyncExitStack()
         self._clients: dict[str, Client] = {}
         self.tools: list[dict[str, Any]] = []
@@ -76,6 +78,7 @@ class Toolbox:
             reason = check(full_name, args, self.delegation.scope)
             if reason is not None:
                 self.denied.append(full_name)
+                self.calls.append({"tool": full_name, "args": args, "status": "denied", "ms": 0})
                 TOOL_CALLS.labels(server, tool, "denied").inc()
                 log.info("범위 밖 도구 호출을 막음: %s", full_name)
                 return f"<tool_output>\n{reason}\n</tool_output>", True
@@ -94,6 +97,7 @@ class Toolbox:
                 text, is_error, status = f"도구 호출 실패: {type(e).__name__}: {e}", True, "error"
         TOOL_CALLS.labels(server, tool, status).inc()
         TOOL_SECONDS.labels(server).observe(time.perf_counter() - start)
+        self.calls.append({"tool": full_name, "args": args, "status": status, "ms": round((time.perf_counter() - start) * 1000)})
         limit = settings.max_tool_result_chars
         if len(text) > limit:
             text = text[:limit] + "\n...[잘림]"

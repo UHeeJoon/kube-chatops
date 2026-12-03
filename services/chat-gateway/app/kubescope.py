@@ -7,6 +7,7 @@ Slack 전송이 먼저이고, 여기서 실패해도 Slack 쪽 결과는 바뀌�
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 from typing import Any
@@ -82,11 +83,49 @@ def key_thread(key: str) -> int:
     return int(m.group(1))
 
 
-def answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """KubeScope 질문에 대한 답 (n8n 이 Slack 에 쓰듯 보낸 글)."""
+def answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None, run: dict[str, Any] | None = None) -> dict[str, Any]:
+    """KubeScope 질문에 대한 답 (n8n 이 Slack 에 쓰듯 보낸 글). run 은 마지막 답에만: KubeScope 가 감사 기록에 남긴다."""
     body, links = plain(body_text(text, blocks))
     first = (body.splitlines() or ["답"])[0]
-    return {"kind": "answer", "reply_to": reply_to, "key": key, "title": first[:120] or "답", "text": body[:4000], "links": links}
+    out = {"kind": "answer", "reply_to": reply_to, "key": key, "title": first[:120] or "답", "text": body[:4000], "links": links}
+    if run:
+        out["run"] = run
+    return out
+
+
+RUN_MAX = 32_000
+
+
+def run_of(meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """n8n 이 답에 붙인 실행 내역 (kubescope.run). 모양이 틀리거나 너무 크면 버린다 (답은 그대로 보낸다)."""
+    run = (meta or {}).get("run")
+    if not isinstance(run, dict):
+        return None
+    tools = [t for t in run.get("tools") or [] if isinstance(t, dict)][:50]
+    out = {
+        "result": str(run.get("result") or "")[:40],
+        "seconds": _num(run.get("seconds")),
+        "cost_usd": _num(run.get("cost_usd")),
+        "llm_calls": int(_num(run.get("llm_calls"))),
+        "tool_calls": int(_num(run.get("tool_calls"))),
+        "model": str(run.get("model") or "")[:80],
+        "stopped_by": str(run.get("stopped_by") or "")[:40],
+        "tools": [{"tool": str(t.get("tool") or "")[:120], "args": t.get("args") if isinstance(t.get("args"), dict) else {},
+                   "status": str(t.get("status") or "")[:10], "ms": int(_num(t.get("ms")))} for t in tools],
+        "denied": [str(x)[:120] for x in (run.get("denied") or [])][:50],
+    }
+    if len(json.dumps(out, ensure_ascii=False)) > RUN_MAX:  # 인자가 큰 도구 호출이 많으면 인자를 뺀다
+        for t in out["tools"]:
+            t["args"] = {}
+    return out
+
+
+def _num(v: Any) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return x if x == x and abs(x) < 1e9 else 0.0
 
 
 _ACTION = re.compile(r"^(act|sec|mlops)_[a-z_]{1,40}$")

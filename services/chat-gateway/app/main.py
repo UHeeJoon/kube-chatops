@@ -229,13 +229,13 @@ async def _mirror_update(channel: str, ts: str, text: str, blocks: list[dict[str
         log.warning("kubescope update failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
 
 
-async def _kubescope_answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None) -> None:
+async def _kubescope_answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None, run: dict[str, Any] | None = None) -> None:
     """KubeScope 질문의 스레드에 답을 넣는다 (같은 key 면 고친다). 실패하면 예외."""
     token = settings.kubescope_hook_token
     if token is None or not token.get_secret_value():
         raise RuntimeError("KUBESCOPE_HOOK_TOKEN 이 없습니다")
     async with state["session"].post(
-        settings.kubescope_hook_url, json=kubescope.answer(reply_to, key, text, blocks),
+        settings.kubescope_hook_url, json=kubescope.answer(reply_to, key, text, blocks, run),
         headers={"Authorization": f"Bearer {token.get_secret_value()}"},
         timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
     ) as resp:
@@ -435,7 +435,7 @@ async def slack_update(body: UpdateIn):
     body = body.model_copy(update={"text": text, "blocks": blocks})
     if body.channel == kubescope.CHANNEL:
         try:
-            await _kubescope_answer(kubescope.key_thread(body.ts), body.ts, body.text, body.blocks)
+            await _kubescope_answer(kubescope.key_thread(body.ts), body.ts, body.text, body.blocks, kubescope.run_of(body.kubescope))
         except ValueError as e:
             raise HTTPException(status_code=400, detail="kubescope: ts 가 답의 key 가 아닙니다") from e
         except Exception as e:  # noqa: BLE001
