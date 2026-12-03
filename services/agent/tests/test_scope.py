@@ -51,6 +51,10 @@ def test_promql():
 def test_toolbox_blocks_before_calling(monkeypatch):
     import asyncio
 
+    import pytest
+
+    for mod in ("mcp", "httpx2", "opentelemetry", "pydantic_settings"):  # CI 의 가벼운 환경에는 없다 (범위 검사 자체는 위에서 본다)
+        pytest.importorskip(mod)
     for k in ("API_TOKEN", "ANTHROPIC_API_KEY", "PG_PASSWORD"):
         monkeypatch.setenv(k, "x" * 40)
 
