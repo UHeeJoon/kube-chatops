@@ -219,3 +219,18 @@ assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식�
   const reply = run(codeOf(act, '답장 정리'), { ...chk, note: '삭제', result: 'deleted' })[0].json;
   assert(reply.audit.evidence?.node === 'n1', '증거는 감사 기록으로 간다');
 }
+
+// KubeScope 채널로 함께 보내기: 알림 조사 결과와 실제로 한 조치만, 라벨을 붙여서 (12-03)
+{
+  const inv = load('wf-02-investigate.json');
+  const req = { channel_id: 'C1', thread_id: '171.1', source: 'alert', started_at: Date.now(),
+    alert: { commonLabels: { namespace: 'demo', alertname: 'DemoHighErrorRate', severity: 'warning' }, alerts: [{ labels: { pod: 'demo-app-1' } }] } };
+  let o = run(codeOf(inv, '보고서 만들기'), { req, ts: '171.1', statusCode: 200, body: { report: { status: 'warning', headline: '메모리 누수', actions: [] }, usage: {} } })[0].json;
+  assert(o.kubescope?.labels?.namespace === 'demo' && o.kubescope.labels.pod === 'demo-app-1' && o.kubescope.thread === '171.1', 'KubeScope: 알림 조사 결과에 알림 라벨');
+  o = run(codeOf(inv, '보고서 만들기'), { req: { ...req, source: 'chat' }, ts: '1', statusCode: 200, body: { answer: '답' } })[0].json;
+  assert(o.kubescope === null, 'KubeScope: Slack 대화의 답은 보내지 않는다');
+  o = run(codeOf(act, '답장 정리'), { channel_id: 'C', thread_id: '9.9', done: '재시작함', namespace: 'demo', deploy: 'demo-app' })[0].json;
+  assert(o.kubescope?.labels?.deployment === 'demo-app', 'KubeScope: 실행한 조치는 대상 라벨과 함께');
+  o = run(codeOf(act, '답장 정리'), { channel_id: 'C', thread_id: '9.9', note: '권한 없음' })[0].json;
+  assert(o.kubescope === null, 'KubeScope: 하지 않은 조치는 보내지 않는다');
+}

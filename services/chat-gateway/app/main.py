@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
+from . import kubescope
 from .config import settings
 
 
@@ -48,6 +49,7 @@ EVENTS = Counter("gateway_slack_events_total", "Slack 에서 받은 이벤트", 
 FORWARD_FAILURES = Counter("gateway_forward_failures_total", "n8n 전달 실패")
 POSTS = Counter("gateway_slack_posts_total", "Slack 에 쓴 메시지", ["method", "status"])
 AUDITS = Counter("gateway_audit_events_total", "감사 로그 수", ["flow", "result"])
+MIRRORS = Counter("gateway_kubescope_posts_total", "KubeScope 채널로 함께 보낸 글", ["status"])
 
 bolt = AsyncApp(token=settings.slack_bot_token.get_secret_value())
 state: dict[str, Any] = {"bot_user_id": None, "session": None, "socket": None}
@@ -160,6 +162,8 @@ class PostIn(BaseModel):
     thread_ts: str | None = None
     text: str = Field(max_length=4000)  # 알림, 접근성용 대체 텍스트
     blocks: list[dict[str, Any]] | None = None
+    # 있으면 KubeScope 채널에도. 형식이 틀려도 Slack 전송은 막지 않도록 여기서는 검사하지 않는다 (_mirror 에서)
+    kubescope: dict[str, Any] | None = None
 
 
 class UpdateIn(BaseModel):
@@ -167,6 +171,43 @@ class UpdateIn(BaseModel):
     ts: str
     text: str = Field(max_length=4000)
     blocks: list[dict[str, Any]] | None = None
+    kubescope: dict[str, Any] | None = None
+
+
+async def _mirror(raw: dict[str, Any] | None, text: str, blocks: list[dict[str, Any]] | None, thread: str) -> None:
+    """KubeScope 채널로 함께 보낸다. 실패해도 Slack 쪽은 그대로 두고 지표와 로그만 남긴다."""
+    token = settings.kubescope_hook_token
+    if raw is None or token is None or not token.get_secret_value():
+        return
+    try:
+        meta = kubescope.Meta.model_validate(raw)
+    except ValueError as e:
+        MIRRORS.labels("invalid").inc()
+        log.warning("kubescope meta invalid", extra={"fields": {"error": str(e)[:300]}})
+        return
+    if not meta.thread:
+        meta = meta.model_copy(update={"thread": thread})
+    try:
+        async with state["session"].post(
+            settings.kubescope_hook_url, json=kubescope.payload(meta, text, blocks),
+            headers={"Authorization": f"Bearer {token.get_secret_value()}"},
+            timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
+        ) as resp:
+            if resp.status >= 300:
+                raise RuntimeError(f"KubeScope 응답 {resp.status}")
+        MIRRORS.labels("ok").inc()
+    except Exception as e:  # noqa: BLE001
+        MIRRORS.labels("error").inc()
+        log.warning("kubescope mirror failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
+
+
+_tasks: set[asyncio.Task] = set()
+
+
+def _mirror_later(*args) -> None:
+    t = asyncio.create_task(_mirror(*args))  # Slack 응답을 기다리게 하지 않는다
+    _tasks.add(t)
+    t.add_done_callback(_tasks.discard)
 
 
 @asynccontextmanager
@@ -213,6 +254,7 @@ async def slack_post(body: PostIn):
         POSTS.labels("post", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
     POSTS.labels("post", "ok").inc()
+    _mirror_later(body.kubescope, body.text, body.blocks, body.thread_ts or resp["ts"])
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
 
 
@@ -224,6 +266,7 @@ async def slack_update(body: UpdateIn):
         POSTS.labels("update", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
     POSTS.labels("update", "ok").inc()
+    _mirror_later(body.kubescope, body.text, body.blocks, body.ts)
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
 
 

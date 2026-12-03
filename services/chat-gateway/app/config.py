@@ -19,6 +19,9 @@ class Settings(BaseSettings):
 
     # 알림처럼 채널이 정해지지 않은 메시지를 보낼 기본 채널 (채널 ID)
     alert_channel: str = ""
+    # KubeScope 채널로 함께 보내기 (n8n 이 kubescope 정보를 붙인 글만). 토큰이 없으면 끈다.
+    kubescope_hook_url: str = "http://backend.kubescope.svc:8080/hooks/messages"
+    kubescope_hook_token: SecretStr | None = None
     metrics_port: int = 9090
     forward_timeout_seconds: float = 5.0
 

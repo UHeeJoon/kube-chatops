@@ -452,7 +452,14 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
 } else {
   result = 'error'; text = `:warning: 조사에 실패했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 후 다시 시도해 주세요.`;
 }
-return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null, proposals,
+// 알림 조사의 결과는 KubeScope 채널에도 (chat-gateway 가 보낸다). 라벨로 채널을 고르므로 알림 라벨을 붙인다.
+// 사람이 Slack 에서 물은 것의 답은 보내지 않는다 (대화는 Slack 에만).
+const al = req.alert ?? {};
+const alertLabels = { ...(al.commonLabels ?? {}), ...((al.alerts ?? [])[0]?.labels ?? {}) };
+const kubescope = req.source === 'alert' && (result === 'ok' || result === 'answer')
+  ? { kind: 'bot', title: `조사 결과 · ${clip(text, 200)}`, thread: String(req.thread_id ?? ''), severity: String(alertLabels.severity ?? ''), labels: alertLabels }
+  : null;
+return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null, proposals, kubescope,
   audit: { flow: 'wf-02-investigate', result, source: req.source, user_id: req.user_id, role: req.role,
     channel_id: req.channel_id, thread_id: req.thread_id, seconds: secs, agent_status: res.statusCode,
     mode: req.mode, cost_usd: cost, tool_calls: res.body?.tool_calls ?? 0, stopped_by: res.body?.stopped_by ?? null,
@@ -536,7 +543,7 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     | {"retryOnFail": True, "maxTries": 3, "waitBetweenTries": 2000},
     code(W, "버튼 확정", (2090, 400), PROPOSALS_DONE),
     http(W, "결과 올리기", (1760, 200), "POST", f"{GATEWAY}/slack/update",
-         "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}", "gateway"),
+         "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks, kubescope: $json.kubescope ?? null }) }}", "gateway"),
     code(W, "감사 기록", (1980, 200), AUDIT_INV),
     call_audit(W, "감사 (WF-99)", (2200, 200)),
 ], links(
@@ -781,7 +788,8 @@ return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-04-ml
 """
 PASS = "return [{ json: $json }];"
 GH = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "kube-chatops-n8n"}
-POST_SLACK = "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text, blocks: $json.blocks ?? null }) }}"
+# kubescope: 있으면 chat-gateway 가 KubeScope 채널에도 보낸다 (없으면 null)
+POST_SLACK = "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text, blocks: $json.blocks ?? null, kubescope: $json.kubescope ?? null }) }}"
 
 mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
     webhook(W, "학습 결과", (0, 0), "mlops", "hook_mlops"),
@@ -1049,7 +1057,13 @@ if (it.done && it.message_ts && (it.message?.blocks ?? []).length) {
   }
   card = { channel: it.channel_id, ts: it.message_ts, text: it.message?.text || '조치 승인', blocks: out };
 }
-return [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text: it.note || '처리했습니다.', card,
+// 실제로 한 조치는 KubeScope 채널에도 (대상의 네임스페이스·이름을 라벨로, 채널 조건이 고른다)
+const target = {};
+if (it.namespace) target.namespace = String(it.namespace);
+if (it.deploy) target.deployment = String(it.deploy);
+if (it.pod) target.pod = String(it.pod);
+const kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;
+return [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text: it.note || '처리했습니다.', card, kubescope,
   audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,
     detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];
 """
