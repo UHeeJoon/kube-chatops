@@ -356,6 +356,8 @@ return [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: 
   mode: it.mode === 'answer' ? 'answer' : 'investigate', route_cost: it.route_cost ?? 0,
   user_id: it.user_id, role: it.role, source: it.source ?? 'chat', started_at: it.started_at ?? Date.now(),
   quarantine: it.quarantine ?? null,
+  // KubeScope 질문: 묻는 사람의 토큰·범위. platform=kubescope 인데 없으면 빈 범위 (아무것도 조회하지 않음)
+  delegation: it.platform === 'kubescope' ? (it.delegation ?? { token: null, scope: {} }) : null,
   agent_thread: `slack-${it.channel_id}-${it.thread_id}` } }];
 """
 REPORT = r"""
@@ -466,7 +468,12 @@ const al = req.alert ?? {};
 const alertLabels = { ...(al.commonLabels ?? {}), ...((al.alerts ?? [])[0]?.labels ?? {}) };
 const kubescope = req.source === 'alert' && (result === 'ok' || result === 'answer')
   ? { kind: 'bot', title: `조사 결과 · ${clip(text, 200)}`, thread: String(req.thread_id ?? ''), severity: String(alertLabels.severity ?? ''), labels: alertLabels }
-  : null;
+  : req.channel_id === 'kubescope'
+    // KubeScope 질문의 답: 감사 기록에 남길 실행 내역 (비용, LLM·도구 호출, 걸린 시간, 막힌 도구). 도구가 돌려준 내용은 없다.
+    ? { run: { result, seconds: secs, cost_usd: cost, llm_calls: u0.llm_calls ?? 0, tool_calls: res.body?.tool_calls ?? 0,
+        model: res.body?.model ?? null, stopped_by: res.body?.stopped_by ?? null, agent_status: res.statusCode ?? null,
+        tools: (res.body?.trace ?? []).slice(0, 50), denied: res.body?.denied_tools ?? [] } }
+    : null;
 return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.length ? blocks : null, proposals, kubescope,
   audit: { flow: 'wf-02-investigate', result, source: req.source, user_id: req.user_id, role: req.role,
     channel_id: req.channel_id, thread_id: req.thread_id, seconds: secs, agent_status: res.statusCode,
@@ -481,8 +488,9 @@ return [{ json: { channel: req.channel_id, ts: $json.ts, text, blocks: blocks.le
 # key 는 같은 실행이 두 번 넣는 것을 막는다. 실행 번호만 쓰면 n8n DB 를 새로 만들었을 때 예전 작업과 겹쳐 새 요청이 처리되지 않으므로 스레드를 붙인다.
 # 결과는 에이전트가 '조사 결과' webhook 으로 보낸다. 어느 Slack 글을 고칠지는 context 에 맡겼다가 그대로 돌려받는다.
 ENQUEUE = ("={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, "
-           "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, "
-           "context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}")
+           "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, delegation: $('조사 요청').item.json.delegation ?? undefined, "
+           "key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, "
+           "context: { req: { ...$('조사 요청').item.json, delegation: undefined }, ts: $json.body?.ts ?? null } }) }}")
 ENQUEUE_FAILED = """
 // 대기열에 넣지 못했다 (예산 소진 429, 에이전트 응답 없음). 결과가 올 일이 없으므로 여기서 바로 알린다.
 return [{ json: { req: $('조사 요청').item.json, ts: $('조사 중 표시').item.json.body?.ts ?? null, statusCode: $json.statusCode, body: $json.body } }];
