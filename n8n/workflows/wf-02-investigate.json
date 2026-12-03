@@ -191,7 +191,7 @@
         200
       ],
       "parameters": {
-        "jsCode": "// 두 입구(WF-01, 알림)를 같은 모양으로. agent 의 thread_id 는 Slack 채널 + 스레드 → 후속 질문이 이어진다.\nconst it = $json;\nreturn [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: it.question, alert: it.alert ?? null,\n  mode: it.mode === 'answer' ? 'answer' : 'investigate', route_cost: it.route_cost ?? 0,\n  user_id: it.user_id, role: it.role, source: it.source ?? 'chat', started_at: it.started_at ?? Date.now(),\n  quarantine: it.quarantine ?? null,\n  agent_thread: `slack-${it.channel_id}-${it.thread_id}` } }];"
+        "jsCode": "// 두 입구(WF-01, 알림)를 같은 모양으로. agent 의 thread_id 는 Slack 채널 + 스레드 → 후속 질문이 이어진다.\nconst it = $json;\nreturn [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: it.question, alert: it.alert ?? null,\n  mode: it.mode === 'answer' ? 'answer' : 'investigate', route_cost: it.route_cost ?? 0,\n  user_id: it.user_id, role: it.role, source: it.source ?? 'chat', started_at: it.started_at ?? Date.now(),\n  quarantine: it.quarantine ?? null,\n  // KubeScope 질문: 묻는 사람의 토큰·범위. platform=kubescope 인데 없으면 빈 범위 (아무것도 조회하지 않음)\n  delegation: it.platform === 'kubescope' ? (it.delegation ?? { token: null, scope: {} }) : null,\n  agent_thread: `slack-${it.channel_id}-${it.thread_id}` } }];"
       }
     },
     {
@@ -244,7 +244,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, context: { req: $('조사 요청').item.json, ts: $json.body?.ts ?? null } }) }}",
+        "jsonBody": "={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, delegation: $('조사 요청').item.json.delegation ?? undefined, key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, context: { req: { ...$('조사 요청').item.json, delegation: undefined }, ts: $json.body?.ts ?? null } }) }}",
         "options": {
           "timeout": 30000,
           "response": {

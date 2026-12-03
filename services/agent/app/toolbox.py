@@ -22,6 +22,7 @@ from prometheus_client import Counter, Histogram
 
 from .config import settings
 from .safety import guard_tool_text
+from .scope import Delegation, check, usable
 
 TOOL_CALLS = Counter("agent_tool_calls_total", "에이전트가 부른 MCP 도구 수", ["server", "tool", "status"])
 MCP_UNAVAILABLE = Counter("agent_mcp_unavailable_total", "연결하지 못해 요청에서 뺀 MCP 서버 수", ["server"])
@@ -32,7 +33,11 @@ log = logging.getLogger("agent.toolbox")
 
 
 class Toolbox:
-    def __init__(self) -> None:
+    def __init__(self, delegation: Delegation | None = None) -> None:
+        # delegation 이 있으면 (KubeScope 에서 온 질문) 묻는 사람의 권한으로만 조회한다: KubeScope 는 그 사람의 토큰으로,
+        # 나머지 도구는 scope 안에서만. KubeScope 토큰이 없으면 KubeScope 도구를 빼고 시작한다.
+        self.delegation = delegation
+        self.denied: list[str] = []  # 범위 밖이라 부르지 않은 도구 (감사·보고용)
         self._stack = AsyncExitStack()
         self._clients: dict[str, Client] = {}
         self.tools: list[dict[str, Any]] = []
@@ -41,6 +46,10 @@ class Toolbox:
     async def __aenter__(self) -> Toolbox:
         await self._stack.__aenter__()
         for name, (url, token) in settings.mcp_targets().items():
+            if self.delegation is not None and name == "kubescope":
+                if self.delegation.token is None:
+                    continue
+                token = self.delegation.token.get_secret_value()
             # 서버 하나가 죽어도 나머지 도구로 조사한다 (그 서버의 도구만 빠진다)
             try:
                 http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=httpx2.Timeout(30.0, connect=5.0))
@@ -52,6 +61,8 @@ class Toolbox:
                 continue
             self._clients[name] = client
             for t in listed.tools:
+                if self.delegation is not None and not usable(f"{name}__{t.name}", self.delegation.scope):
+                    continue
                 self.tools.append({"name": f"{name}__{t.name}", "description": t.description or "", "input_schema": t.input_schema})
         self.tools.sort(key=lambda t: t["name"])
         return self
@@ -61,6 +72,13 @@ class Toolbox:
 
     async def call(self, full_name: str, args: dict[str, Any]) -> tuple[str, bool]:
         server, _, tool = full_name.partition("__")
+        if self.delegation is not None:
+            reason = check(full_name, args, self.delegation.scope)
+            if reason is not None:
+                self.denied.append(full_name)
+                TOOL_CALLS.labels(server, tool, "denied").inc()
+                log.info("범위 밖 도구 호출을 막음: %s", full_name)
+                return f"<tool_output>\n{reason}\n</tool_output>", True
         client = self._clients.get(server)
         if client is None:
             return f"알 수 없는 도구: {full_name}", True

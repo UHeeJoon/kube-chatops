@@ -42,6 +42,7 @@ from .incidents import Incidents, busy_answer, repeat_answer, search_document, s
 from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .proposals import Invalid, Proposals  # noqa: E402
 from .safety import clean_text  # noqa: E402
+from .scope import Delegation, note  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}')
@@ -64,6 +65,7 @@ class InvestigateIn(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     alert: dict[str, Any] | None = None
     mode: Literal["investigate", "answer"] = Field("investigate", description="answer: 단순 조회. 짧은 답, 보고서 없음")
+    delegation: Delegation | None = Field(default=None, description="KubeScope 질문: 묻는 사람의 토큰과 조회 범위. 있으면 그 권한 밖은 조회하지 않는다")
 
 
 class JobIn(InvestigateIn):
@@ -170,6 +172,8 @@ async def investigate(body: InvestigateIn, request: Request) -> dict:
 @app.post("/jobs", status_code=202, dependencies=[Depends(require_token), Depends(check_budget)])
 async def jobs_enqueue(body: JobIn, request: Request) -> dict:
     req = body.model_dump(include={"thread_id", "question", "alert", "mode"})
+    if body.delegation is not None:  # 토큰은 작업 표에 평문으로 남는다: 15분짜리이고 작업은 그 안에 끝난다 (만료 뒤엔 쓸모없다)
+        req["delegation"] = {"token": body.delegation.token.get_secret_value() if body.delegation.token else None, "scope": body.delegation.scope.model_dump()}
     out = await request.app.state.jobs.enqueue(thread_id=body.thread_id, priority=job_priority(body.alert), request=req, context=body.context, key=body.key)
     REQUESTS.labels("jobs", "202").inc()
     return out
@@ -257,10 +261,11 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
         # 기다리는 동안 다른 요청이 예산을 다 썼을 수 있다. 실행 직전에 다시 본다 (들어올 때의 검사는 대기열 앞에서 한 것)
         await _check_budget(state, "investigate")
         with DURATION.labels("investigate").time():
-            async with Toolbox() as toolbox:
+            async with Toolbox(body.delegation) as toolbox:
                 ctx = g.Ctx(toolbox=toolbox, ledger=state.ledger, usage=usage)
                 # 실행마다 상한 카운터와 결과를 초기화한다 (messages 는 체크포인트에서 이어 붙는다)
-                inp = {"question": body.question, "mode": body.mode, "answer": None, "alert": body.alert, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
+                question = f"{note(body.delegation.scope)}\n{body.question}" if body.delegation is not None else body.question
+                inp = {"question": question, "mode": body.mode, "answer": None, "alert": body.alert, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
                 out = await state.graph.ainvoke(inp, config={"configurable": {"thread_id": body.thread_id}, "recursion_limit": 60}, context=ctx)
                 stopped = out.get("stopped_by") or "done"
                 # 이번 요청만이 아니라 이 스레드가 지금까지 읽은 것 전부 (대화에 남아 있으므로)
@@ -283,7 +288,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
     REQUESTS.labels("investigate", "200").inc()
     log.info("investigate thread=%s mode=%s model=%s/%s stopped_by=%s tools=%s cost=%.4f", body.thread_id, body.mode, out.get("model"), out.get("effort"), stopped, out.get("tool_calls"), usage.cost_usd)
     return {"thread_id": body.thread_id, "mode": body.mode, "answer": out.get("answer"), "report": out.get("report"), "stopped_by": stopped, "tool_calls": out.get("tool_calls", 0), "usage": _usage(usage), "model": out.get("model"), "effort": out.get("effort"),
-            "incident": incident, "injection_suspected": suspicious}
+            "incident": incident, "injection_suspected": suspicious, "denied_tools": toolbox.denied}
 
 
 async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:

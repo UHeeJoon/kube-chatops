@@ -258,6 +258,9 @@ async def _ask(q: dict[str, Any]) -> None:
         "thread_id": thread,
         "message_ts": str(q.get("id", "")),
         "text": str(q.get("text", ""))[:4000],
+        # 챗봇은 묻는 사람의 권한을 넘지 않는다: KubeScope 가 준 질문 하나짜리 토큰과 조회 범위를 그대로 넘긴다.
+        # KubeScope 가 범위를 주지 않으면 빈 범위 (에이전트는 KubeScope 질문에 범위가 없으면 아무것도 조회하지 않는다)
+        "delegation": {"token": q.get("token") or None, "scope": q.get("scope") if isinstance(q.get("scope"), dict) else {}},
     }
     if await _forward(payload):
         QUESTIONS.labels("forwarded").inc()

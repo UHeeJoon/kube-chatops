@@ -174,6 +174,16 @@ assert(threw, '결과 받음: context 없는 본문은 거절');
 assert(inv.connections['접수됨?'].main[0].length === 0 && inv.connections['접수됨?'].main[1][0].node === '접수 실패', '접수되면 여기서 끝나고, 실패만 보고로 간다');
 const enq = inv.nodes.find(n => n.name === '조사 접수');
 assert(enq.retryOnFail === true && enq.maxTries === 3 && /key:/.test(enq.parameters.jsonBody), '조사 접수: 연결 실패는 같은 key 로 다시 시도');
+// 챗봇은 묻는 사람의 권한을 넘지 않는다: KubeScope 질문은 위임 토큰·범위를 에이전트에 넘기고, 없으면 빈 범위
+{
+  const asked = run(codeOf(inv, '조사 요청'), { platform: 'kubescope', channel_id: 'kubescope', thread_id: '5', question: 'q', delegation: { token: 'kst_x', scope: { namespaces: ['demo'] } } })[0].json;
+  assert(asked.delegation.token === 'kst_x' && asked.delegation.scope.namespaces[0] === 'demo', 'KubeScope 질문: 위임 값을 그대로');
+  const bare = run(codeOf(inv, '조사 요청'), { platform: 'kubescope', channel_id: 'kubescope', thread_id: '5', question: 'q' })[0].json;
+  assert(bare.delegation.token === null && Object.keys(bare.delegation.scope).length === 0, 'KubeScope 질문인데 위임 값이 없으면 빈 범위');
+  assert(run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q' })[0].json.delegation === null, 'Slack 질문: 위임 없음 (봇 권한)');
+  assert(/delegation: \$\('조사 요청'\)/.test(enq.parameters.jsonBody) && /req: \{ \.\.\.\$\('조사 요청'\)\.item\.json, delegation: undefined \}/.test(enq.parameters.jsonBody),
+    '조사 접수: 위임 값은 요청에만, 되돌려 받는 context 에는 토큰을 넣지 않는다');
+}
 
 // 승인 버튼의 대상: 보고서가 쓴 네임스페이스/이름이 그대로 버튼 값이 된다 (허용 여부는 WF-03 이 누른 시점에 확인)
 // 버튼 값은 자리표시이고, 대상은 함께 나가는 제안 목록에 있다

@@ -1,0 +1,74 @@
+from app.scope import AgentScope, check, promql_outside, usable
+
+DEMO = AgentScope(namespaces=["demo"], logs=["demo"], metrics=["demo"], limit="demo")
+NOLOGS = AgentScope(namespaces=["shop"], logs=[], metrics=[])
+EMPTY = AgentScope()
+
+
+def test_namespace_args():
+    assert check("k8s__get_pod_status", {"namespace": "demo"}, DEMO) is None
+    assert check("k8s__get_pod_status", {}, DEMO) is None  # 기본값 demo
+    assert "권한이 없어" in check("k8s__get_pod_status", {"namespace": "kube-system"}, DEMO)
+    assert "로그" in check("loki__search_logs", {"namespace": "shop"}, NOLOGS)
+    assert check("k8s__get_events", {"namespace": "shop"}, NOLOGS) is None
+
+
+def test_fixed_and_unknown_tools():
+    assert check("loki__security_events", {}, DEMO) is None
+    assert check("loki__security_events", {}, NOLOGS) is not None
+    assert check("anomaly__detect_anomalies", {}, NOLOGS) is not None
+    assert check("runbook__similar_incidents", {"query": "x"}, DEMO) is not None
+    assert check("runbook__search_runbooks", {"query": "x"}, EMPTY) is None
+    assert check("kubescope__list_resources", {}, EMPTY) is None  # KubeScope 는 위임 토큰이 거른다
+    assert check("newserver__anything", {}, DEMO) is not None
+    assert check("prometheus__list_firing_alerts", {}, DEMO) is not None
+    assert check("prometheus__list_firing_alerts", {"namespace": "demo"}, DEMO) is None
+
+
+def test_usable_hides_tools():
+    assert not usable("loki__search_logs", NOLOGS)
+    assert usable("k8s__get_events", NOLOGS)
+    assert not usable("k8s__get_events", EMPTY)
+    assert usable("runbook__search_runbooks", EMPTY)
+    assert not usable("runbook__similar_incidents", DEMO)
+
+
+def test_promql():
+    ok = ['sum by (pod) (rate(http_requests_total{namespace="demo"}[5m]))',
+          'rate(container_cpu_usage_seconds_total{namespace="demo", pod=~"web-.*"}[5m]) / on (pod) kube_pod_container_resource_limits{namespace="demo"}',
+          'histogram_quantile(0.95, sum by (le) (rate(x_bucket{namespace="demo"}[5m])))',
+          'max_over_time(up{namespace="demo"}[1h] offset 1h) > 0']
+    for q in ok:
+        assert promql_outside(q, ["demo"]) is None, q
+    bad = ['up', 'sum(rate(http_requests_total[5m]))', 'up{namespace=~"demo|kube-system"}', 'up{namespace!="demo"}',
+           'up{namespace="kube-system"}', 'up{namespace="demo"} or up', 'up{job="x"}', '{__name__="up"}',
+           'up{namespace="demo",namespace="x"}', '']
+    for q in bad:
+        assert promql_outside(q, ["demo"]) is not None, q
+    assert promql_outside('up{namespace="demo"}', []) is not None
+
+
+def test_toolbox_blocks_before_calling(monkeypatch):
+    import asyncio
+
+    for k in ("API_TOKEN", "ANTHROPIC_API_KEY", "PG_PASSWORD"):
+        monkeypatch.setenv(k, "x" * 40)
+
+    from app.scope import Delegation
+    import importlib.util
+    import pathlib
+
+    # test_safety 가 app.toolbox 를 빈 모듈로 바꿔 두므로 실제 파일을 다른 이름으로 읽는다
+    spec = importlib.util.spec_from_file_location("app.toolbox_real", pathlib.Path(__file__).parent.parent / "app" / "toolbox.py")
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    Toolbox = real.Toolbox
+
+    class Boom:
+        async def call_tool(self, *a, **k):  # 범위 밖이면 여기까지 오면 안 된다
+            raise AssertionError("called")
+
+    tb = Toolbox(Delegation(scope=DEMO))
+    tb._clients["k8s"] = Boom()
+    text, err = asyncio.run(tb.call("k8s__get_pod_status", {"namespace": "kube-system"}))
+    assert err and "권한이 없어" in text and tb.denied == ["k8s__get_pod_status"]
