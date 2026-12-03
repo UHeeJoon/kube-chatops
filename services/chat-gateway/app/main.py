@@ -50,6 +50,8 @@ FORWARD_FAILURES = Counter("gateway_forward_failures_total", "n8n 전달 실패"
 POSTS = Counter("gateway_slack_posts_total", "Slack 에 쓴 메시지", ["method", "status"])
 AUDITS = Counter("gateway_audit_events_total", "감사 로그 수", ["flow", "result"])
 MIRRORS = Counter("gateway_kubescope_posts_total", "KubeScope 채널로 함께 보낸 글", ["status"])
+QUESTIONS = Counter("gateway_kubescope_questions_total", "KubeScope 채널에서 온 질문", ["status"])
+ANSWERS = Counter("gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", ["method", "status"])
 
 bolt = AsyncApp(token=settings.slack_bot_token.get_secret_value())
 state: dict[str, Any] = {"bot_user_id": None, "session": None, "socket": None}
@@ -201,6 +203,73 @@ async def _mirror(raw: dict[str, Any] | None, text: str, blocks: list[dict[str, 
         log.warning("kubescope mirror failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
 
 
+async def _kubescope_answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None) -> None:
+    """KubeScope 질문의 스레드에 답을 넣는다 (같은 key 면 고친다). 실패하면 예외."""
+    token = settings.kubescope_hook_token
+    if token is None or not token.get_secret_value():
+        raise RuntimeError("KUBESCOPE_HOOK_TOKEN 이 없습니다")
+    async with state["session"].post(
+        settings.kubescope_hook_url, json=kubescope.answer(reply_to, key, text, blocks),
+        headers={"Authorization": f"Bearer {token.get_secret_value()}"},
+        timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
+    ) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"KubeScope 응답 {resp.status}")
+
+
+async def _ask(q: dict[str, Any]) -> None:
+    """KubeScope 질문 하나를 Slack 메시지와 같은 모양으로 n8n 에 넘긴다. 역할은 n8n 이 질문만(viewer) 으로 정한다."""
+    thread = str(q.get("thread") or q.get("id") or "")
+    if not thread.isdigit():
+        QUESTIONS.labels("invalid").inc()
+        return
+    payload = {
+        "platform": "kubescope",
+        "type": "message",
+        "source": "kubescope",
+        "user_id": f"kubescope:{str(q.get('user', ''))[:64]}",
+        "channel_id": kubescope.CHANNEL,
+        "thread_id": thread,
+        "message_ts": str(q.get("id", "")),
+        "text": str(q.get("text", ""))[:4000],
+    }
+    if await _forward(payload):
+        QUESTIONS.labels("forwarded").inc()
+        return
+    QUESTIONS.labels("forward_failed").inc()
+    try:
+        await _kubescope_answer(int(thread), kubescope.new_key(thread), "지금은 요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.", None)
+    except Exception as e:  # noqa: BLE001
+        log.warning("kubescope answer failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
+
+
+async def _poll_questions() -> None:
+    """KubeScope 가 질문을 기다렸다 준다 (최대 20초). 실패하면 점점 늦춰 다시 묻는다."""
+    token = settings.kubescope_hook_token
+    assert token is not None
+    headers = {"Authorization": f"Bearer {token.get_secret_value()}"}
+    backoff = 1.0
+    while True:
+        try:
+            async with state["session"].get(settings.kubescope_questions_url, params={"wait": "20"}, headers=headers,
+                                             timeout=aiohttp.ClientTimeout(total=40)) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"KubeScope 응답 {resp.status}")
+                items = (await resp.json()).get("items") or []
+            backoff = 1.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — KubeScope 가 잠시 없어도 Slack 쪽은 계속
+            QUESTIONS.labels("poll_error").inc()
+            log.warning("kubescope questions failed", extra={"fields": {"error": f"{type(e).__name__}: {e}", "retry_in": backoff}})
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
+            continue
+        for q in items:
+            if isinstance(q, dict):
+                await _ask(q)
+
+
 _tasks: set[asyncio.Task] = set()
 
 
@@ -221,7 +290,14 @@ async def lifespan(_: FastAPI):
     await handler.connect_async()
     state["socket"] = handler
     log.info("socket mode connected")
+    poller = None
+    token = settings.kubescope_hook_token
+    if token is not None and token.get_secret_value():
+        poller = asyncio.create_task(_poll_questions())
+        log.info("kubescope questions on")
     yield
+    if poller is not None:
+        poller.cancel()
     await handler.close_async()
     await state["session"].close()
 
@@ -244,6 +320,18 @@ async def readyz():
 
 @api.post("/slack/post", dependencies=[Depends(require_token)])
 async def slack_post(body: PostIn):
+    if body.channel == kubescope.CHANNEL:  # KubeScope 채널의 질문에 대한 답
+        thread = body.thread_ts or ""
+        try:
+            key = kubescope.new_key(thread)
+            await _kubescope_answer(int(thread), key, body.text, body.blocks)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="kubescope: thread_ts 는 질문 ID") from e
+        except Exception as e:  # noqa: BLE001
+            ANSWERS.labels("post", "error").inc()
+            raise HTTPException(status_code=502, detail=f"kubescope: {e}") from e
+        ANSWERS.labels("post", "ok").inc()
+        return {"ok": True, "channel": kubescope.CHANNEL, "ts": key}
     channel = body.channel or settings.alert_channel
     if not channel:
         raise HTTPException(status_code=400, detail="channel 이 없고 ALERT_CHANNEL 도 설정되지 않았습니다")
@@ -260,6 +348,16 @@ async def slack_post(body: PostIn):
 
 @api.post("/slack/update", dependencies=[Depends(require_token)])
 async def slack_update(body: UpdateIn):
+    if body.channel == kubescope.CHANNEL:
+        try:
+            await _kubescope_answer(kubescope.key_thread(body.ts), body.ts, body.text, body.blocks)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="kubescope: ts 가 답의 key 가 아닙니다") from e
+        except Exception as e:  # noqa: BLE001
+            ANSWERS.labels("update", "error").inc()
+            raise HTTPException(status_code=502, detail=f"kubescope: {e}") from e
+        ANSWERS.labels("update", "ok").inc()
+        return {"ok": True, "channel": kubescope.CHANNEL, "ts": body.ts}
     try:
         resp = await bolt.client.chat_update(channel=body.channel, ts=body.ts, text=body.text, blocks=body.blocks)
     except Exception as e:  # noqa: BLE001

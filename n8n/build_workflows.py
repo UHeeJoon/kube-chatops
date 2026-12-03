@@ -141,7 +141,8 @@ PREPARE = f"""
 // chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.
 const ROLES = {json.dumps(ROLES)};
 const ev = $json.body ?? {{}};
-const role = ROLES[ev.user_id] ?? 'none';
+// KubeScope 채널의 질문은 KubeScope 가 사람과 channel.ask 권한을 확인했다. 여기서는 질문만(viewer) 받는다 (조치 버튼은 Slack 에만).
+const role = ev.platform === 'kubescope' ? 'viewer' : (ROLES[ev.user_id] ?? 'none');
 let mode = 'route', reply = '';
 if (role === 'none') {{
   mode = 'reply';
@@ -174,6 +175,10 @@ if (res.statusCode === 200) {
   else if (intent === 'mlops') next = 'mlops';
   else if (intent === 'action_request') reply = '조치는 조사 보고서에 붙는 승인 버튼으로만 실행합니다 (말로 요청한 조치는 실행하지 않습니다). 먼저 무엇이 문제인지 물어봐 주세요. 예: demo-app 왜 재시작해?';
   else reply = res.body.reply || '네.';
+  if (ev.platform === 'kubescope') {  // KubeScope 에서는 질문만: 조사도 짧은 답으로, 재학습·승격은 Slack 에서
+    if (next === 'investigate') mode = 'answer';
+    if (next === 'mlops') { next = 'reply'; reply = 'KubeScope 채널에서는 질문만 받습니다. 재학습과 승격은 Slack 에서 해 주세요.'; }
+  }
 } else if (res.statusCode === 429) {
   reply = '오늘 AI 사용 예산을 다 썼습니다. 내일 다시 시도해 주세요.';
 } else {
@@ -417,8 +422,10 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   // 보안 알림의 조사는 공격자가 만든 글(요청 경로, User-Agent, 페이로드)을 읽고 낸 결론이다. 지시문 탐지는 패턴이라 피할 수 있으므로
   // (닮은 글자, 뜻만 같은 바꿔 말하기) 보안 조사의 조치 제안은 버튼 하나로 실행되게 두지 않는다. 격리 파드 삭제 버튼은 고정 조치라 그대로 둔다.
   const security = (req.alert?.alerts ?? []).some(x => x.labels?.category === 'security');
+  // KubeScope 채널의 질문에는 버튼을 붙이지 않는다 (누를 곳이 없고, 조치는 Slack 의 승인으로만)
+  const viaKubescope = req.channel_id === 'kubescope';
   if (security && acts.length) foot.elements.push({ type: 'mrkdwn', text: '보안 알림의 조사라 조치 제안에 승인 버튼을 붙이지 않았습니다. 원본 로그를 확인한 뒤 필요하면 직접 실행하세요.' });
-  for (const a of ((sus.length || security) ? [] : acts)) {
+  for (const a of ((sus.length || security || viaKubescope) ? [] : acts)) {
     // 대상은 `네임스페이스/deployment/이름`. 이름만 오면 알림의 네임스페이스를 쓴다. 여기서는 형식만 보고,
     // 조치가 허용된 대상인지는 누른 시점에 WF-03 이 Deployment 의 어노테이션으로 확인한다 (승인 정책도 API 서버에서 다시 막는다).
     const t = /^(?:([a-z0-9-]{1,63})\/)?(?:deployments?\/)?([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)$/.exec(String(a.target ?? '').trim());

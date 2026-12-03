@@ -8,6 +8,7 @@ Slack 전송이 먼저이고, 여기서 실패해도 Slack 쪽 결과는 바뀌�
 from __future__ import annotations
 
 import re
+import secrets
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -45,6 +46,7 @@ def plain(text: str) -> tuple[str, list[dict[str, str]]]:
     for k, v in _EMOJI.items():
         out = out.replace(k, v)
     out = re.sub(r":[a-z0-9_+-]+:", "", out)  # 모르는 이모지 이름은 뺀다
+    out = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", out)  # *굵게* (KubeScope 는 글만 보인다)
     out = out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     return re.sub(r"\n{3,}", "\n\n", out).strip(), links
 
@@ -58,6 +60,33 @@ def body_text(text: str, blocks: list[dict[str, Any]] | None) -> str:
         elif b.get("type") == "context":
             parts.extend(str(e.get("text", "")) for e in b.get("elements", []) if isinstance(e, dict))
     return "\n\n".join(p for p in parts if p) or text
+
+
+# KubeScope 채널의 질문은 n8n 에 channel_id 가 이 값, thread_id 가 질문 스레드(첫 질문 ID)로 간다.
+# n8n 이 이 channel 로 /slack/post·/slack/update 를 부르면 Slack 대신 KubeScope 의 그 스레드에 답으로 넣는다.
+CHANNEL = "kubescope"
+_KEY = re.compile(r"^ks-([0-9]{1,18})-[0-9a-f]{12}$")
+
+
+def new_key(thread: str) -> str:
+    """답 하나의 이름. Slack 의 ts 자리에 돌려주고, 고칠 때 이 값으로 같은 답을 찾는다."""
+    if not thread.isdigit():
+        raise ValueError("thread 는 질문 ID")
+    return f"ks-{int(thread)}-{secrets.token_hex(6)}"
+
+
+def key_thread(key: str) -> int:
+    m = _KEY.match(key)
+    if not m:
+        raise ValueError("KubeScope 답의 key 가 아닙니다")
+    return int(m.group(1))
+
+
+def answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """KubeScope 질문에 대한 답 (n8n 이 Slack 에 쓰듯 보낸 글)."""
+    body, links = plain(body_text(text, blocks))
+    first = (body.splitlines() or ["답"])[0]
+    return {"kind": "answer", "reply_to": reply_to, "key": key, "title": first[:120] or "답", "text": body[:4000], "links": links}
 
 
 def payload(meta: Meta, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any]:

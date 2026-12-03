@@ -234,3 +234,26 @@ assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식�
   o = run(codeOf(act, '답장 정리'), { channel_id: 'C', thread_id: '9.9', note: '권한 없음' })[0].json;
   assert(o.kubescope === null, 'KubeScope: 하지 않은 조치는 보내지 않는다');
 }
+
+// KubeScope 채널의 질문 (12-04): viewer 로 받고, 조사도 짧은 답으로, 재학습·승격은 Slack 으로, 조치 버튼은 붙이지 않는다
+{
+  const intake = load('wf-01-intake.json');
+  const ks = { platform: 'kubescope', type: 'message', user_id: 'kubescope:u1', channel_id: 'kubescope', thread_id: '12', text: 'demo-app 왜 재시작해?' };
+  let o = run(codeOf(intake, '준비'), { body: ks })[0].json;
+  assert(o.role === 'viewer' && o.mode === 'route', 'KubeScope 질문: viewer 로 받아 분류');
+  o = run(codeOf(intake, '준비'), { body: { ...ks, platform: 'slack', user_id: 'U_UNKNOWN' } })[0].json;
+  assert(o.role === 'none', 'Slack 의 모르는 사람은 그대로 거절');
+  o = run(codeOf(intake, '다음 단계'), { statusCode: 200, body: { intent: 'investigate' } }, { '준비': { ...ks, role: 'viewer' } })[0].json;
+  assert(o.next === 'investigate' && o.mode === 'answer', 'KubeScope 질문: 조사도 짧은 답(answer)');
+  o = run(codeOf(intake, '다음 단계'), { statusCode: 200, body: { intent: 'mlops' } }, { '준비': { ...ks, role: 'viewer' } })[0].json;
+  assert(o.next === 'reply' && /Slack/.test(o.reply), 'KubeScope 질문: 재학습·승격은 Slack 으로');
+  o = run(codeOf(intake, '다음 단계'), { statusCode: 200, body: { intent: 'investigate' } }, { '준비': { ...ks, platform: 'slack', role: 'operator' } })[0].json;
+  assert(o.mode === 'investigate', 'Slack 질문의 조사는 그대로');
+  const inv = load('wf-02-investigate.json');
+  const report = { status: 'warning', headline: '메모리 누수', actions: [{ type: 'restart', target: 'demo/demo-app', risk: 'low', reason: 'OOM' }] };
+  const reqKs = { channel_id: 'kubescope', thread_id: '12', source: 'chat', mode: 'answer', started_at: Date.now() };
+  o = run(codeOf(inv, '보고서 만들기'), { req: reqKs, ts: 'ks-12-aaaaaaaaaaaa', statusCode: 200, body: { report, usage: {} } })[0].json;
+  assert(o.proposals.length === 0 && !(o.blocks ?? []).some(b => b.type === 'actions') && o.kubescope === null, 'KubeScope 질문: 승인 버튼·제안 없음, 함께 보내기 없음');
+  o = run(codeOf(inv, '보고서 만들기'), { req: { ...reqKs, channel_id: 'C1', thread_id: '171.1' }, ts: '1', statusCode: 200, body: { report, usage: {} } })[0].json;
+  assert(o.proposals.length === 1, 'Slack 의 조사는 승인 버튼 그대로');
+}
