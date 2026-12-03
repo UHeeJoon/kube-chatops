@@ -200,3 +200,17 @@ const other = alertOf('cart-1'); other.body.alerts[0].labels.namespace = 'shop';
 assert(run(prep, other)[0].json.quarantine?.namespace === 'shop', '격리 대상 네임스페이스는 알림을 따른다 (권한은 RoleBinding 이 정한다)');
 other.body.alerts[0].labels.namespace = 'Bad/ns';
 assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식이 틀리면 격리하지 않는다');
+
+// 격리 파드 삭제 전 증거 (보안 검토 13)
+{
+  const dreq = { op: 'delete_pod', namespace: 'demo', pod: 'demo-app-abc-1', user_id: 'U1' };
+  const podBody = { metadata: { labels: { 'security.kube-chatops/quarantine': 'true' }, annotations: { 'security.kube-chatops/reason': 'DemoCompromiseBlocked', 'other': 'x' }, ownerReferences: [{ kind: 'ReplicaSet', name: 'demo-app-abc' }] },
+    spec: { nodeName: 'n1' }, status: { startTime: 't0', containerStatuses: [{ name: 'app', image: 'i@sha256:1', imageID: 'i@sha256:1', restartCount: 2 }] } };
+  const chk = run(codeOf(act, '확인'), { statusCode: 200, body: podBody }, { '요청 정리': dreq })[0].json;
+  assert(chk.ok && chk.evidence.node === 'n1' && chk.evidence.containers[0].restarts === 2 && chk.evidence.owner[0] === 'ReplicaSet/demo-app-abc'
+    && chk.evidence.quarantine['security.kube-chatops/reason'] === 'DemoCompromiseBlocked' && !('other' in chk.evidence.quarantine), '삭제 전: 파드 정보와 격리 기록만 증거로');
+  const notQ = run(codeOf(act, '확인'), { statusCode: 200, body: { ...podBody, metadata: { labels: {} } } }, { '요청 정리': dreq })[0].json;
+  assert(!notQ.ok && notQ.evidence === null, '격리되지 않은 파드: 증거도 남기지 않는다');
+  const reply = run(codeOf(act, '답장 정리'), { ...chk, note: '삭제', result: 'deleted' })[0].json;
+  assert(reply.audit.evidence?.node === 'n1', '증거는 감사 기록으로 간다');
+}

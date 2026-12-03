@@ -438,7 +438,7 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
     blocks.push({ type: 'actions', elements: [{ type: 'button', style: 'danger', action_id: 'sec_delete_pod', value: `${q.namespace}/${q.pod}`,
       text: { type: 'plain_text', text: '격리 파드 삭제 (조사 끝)' },
       confirm: { title: { type: 'plain_text', text: '격리 파드 삭제' }, confirm: { type: 'plain_text', text: '삭제' }, deny: { type: 'plain_text', text: '취소' },
-        text: { type: 'mrkdwn', text: `\`${q.pod}\` 를 지웁니다. 로그와 파일 같은 증거도 함께 사라집니다.` } } }] });
+        text: { type: 'mrkdwn', text: `\`${q.pod}\` 를 지웁니다. 파드 안의 파일은 사라집니다 (필요하면 런북의 증거 보관을 먼저). 이미지·노드·격리 기록은 감사 로그에, 컨테이너 로그는 Loki 에 7일 남습니다.` } } }] });
   }
   if (r.references?.length) blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: `참고: ${r.references.slice(0, 3).map(x => clip(x, 60)).join(' · ')}` }] });
   blocks.push({ type: 'divider' });
@@ -896,7 +896,17 @@ const ok = res.statusCode === 200 && res.body.metadata?.labels?.['__QL__'] === '
 const note = res.statusCode === 404 ? `\`${req.pod}\` 는 이미 없습니다.`
   : res.statusCode !== 200 ? `파드 조회 실패 (${res.statusCode}).`
   : ok ? '' : `\`${req.pod}\` 는 격리된 파드가 아니라 지우지 않았습니다.`;
-return [{ json: { ...req, ok, note, result: ok ? null : 'refused' } }];
+// 지우기 전에 파드의 핵심 정보를 감사 기록에 남긴다 (12-03, 보안 검토 13). 컨테이너 로그는 Loki 에 7일 남는다.
+// 라벨·어노테이션 값은 격리 기록(우리가 쓴 것)만 남긴다.
+const b = res.body ?? {};
+const evidence = ok ? {
+  node: b.spec?.nodeName ?? null, started: b.status?.startTime ?? null,
+  owner: (b.metadata?.ownerReferences ?? []).map(o => `${o.kind}/${o.name}`),
+  containers: [...(b.status?.initContainerStatuses ?? []), ...(b.status?.containerStatuses ?? [])]
+    .map(c => ({ name: c.name, image: c.image, image_id: c.imageID, restarts: c.restartCount })),
+  quarantine: Object.fromEntries(Object.entries(b.metadata?.annotations ?? {}).filter(([k]) => k.startsWith('security.kube-chatops/'))),
+} : null;
+return [{ json: { ...req, ok, note, evidence, result: ok ? null : 'refused' } }];
 """.replace("__QL__", QUARANTINE_LABEL)
 ACT_DONE = r"""
 const req = $('확인').item.json;
@@ -1037,7 +1047,7 @@ if (it.done && it.message_ts && (it.message?.blocks ?? []).length) {
 }
 return [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text: it.note || '처리했습니다.', card,
   audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,
-    detail: it.what ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];
+    detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];
 """
 AUDIT_03 = """
 return [{ json: { ...$('답장 정리').item.json.audit, slack_status: $('답장').item.json.statusCode, execution_id: $execution.id } }];
