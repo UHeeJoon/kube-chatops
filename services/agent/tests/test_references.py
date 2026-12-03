@@ -37,3 +37,16 @@ def test_edge_cases():
     assert verify_references(None, MESSAGES) == (None, 0)
     assert verify_references(["", 3, "사건 #2"], MESSAGES) == (["사건 #2"], 0)
     assert verify_references(["사건 #2"], []) == (["사건 #2" + UNVERIFIED], 1)
+
+
+def test_kubescope_links():
+    ks = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "k", "content": [{"type": "text", "text":
+          '<tool_output>\n{"link":"https://ks.example/inspect/p2","state":{"uid":"p2"}}\n</tool_output>'}]}]}
+    msgs = MESSAGES + [ks]
+    assert seen_sources(msgs)["links"] == {"https://ks.example/inspect/p2"}
+    real = ["KubeScope: demo/web-1-b https://ks.example/inspect/p2", "https://ks.example/inspect/p2."]
+    assert verify_references(real, msgs) == (real, 0)
+    # 지어낸 링크, 조회한 것과 다른 uid, 조회한 링크와 지어낸 링크를 섞은 것
+    fake = ["https://ks.example/inspect/zz", "KubeScope https://evil.example/inspect/p2", "https://ks.example/inspect/p2 https://ks.example/inspect/x"]
+    out, flagged = verify_references(fake, msgs)
+    assert flagged == 3 and all(r.endswith(UNVERIFIED) for r in out)

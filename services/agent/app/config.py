@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     mcp_token_k8s: SecretStr | None = None
     mcp_token_anomaly: SecretStr | None = None
     mcp_token_runbook: SecretStr | None = None
+    mcp_token_kubescope: SecretStr | None = None  # KubeScope 의 API 토큰 (리소스 상태·변화·원인 사슬, 읽기 전용)
     # 사건 보고를 런북 검색 서버(mcp-runbook)에 넣는 주소. 비어 있으면 넣지 않는다 (similar_incidents 의 원본)
     runbook_ingest_url: str = ""
     max_tool_result_chars: int = 12000

@@ -25,6 +25,9 @@ INVESTIGATE_SYSTEM = """\
     포트: `sum by (port, destination_namespace) (increase(hubble_port_distribution_total{source_namespace="demo"}[15m]))`,
     외부 목적지: `sum by (destination, port, verdict) (increase(hubble_flows_to_world_total{source="demo"}[15m]))`. 그 워크로드의 `loki__security_events` 도 같이 봅니다 (침해된 파드가 밖으로 나가려는 경우가 많음).
   - 격리 여부는 파드 라벨 `security.kube-chatops/quarantine` 과 어노테이션으로 확인합니다. 보고서에는 무엇이 막혔는지, 공격 흐름(출발지 → 대상 → 시도), 실제 피해 흔적이 있는지, 사람이 할 일을 씁니다.
+- `kubescope__*` 도구가 있으면 쿠버네티스 리소스의 기록을 그것으로 봅니다. KubeScope 는 리소스의 상태와 변화를 7일 동안 모아 두어, 지나간 시각의 모습도 봅니다.
+  - "그때 무엇이 바뀌었나" 는 `kubescope__recent_changes`, "문제가 어떻게 이어졌나(배포 → 새 파드 → 실패)" 는 `kubescope__cause_chain`, 어느 시각의 상태는 `kubescope__resource_state`(`at`), 지금 문제인 것 전체는 `kubescope__current_problems` 입니다. 리소스를 모르면 `kubescope__find_resources` 로 찾습니다.
+  - 결과의 `link` 는 사람이 KubeScope 화면에서 같은 리소스를 여는 주소입니다. 근거로 쓴 리소스의 link 를 보고서 references 나 답 끝에 붙입니다. link 를 만들어 내지 않습니다.
 - 서로 독립적인 조회는 한 턴에 함께 요청하세요. 같은 조회를 반복하지 마세요.
 - `runbook__search_runbooks` 는 운영 런북에서 이 증상·알림에 해당하는 구역(확인할 것, 원인 후보, 조치)을 찾습니다. `runbook__similar_incidents` 는 과거 사건 보고에서 비슷한 것을 찾습니다.
   - 알림 조사에서는 user 메시지에 관련 런북(<runbook>)과 비슷한 과거 사건(<past_incidents>)이 미리 붙어 옵니다. 런북은 전체(증상, 확인, 원인 후보, 조치)가 붙어 오므로 다시 검색하거나 `get_document` 로 읽지 않습니다. 런북의 확인 항목 중 일부는 이미 실행돼 <checks> 로 붙어 옵니다. 그것은 지금 상태의 조회 결과이므로 증거로 쓰고, 같은 조회를 다시 부르지 않습니다. <checks> 로 원인을 가릴 수 있으면 추가 조회 없이 바로 보고하고, 모자란 것만 더 조회합니다. 붙어 있지 않은 조사(Slack 질문)에서는 증상으로 `search_runbooks` 를 한 번 부릅니다.

@@ -98,6 +98,9 @@ _SOURCE = re.compile(r'"source"\s*:\s*"([^"\\]+)"')
 _INCIDENT_SEEN = re.compile(r"incident/(\d+)(?:/|\b)|사건 #(\d+)")
 _INCIDENT_REF = re.compile(r"(?:사건|incident)\s*#?\s*(\d+)", re.IGNORECASE)
 _RUNBOOK_FILE = re.compile(r"([a-z0-9][a-z0-9-]*\.md)")
+# KubeScope MCP 결과의 화면 링크. 보고서에는 도구 결과에 실제로 있던 링크만 그대로 둔다.
+_LINK_SEEN = re.compile(r'"link"\s*:\s*"(https?://[^"\\\s]+)"')
+_URL = re.compile(r"https?://[^\s)>\]]+")
 
 
 def _norm(s: str) -> str:
@@ -124,6 +127,7 @@ def seen_sources(messages: list[dict[str, Any]]) -> dict[str, set[str]]:
                 texts += [b.get("text", "") for b in inner if isinstance(b, dict)]
     blob = "\n".join(texts)
     titles, files, incidents = set(), set(), set()
+    links = {u.rstrip(".,") for u in _LINK_SEEN.findall(blob)}
     for raw in _TITLE.findall(blob):
         title = raw.replace('\\"', '"')
         if title.startswith("사건 #"):
@@ -135,14 +139,14 @@ def seen_sources(messages: list[dict[str, Any]]) -> dict[str, set[str]]:
             files.add(src.rsplit("/", 1)[-1])
     for a, b in _INCIDENT_SEEN.findall(blob):
         incidents.add(a or b)
-    return {"titles": titles, "files": files, "incidents": incidents}
+    return {"titles": titles, "files": files, "incidents": incidents, "links": links}
 
 
 def verify_references(references: Any, messages: list[dict[str, Any]]) -> tuple[Any, int]:
     """references 를 대조해 근거 없는 항목 끝에 UNVERIFIED 를 붙인다. 돌려주는 값: (references, 표시한 수).
 
     사건 번호가 있으면 번호로, 아니면 런북 제목이나 파일 이름으로 본다. 어느 쪽인지 알 수 없는 글은 런북으로 본다
-    (references 에는 런북과 과거 사건만 적게 되어 있다).
+    (references 에는 런북, 과거 사건, KubeScope 화면 링크를 적는다).
     """
     if not isinstance(references, list) or not references:
         return references, 0
@@ -152,7 +156,10 @@ def verify_references(references: Any, messages: list[dict[str, Any]]) -> tuple[
         if not isinstance(ref, str) or not ref.strip():
             continue
         numbers = _INCIDENT_REF.findall(ref)
-        if numbers:
+        urls = [u.rstrip(".,") for u in _URL.findall(ref)]
+        if urls:  # 링크가 있으면 링크로 본다 (KubeScope 화면)
+            ok = all(u in seen["links"] for u in urls)
+        elif numbers:
             ok = all(n in seen["incidents"] for n in numbers)
         else:
             norm = _norm(ref)
