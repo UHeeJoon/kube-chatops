@@ -266,7 +266,7 @@
         620
       ],
       "parameters": {
-        "jsCode": "// 제안을 쓴 결과. 대상(네임스페이스, 이름)은 여기서 처음 정해진다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (res.statusCode === 200 && res.body?.namespace && res.body?.name) return [{ json: { ...req, ok: true, namespace: res.body.namespace, deploy: res.body.name } }];\nif (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);\nif (res.statusCode === 410) return refuse('이 보고서의 승인은 1시간이 지나 만료됐습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.');\nif (res.statusCode === 404) return refuse('이 보고서의 승인 버튼이 아닙니다.');\nreturn refuse(`승인을 확인하지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 뒤 다시 누르세요.`);"
+        "jsCode": "// 제안을 쓴 결과. 대상(네임스페이스, 이름)은 여기서 처음 정해진다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (res.statusCode === 200 && res.body?.namespace && res.body?.name) return [{ json: { ...req, ok: true, namespace: res.body.namespace, deploy: res.body.name } }];\nif (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${/^kubescope:[0-9a-f-]{36}$/.test(String(res.body.used_by)) ? res.body.used_by : String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);\nif (res.statusCode === 410) return refuse('이 보고서의 승인은 1시간이 지나 만료됐습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.');\nif (res.statusCode === 404) return refuse('이 보고서의 승인 버튼이 아닙니다.');\nreturn refuse(`승인을 확인하지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 뒤 다시 누르세요.`);"
       }
     },
     {

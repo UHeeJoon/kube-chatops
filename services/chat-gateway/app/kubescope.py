@@ -89,9 +89,71 @@ def answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | No
     return {"kind": "answer", "reply_to": reply_to, "key": key, "title": first[:120] or "답", "text": body[:4000], "links": links}
 
 
-def payload(meta: Meta, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any]:
+_ACTION = re.compile(r"^(act|sec|mlops)_[a-z_]{1,40}$")
+
+
+def _txt(x: Any) -> str:
+    return str(x.get("text", "")) if isinstance(x, dict) else ""
+
+
+def actions(blocks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Slack 카드의 버튼(actions 블록)을 KubeScope 버튼으로. 조치·보안·학습 버튼만, 확인 창 문구까지."""
+    out: list[dict[str, Any]] = []
+    for b in blocks or []:
+        if b.get("type") != "actions":
+            continue
+        for e in b.get("elements") or []:
+            if not isinstance(e, dict) or e.get("type") != "button" or not _ACTION.match(str(e.get("action_id", ""))):
+                continue
+            a: dict[str, Any] = {"id": e["action_id"], "value": str(e.get("value", ""))[:200], "label": plain(_txt(e.get("text")))[0][:75] or e["action_id"]}
+            if e.get("style") in ("primary", "danger"):
+                a["style"] = e["style"]
+            c = e.get("confirm")
+            if isinstance(c, dict):
+                a["confirm"] = {"title": plain(_txt(c.get("title")))[0][:100], "text": plain(_txt(c.get("text")))[0][:600], "ok": plain(_txt(c.get("confirm")))[0][:30]}
+            out.append(a)
+    return out[:5]
+
+
+def origin(channel: str, ts: str, thread: str, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """KubeScope 에 맡겼다가 버튼을 누르면 돌려받는 원래 Slack 글. n8n 이 카드를 고칠 때 원래 블록이 필요하다."""
+    return {"channel": channel, "ts": ts, "thread": thread, "text": text, "blocks": blocks or []}
+
+
+def payload(meta: Meta, text: str, blocks: list[dict[str, Any]] | None, key: str = "", where: dict[str, Any] | None = None) -> dict[str, Any]:
     body, links = plain(body_text(text, blocks))
     labels = {k: str(v)[:300] for k, v in list(meta.labels.items())[:40] if _LABEL.match(k)}
     title, _ = plain(meta.title)
-    return {"kind": meta.kind, "thread": meta.thread, "severity": meta.severity, "title": title[:300] or "챗봇",
-            "text": body[:4000], "labels": labels, "links": links}
+    out = {"kind": meta.kind, "thread": meta.thread, "severity": meta.severity, "title": title[:300] or "챗봇",
+           "text": body[:4000], "labels": labels, "links": links}
+    if key and meta.kind == "bot":
+        out |= {"key": key, "actions": actions(blocks)}
+        if where:
+            out["origin"] = where
+    return out
+
+
+def update(key: str, text: str, blocks: list[dict[str, Any]] | None, where: dict[str, Any]) -> dict[str, Any]:
+    """Slack 카드를 고치면 KubeScope 의 같은 글(있으면)도 고친다. 제목·라벨은 그대로 둔다."""
+    body, links = plain(body_text(text, blocks))
+    return {"kind": "bot", "title": "-", "key": key, "update_only": True, "text": body[:4000], "links": links,
+            "actions": actions(blocks), "origin": where}
+
+
+_KS_MENTION = re.compile(r"<@kubescope:([0-9a-f-]{36})>")
+
+
+def names(text: str, known: dict[str, str]) -> str:
+    """n8n 이 승인한 사람을 <@user_id> 로 쓴다. KubeScope 사용자는 Slack 사용자가 아니므로 이름으로 바꾼다."""
+    return _KS_MENTION.sub(lambda m: f"*{known.get(m.group(1), 'KubeScope 사용자')}* (KubeScope)", text)
+
+
+def rename(value: Any, known: dict[str, str]) -> Any:
+    """블록 안의 글까지 names 를 적용한다."""
+    if isinstance(value, str):
+        return names(value, known) if "<@kubescope:" in value else value
+    if isinstance(value, list):
+        return [rename(v, known) for v in value]
+    if isinstance(value, dict):
+        return {k: rename(v, known) for k, v in value.items()}
+    return value

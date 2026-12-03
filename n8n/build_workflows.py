@@ -141,8 +141,9 @@ PREPARE = f"""
 // chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.
 const ROLES = {json.dumps(ROLES)};
 const ev = $json.body ?? {{}};
-// KubeScope 채널의 질문은 KubeScope 가 사람과 channel.ask 권한을 확인했다. 여기서는 질문만(viewer) 받는다 (조치 버튼은 Slack 에만).
-const role = ev.platform === 'kubescope' ? 'viewer' : (ROLES[ev.user_id] ?? 'none');
+// KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).
+// 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.
+const role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');
 let mode = 'route', reply = '';
 if (role === 'none') {{
   mode = 'reply';
@@ -507,7 +508,7 @@ for (const b of p.blocks ?? []) {
     if (!m) { keep.push(e); continue; }
     if (!ok) continue;
     const g = got[Number(m[1])];
-    if (g.used) used.push(`:white_check_mark: ${e.text?.text ?? e.action_id} · <@${String(g.used_by ?? '').replace(/[^A-Z0-9]/g, '')}> 승인함`);
+    if (g.used) used.push(`:white_check_mark: ${e.text?.text ?? e.action_id} · <@${/^kubescope:[0-9a-f-]{36}$/.test(String(g.used_by ?? '')) ? g.used_by : String(g.used_by ?? '').replace(/[^A-Z0-9]/g, '')}> 승인함`);
     else keep.push({ ...e, value: `p:${g.id}` });
   }
   if (keep.length) blocks.push({ ...b, elements: keep });
@@ -903,7 +904,7 @@ const req = $('요청 정리').item.json;
 const res = $json;
 const refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];
 if (res.statusCode === 200 && res.body?.namespace && res.body?.name) return [{ json: { ...req, ok: true, namespace: res.body.namespace, deploy: res.body.name } }];
-if (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);
+if (res.statusCode === 409) return refuse(`이미 실행한 승인입니다${res.body?.used_by ? ` (<@${/^kubescope:[0-9a-f-]{36}$/.test(String(res.body.used_by)) ? res.body.used_by : String(res.body.used_by).replace(/[^A-Z0-9]/g, '')}>)` : ''}. 같은 제안은 한 번만 실행합니다.`);
 if (res.statusCode === 410) return refuse('이 보고서의 승인은 1시간이 지나 만료됐습니다. 지금 상태가 달라졌을 수 있으니 다시 조사한 뒤 새 보고서에서 승인하세요.');
 if (res.statusCode === 404) return refuse('이 보고서의 승인 버튼이 아닙니다.');
 return refuse(`승인을 확인하지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}). 잠시 뒤 다시 누르세요.`);

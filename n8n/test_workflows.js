@@ -257,3 +257,16 @@ assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식�
   o = run(codeOf(inv, '보고서 만들기'), { req: { ...reqKs, channel_id: 'C1', thread_id: '171.1' }, ts: '1', statusCode: 200, body: { report, usage: {} } })[0].json;
   assert(o.proposals.length === 1, 'Slack 의 조사는 승인 버튼 그대로');
 }
+
+// KubeScope 채널에서 누른 버튼 (12-04): gateway 가 operator 로 보낸 것만 operator, 질문은 그대로 viewer
+{
+  const intake = load('wf-01-intake.json');
+  const click = { platform: 'kubescope', type: 'button_click', user_id: 'kubescope:00000000-0000-0000-0000-000000000001', kubescope_role: 'operator',
+    channel_id: 'C1', thread_id: '171.1', message_ts: '171.2', message: { text: '보고서', blocks: [] }, action: { id: 'act_restart', value: 'p-1' } };
+  let o = run(codeOf(intake, '준비'), { body: click })[0].json;
+  assert(o.role === 'operator' && o.mode === 'security', 'KubeScope 버튼: operator 로 WF-03');
+  o = run(codeOf(intake, '준비'), { body: { ...click, kubescope_role: undefined } })[0].json;
+  assert(o.role === 'viewer', 'KubeScope 버튼: 권한 표시가 없으면 viewer (WF-03 이 거절)');
+  o = run(codeOf(intake, '준비'), { body: { ...click, platform: 'slack', user_id: 'U_UNKNOWN' } })[0].json;
+  assert(o.role === 'none', 'Slack 버튼은 그대로 Slack 사용자 표로');
+}

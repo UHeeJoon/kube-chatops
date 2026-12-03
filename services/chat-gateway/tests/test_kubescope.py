@@ -42,3 +42,30 @@ def test_answer_key_roundtrip():
         new_key("171.1")  # Slack 스레드는 KubeScope 답이 아니다
     a = answer(12, k, "t", [{"type": "section", "text": {"type": "mrkdwn", "text": "*원인* <https://x/y|링크>\n둘째 줄"}}])
     assert a["reply_to"] == 12 and a["key"] == k and a["title"] == "원인 링크" and a["links"] == [{"label": "링크", "url": "https://x/y"}]
+
+
+def test_actions_names_and_payload_key():
+    from app.kubescope import Meta, actions, names, origin, payload, rename, update
+    blocks = [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*원인* 누수"}},
+        {"type": "actions", "elements": [
+            {"type": "button", "action_id": "act_restart", "value": "p-1", "text": {"type": "plain_text", "text": "재시작 승인"},
+             "confirm": {"title": {"type": "plain_text", "text": "restart demo/demo-app"}, "text": {"type": "mrkdwn", "text": "`demo/demo-app` 파드를"},
+                         "confirm": {"type": "plain_text", "text": "실행"}}},
+            {"type": "button", "action_id": "sec_delete_pod", "value": "demo/p", "style": "danger", "text": {"type": "plain_text", "text": "격리 파드 삭제"}},
+            {"type": "button", "action_id": "evil", "value": "x", "text": {"type": "plain_text", "text": "나쁜"}},
+        ]},
+    ]
+    a = actions(blocks)
+    assert [x["id"] for x in a] == ["act_restart", "sec_delete_pod"]
+    assert a[0]["confirm"] == {"title": "restart demo/demo-app", "text": "`demo/demo-app` 파드를", "ok": "실행"} and a[1]["style"] == "danger"
+    where = origin("C1", "171.2", "171.1", "t", blocks)
+    p = payload(Meta(title="조사 결과"), "t", blocks, key="171.2", where=where)
+    assert p["key"] == "171.2" and len(p["actions"]) == 2 and p["origin"]["thread"] == "171.1"
+    assert "key" not in payload(Meta(kind="answer", title="x"), "t", blocks, key="1")
+    u = update("171.2", "t", blocks[:1], where)
+    assert u["update_only"] and u["actions"] == []
+    uid = "00000000-0000-0000-0000-000000000001"
+    assert names(f":white_check_mark: 재시작 · <@kubescope:{uid}> 승인", {uid: "김서연"}) == ":white_check_mark: 재시작 · *김서연* (KubeScope) 승인"
+    assert rename([{"text": {"text": f"<@kubescope:{uid}>"}}], {})[0]["text"]["text"] == "*KubeScope 사용자* (KubeScope)"
+    assert names("<@U0B330BGTJA> 승인", {uid: "x"}) == "<@U0B330BGTJA> 승인"

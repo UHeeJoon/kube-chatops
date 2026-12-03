@@ -51,6 +51,7 @@ POSTS = Counter("gateway_slack_posts_total", "Slack 에 쓴 메시지", ["method
 AUDITS = Counter("gateway_audit_events_total", "감사 로그 수", ["flow", "result"])
 MIRRORS = Counter("gateway_kubescope_posts_total", "KubeScope 채널로 함께 보낸 글", ["status"])
 QUESTIONS = Counter("gateway_kubescope_questions_total", "KubeScope 채널에서 온 질문", ["status"])
+ACTIONS = Counter("gateway_kubescope_actions_total", "KubeScope 채널에서 누른 버튼", ["status"])
 ANSWERS = Counter("gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", ["method", "status"])
 
 bolt = AsyncApp(token=settings.slack_bot_token.get_secret_value())
@@ -176,10 +177,27 @@ class UpdateIn(BaseModel):
     kubescope: dict[str, Any] | None = None
 
 
-async def _mirror(raw: dict[str, Any] | None, text: str, blocks: list[dict[str, Any]] | None, thread: str) -> None:
-    """KubeScope 채널로 함께 보낸다. 실패해도 Slack 쪽은 그대로 두고 지표와 로그만 남긴다."""
+def _hook_ready() -> bool:
     token = settings.kubescope_hook_token
-    if raw is None or token is None or not token.get_secret_value():
+    return token is not None and bool(token.get_secret_value())
+
+
+async def _hook_post(body: dict[str, Any]) -> None:
+    token = settings.kubescope_hook_token
+    assert token is not None
+    async with state["session"].post(
+        settings.kubescope_hook_url, json=body, headers={"Authorization": f"Bearer {token.get_secret_value()}"},
+        timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
+    ) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"KubeScope 응답 {resp.status}")
+
+
+async def _mirror(raw: dict[str, Any] | None, text: str, blocks: list[dict[str, Any]] | None, thread: str,
+                  channel: str = "", ts: str = "") -> None:
+    """KubeScope 채널로 함께 보낸다. 실패해도 Slack 쪽은 그대로 두고 지표와 로그만 남긴다.
+    원래 Slack 글(channel, ts)을 key 로 함께 보내 버튼을 누를 수 있게 하고, 카드가 바뀌면 같은 글을 고친다."""
+    if raw is None or not _hook_ready():
         return
     try:
         meta = kubescope.Meta.model_validate(raw)
@@ -189,18 +207,26 @@ async def _mirror(raw: dict[str, Any] | None, text: str, blocks: list[dict[str, 
         return
     if not meta.thread:
         meta = meta.model_copy(update={"thread": thread})
+    where = kubescope.origin(channel, ts, thread, text, blocks) if channel and ts else None
     try:
-        async with state["session"].post(
-            settings.kubescope_hook_url, json=kubescope.payload(meta, text, blocks),
-            headers={"Authorization": f"Bearer {token.get_secret_value()}"},
-            timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
-        ) as resp:
-            if resp.status >= 300:
-                raise RuntimeError(f"KubeScope 응답 {resp.status}")
+        await _hook_post(kubescope.payload(meta, text, blocks, key=ts, where=where))
         MIRRORS.labels("ok").inc()
     except Exception as e:  # noqa: BLE001
         MIRRORS.labels("error").inc()
         log.warning("kubescope mirror failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
+
+
+async def _mirror_update(channel: str, ts: str, text: str, blocks: list[dict[str, Any]] | None) -> None:
+    """kubescope 정보 없이 고친 Slack 카드(버튼을 누른 뒤 등): KubeScope 에 같은 글이 있으면 고친다 (없으면 아무 일도 없다)."""
+    if not _hook_ready():
+        return
+    try:
+        # 스레드는 처음 보낼 때 정해졌으므로 여기서는 모른다. origin 의 thread 는 KubeScope 가 가진 값을 지키도록 ts 로 둔다.
+        await _hook_post(kubescope.update(ts, text, blocks, kubescope.origin(channel, ts, "", text, blocks)))
+        MIRRORS.labels("update_ok").inc()
+    except Exception as e:  # noqa: BLE001
+        MIRRORS.labels("update_error").inc()
+        log.warning("kubescope update failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
 
 
 async def _kubescope_answer(reply_to: int, key: str, text: str, blocks: list[dict[str, Any]] | None) -> None:
@@ -243,6 +269,49 @@ async def _ask(q: dict[str, Any]) -> None:
         log.warning("kubescope answer failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
 
 
+# KubeScope 사용자 ID → 이름. 버튼을 누른 사람을 n8n 이 <@kubescope:ID> 로 쓰면 Slack 에는 이름으로 바꿔 보인다.
+_ks_names: dict[str, str] = {}
+
+
+def _named(text: str, blocks: list[dict[str, Any]] | None) -> tuple[str, list[dict[str, Any]] | None]:
+    if not _ks_names:
+        return text, blocks
+    return kubescope.names(text, _ks_names), kubescope.rename(blocks, _ks_names)
+
+
+async def _act(a: dict[str, Any]) -> None:
+    """KubeScope 채널에서 누른 버튼을 Slack 에서 누른 것처럼 n8n 에 넘긴다.
+    누른 사람의 권한(channel.act)은 KubeScope 가 확인했으므로 operator 로 보낸다. 제안 확인·허용 대상·승인 정책은 n8n·agent 가 그대로 한다."""
+    o = a.get("origin") if isinstance(a.get("origin"), dict) else {}
+    user = str(a.get("user", ""))[:64]
+    if not o.get("channel") or not o.get("ts") or not user:
+        ACTIONS.labels("invalid").inc()
+        return
+    if len(_ks_names) > 1000:
+        _ks_names.clear()
+    _ks_names[user] = str(a.get("userName") or "KubeScope 사용자")[:60]
+    payload = {
+        "platform": "kubescope",
+        "type": "button_click",
+        "user_id": f"kubescope:{user}",
+        "kubescope_role": "operator",
+        "channel_id": o["channel"],
+        "thread_id": o.get("thread") or o["ts"],
+        "message_ts": o["ts"],
+        "message": {"text": o.get("text"), "blocks": o.get("blocks")},
+        "action": {"id": str(a.get("action", "")), "value": str(a.get("value", ""))},
+    }
+    if await _forward(payload):
+        ACTIONS.labels("forwarded").inc()
+        return
+    ACTIONS.labels("forward_failed").inc()
+    try:
+        await bolt.client.chat_postMessage(channel=o["channel"], thread_ts=payload["thread_id"],
+                                           text=f"KubeScope 에서 {_ks_names[user]} 님이 누른 버튼을 처리하지 못했습니다. 잠시 후 다시 눌러 주세요.")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _poll_questions() -> None:
     """KubeScope 가 질문을 기다렸다 준다 (최대 20초). 실패하면 점점 늦춰 다시 묻는다."""
     token = settings.kubescope_hook_token
@@ -255,7 +324,9 @@ async def _poll_questions() -> None:
                                              timeout=aiohttp.ClientTimeout(total=40)) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"KubeScope 응답 {resp.status}")
-                items = (await resp.json()).get("items") or []
+                got = await resp.json()
+                items = got.get("items") or []
+                acts = got.get("actions") or []
             backoff = 1.0
         except asyncio.CancelledError:
             raise
@@ -268,15 +339,22 @@ async def _poll_questions() -> None:
         for q in items:
             if isinstance(q, dict):
                 await _ask(q)
+        for a in acts:
+            if isinstance(a, dict):
+                await _act(a)
 
 
 _tasks: set[asyncio.Task] = set()
 
 
-def _mirror_later(*args) -> None:
-    t = asyncio.create_task(_mirror(*args))  # Slack 응답을 기다리게 하지 않는다
+def _later(coro) -> None:
+    t = asyncio.create_task(coro)  # Slack 응답을 기다리게 하지 않는다
     _tasks.add(t)
     t.add_done_callback(_tasks.discard)
+
+
+def _mirror_later(*args) -> None:
+    _later(_mirror(*args))
 
 
 @asynccontextmanager
@@ -320,6 +398,8 @@ async def readyz():
 
 @api.post("/slack/post", dependencies=[Depends(require_token)])
 async def slack_post(body: PostIn):
+    text, blocks = _named(body.text, body.blocks)
+    body = body.model_copy(update={"text": text, "blocks": blocks})
     if body.channel == kubescope.CHANNEL:  # KubeScope 채널의 질문에 대한 답
         thread = body.thread_ts or ""
         try:
@@ -342,12 +422,14 @@ async def slack_post(body: PostIn):
         POSTS.labels("post", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
     POSTS.labels("post", "ok").inc()
-    _mirror_later(body.kubescope, body.text, body.blocks, body.thread_ts or resp["ts"])
+    _mirror_later(body.kubescope, body.text, body.blocks, body.thread_ts or resp["ts"], resp["channel"], resp["ts"])
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
 
 
 @api.post("/slack/update", dependencies=[Depends(require_token)])
 async def slack_update(body: UpdateIn):
+    text, blocks = _named(body.text, body.blocks)
+    body = body.model_copy(update={"text": text, "blocks": blocks})
     if body.channel == kubescope.CHANNEL:
         try:
             await _kubescope_answer(kubescope.key_thread(body.ts), body.ts, body.text, body.blocks)
@@ -364,7 +446,10 @@ async def slack_update(body: UpdateIn):
         POSTS.labels("update", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
     POSTS.labels("update", "ok").inc()
-    _mirror_later(body.kubescope, body.text, body.blocks, body.ts)
+    if body.kubescope is not None:
+        _mirror_later(body.kubescope, body.text, body.blocks, body.ts, resp["channel"], body.ts)
+    else:
+        _later(_mirror_update(resp["channel"], body.ts, body.text, body.blocks))
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
 
 
