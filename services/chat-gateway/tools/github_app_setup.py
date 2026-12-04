@@ -256,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--vault-app-id-key", default="github_app_id")
     p.add_argument("--vault-key-key", default="github_app_private_key")
     p.add_argument("--app-id", help="이미 만든 앱의 ID. 앱을 새로 만들지 않고 --key-file 의 키와 함께 넣기만 한다")
-    p.add_argument("--key-file", help="이미 만든 앱의 개인 키(.pem). 앱 설정 › Private keys › Generate a private key 로 받는다")
+    p.add_argument("--key-file", help="이미 만든 앱의 개인 키(.pem). 앱 설정 › Credentials › Key pairs › New key 로 받는다")
     p.add_argument("--connections", help="연결 목록(repos.json). 주면 설치할 저장소를 알려 준다")
     p.add_argument("--github-url", default="https://github.com")
     p.add_argument("--api-url", default="https://api.github.com")
@@ -321,7 +321,7 @@ def finish(app: dict[str, Any], args: argparse.Namespace, vault_token: str, vaul
             print("넣었습니다: " + (f"Secret {args.namespace}/{SECRET_NAME}" if args.store == "kubectl" else f"Vault {args.vault_path} 의 {args.vault_app_id_key}, {args.vault_key_key}"))
     except (RuntimeError, OSError) as e:
         # 여기서 실패하면 키를 잃는다. 앱은 GitHub 에 남아 있으니 앱 설정에서 새 키를 만들거나 앱을 지우고 다시 한다.
-        print(f"저장 실패: {e}\n앱은 만들어졌습니다: {app.get('html_url')} (설정에서 개인 키를 새로 만들 수 있습니다)", file=sys.stderr)
+        print(f"저장 실패: {e}\n앱은 만들어졌습니다: {app.get('html_url')} (앱 설정 › Credentials › Key pairs › New key 로 키를 새로 받아 --app-id, --key-file 로 다시 넣으세요)", file=sys.stderr)
         return 1
 
     install = f"{args.github_url.rstrip('/')}/apps/{app['slug']}/installations/new" if app.get("slug") else None
