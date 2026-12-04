@@ -358,26 +358,9 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/mlops/anomaly-serve/inferenceservice.yaml?ref=main",
+        "url": "http://chat-gateway.aiops.svc:8080/repos/model/github/contents/@file",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Accept",
-              "value": "application/vnd.github+json"
-            },
-            {
-              "name": "X-GitHub-Api-Version",
-              "value": "2022-11-28"
-            },
-            {
-              "name": "User-Agent",
-              "value": "kube-chatops-n8n"
-            }
-          ]
-        },
         "options": {
           "timeout": 30000,
           "response": {
@@ -390,8 +373,8 @@
       },
       "credentials": {
         "httpHeaderAuth": {
-          "id": "kcgithubdeploy01",
-          "name": "github: kube-chatops-deploy"
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
         }
       }
     },
@@ -405,7 +388,7 @@
         600
       ],
       "parameters": {
-        "jsCode": "// 배포 저장소의 InferenceService 에서 STORAGE_URI 값과 '지금:' 주석 한 줄만 바꾼다.\nconst p = $('승격 준비').item.json;\nif ($json.statusCode !== 200) throw new Error(`GitHub 파일 읽기 실패 ${$json.statusCode}: ${JSON.stringify($json.body).slice(0, 200)}`);\nconst src = Buffer.from($json.body.content, 'base64').toString('utf8');\nconst kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });\nlet out = src.replace(/(- name: STORAGE_URI\\n\\s*value: )\\S+/, `$1${p.storage_uri}`);\nout = out.replace(/^#   지금: .*$/m, `#   지금: demo-anomaly v${p.version} (MLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}, ${kst} Slack 승인 ${p.user_id})`);\nif (out === src) throw new Error('파일이 바뀌지 않았다 (이미 이 버전이거나 STORAGE_URI 줄을 못 찾음)');\nif (!out.includes(p.storage_uri)) throw new Error('STORAGE_URI 줄을 못 찾았다');\nreturn [{ json: { ...p, put: { message: `mlops: demo-anomaly v${p.version} 승격 (Slack 승인 ${p.user_id})\\n\\nMLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}\\nSTORAGE_URI ${p.storage_uri}`,\n  content: Buffer.from(out, 'utf8').toString('base64'), sha: $json.body.sha, branch: 'main' } } }];"
+        "jsCode": "// 배포 저장소의 InferenceService 에서 STORAGE_URI 값과 '지금:' 주석 한 줄만 바꾼다.\nconst p = $('승격 준비').item.json;\nif ($json.statusCode !== 200) throw new Error(`GitHub 파일 읽기 실패 ${$json.statusCode}: ${JSON.stringify($json.body).slice(0, 200)}`);\nconst src = Buffer.from($json.body.content, 'base64').toString('utf8');\nconst kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });\nlet out = src.replace(/(- name: STORAGE_URI\\n\\s*value: )\\S+/, `$1${p.storage_uri}`);\nout = out.replace(/^#   지금: .*$/m, `#   지금: demo-anomaly v${p.version} (MLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}, ${kst} Slack 승인 ${p.user_id})`);\nif (out === src) throw new Error('파일이 바뀌지 않았다 (이미 이 버전이거나 STORAGE_URI 줄을 못 찾음)');\nif (!out.includes(p.storage_uri)) throw new Error('STORAGE_URI 줄을 못 찾았다');\nreturn [{ json: { ...p, put: { message: `mlops: demo-anomaly v${p.version} 승격 (Slack 승인 ${p.user_id})\\n\\nMLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}\\nSTORAGE_URI ${p.storage_uri}`,\n  content: Buffer.from(out, 'utf8').toString('base64'), sha: $json.body.sha, branch: '@default' } } }];"
       }
     },
     {
@@ -419,26 +402,9 @@
       ],
       "parameters": {
         "method": "PUT",
-        "url": "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/mlops/anomaly-serve/inferenceservice.yaml",
+        "url": "http://chat-gateway.aiops.svc:8080/repos/model/github/contents/@file",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Accept",
-              "value": "application/vnd.github+json"
-            },
-            {
-              "name": "X-GitHub-Api-Version",
-              "value": "2022-11-28"
-            },
-            {
-              "name": "User-Agent",
-              "value": "kube-chatops-n8n"
-            }
-          ]
-        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.put) }}",
@@ -454,8 +420,8 @@
       },
       "credentials": {
         "httpHeaderAuth": {
-          "id": "kcgithubdeploy01",
-          "name": "github: kube-chatops-deploy"
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
         }
       }
     },

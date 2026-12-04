@@ -7,7 +7,7 @@ n8n 화면에서 만든 워크플로는 내보내기 JSON 이 길고 diff 를 �
 - WF-01 intake: chat-gateway 이벤트 → 권한 확인 → agent /route → 조사(WF-02) 또는 바로 답장
 - WF-02 investigate: WF-01 또는 Alertmanager → (보안 알림이면 먼저 파드 격리) → agent /investigate → 스레드에 보고서
 - WF-03 actions: Slack 조치 버튼 → operator 확인 → 실행 (격리 파드 삭제, 재시작, 증설·롤백 커밋)
-- WF-06 policy: 정책 제안 학습의 제안 카드 → 승인(operator) → homelab·배포 저장소에 브랜치와 PR, 무시는 다시 제안하지 않음
+- WF-06 policy: 정책 제안 학습의 제안 카드 → 승인(operator) → 저장소 연결(policy, workloads)에 브랜치와 PR, 무시는 다시 제안하지 않음
 - WF-04 mlops: 학습 결과 카드(Argo onExit → webhook), 모델 상태, 재학습 버튼, 승격 버튼 → 배포 저장소 커밋 → 반영 확인 → champion
 - WF-99 audit: 각 흐름의 결과와 오류를 chat-gateway /audit 로 → Loki
 """
@@ -27,7 +27,10 @@ MLFLOW = "http://mlflow.mlops.svc:5000"
 MLFLOW_UI = "http://mlflow.ascode.click"
 MODEL_PREDICT = "http://demo-anomaly-predictor.mlops.svc/v1/models/demo-anomaly:predict"
 K8S = "https://kubernetes.default.svc"  # CA 는 n8n 의 NODE_EXTRA_CA_CERTS (kube-root-ca.crt)
-GITHUB_FILE = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy/contents/mlops/anomaly-serve/inferenceservice.yaml"
+# GitHub 는 chat-gateway 의 저장소 연결을 거친다 (services/chat-gateway/app/repos.py). 저장소 이름·경로·인증은 거기 설정에 있고 여기에는 연결 이름만 있다.
+#   model: 서빙 모델 파일 하나, workloads: 워크로드 매니페스트, policy: 학습한 차단 정책 파일 하나
+REPOS = f"{GATEWAY}/repos"
+GITHUB_FILE = f"{REPOS}/model/github/contents/@file"
 MODEL_NAME = "demo-anomaly"
 
 # 자격 증명 ID 는 init 컨테이너가 Secret 으로 만드는 것과 같아야 한다 (배포 저장소 aiops/n8n)
@@ -38,7 +41,6 @@ CRED = {
     "hook_alert": {"id": "kchookalert00001", "name": "webhook: alertmanager"},
     "hook_mlops": {"id": "kchookmlops00001", "name": "webhook: 학습 파이프라인"},
     "k8s": {"id": "kck8smlops000001", "name": "kubernetes: mlops 워크플로 제출"},
-    "github": {"id": "kcgithubdeploy01", "name": "github: kube-chatops-deploy"},
     "k8s_actions": {"id": "kck8sactions0001", "name": "kubernetes: demo 보안 조치"},
 }
 WF = {"intake": "kcwf01intake0001", "investigate": "kcwf02investig01", "actions": "kcwf03actions001", "mlops": "kcwf04mlops00001",
@@ -771,7 +773,7 @@ out = out.replace(/^#   지금: .*$/m, `#   지금: demo-anomaly v${p.version} (
 if (out === src) throw new Error('파일이 바뀌지 않았다 (이미 이 버전이거나 STORAGE_URI 줄을 못 찾음)');
 if (!out.includes(p.storage_uri)) throw new Error('STORAGE_URI 줄을 못 찾았다');
 return [{ json: { ...p, put: { message: `mlops: demo-anomaly v${p.version} 승격 (Slack 승인 ${p.user_id})\\n\\nMLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}\\nSTORAGE_URI ${p.storage_uri}`,
-  content: Buffer.from(out, 'utf8').toString('base64'), sha: $json.body.sha, branch: 'main' } } }];
+  content: Buffer.from(out, 'utf8').toString('base64'), sha: $json.body.sha, branch: '@default' } } }];
 """
 COMMITTED = """
 const p = $('파일 고치기').item.json;
@@ -810,7 +812,6 @@ AUDIT_04 = """
 return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-04-mlops', result: 'reply' }), slack_status: $json.statusCode, execution_id: $execution.id } }];
 """
 PASS = "return [{ json: $json }];"
-GH = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "kube-chatops-n8n"}
 # kubescope: 있으면 chat-gateway 가 KubeScope 채널에도 보낸다 (없으면 null)
 POST_SLACK = "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text, blocks: $json.blocks ?? null, kubescope: $json.kubescope ?? null }) }}"
 
@@ -834,9 +835,9 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
     code(W, "승격 준비", (1320, 650), PROMOTE_PREP),
     if_true(W, "이미 champion?", (1540, 650), "={{ $json.already }}"),
     code(W, "이미 서빙 중", (1760, 800), ALREADY_REPLY),
-    http(W, "파일 읽기", (1760, 600), "GET", f"{GITHUB_FILE}?ref=main", None, "github", headers=GH),
+    http(W, "파일 읽기", (1760, 600), "GET", GITHUB_FILE, None, "gateway"),
     code(W, "파일 고치기", (1980, 600), EDIT_FILE),
-    http(W, "커밋", (2200, 600), "PUT", GITHUB_FILE, "={{ JSON.stringify($json.put) }}", "github", headers=GH),
+    http(W, "커밋", (2200, 600), "PUT", GITHUB_FILE, "={{ JSON.stringify($json.put) }}", "gateway"),
     code(W, "커밋 완료", (2420, 600), COMMITTED),
     http(W, "커밋 알림", (2640, 600), "POST", f"{GATEWAY}/slack/post", POST_SLACK, "gateway"),
     code(W, "카드: 진행 중", (2640, 780), CARD_PROGRESS),
@@ -886,15 +887,15 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
 #  2) WF-01 에서 호출: policy_approve / policy_ignore 버튼. operator 만.
 # 승인: 버튼 값(제안 id, 틀, 값)을 여기서 다시 검사하고 YAML 을 여기서 만든다. 학습이 보낸 글을 그대로 파일에 쓰지 않는다
 #       (기록은 공격자가 쓴 글이다). 브랜치 policy/<id> → 파일 고치기 → PR. 머지는 사람이 한다.
-#   exec-deny, path-delete-deny → homelab components/operators/tetragon-policies/learned-policies.yaml (클러스터 TracingPolicy, 라벨 enforce 대상)
-#   label-enforce               → kube-chatops-deploy <네임스페이스>/<워크로드>/deployment.yaml 의 라벨 한 줄 (audit → enforce)
+#   exec-deny, path-delete-deny → 저장소 연결 policy 의 파일 (클러스터 TracingPolicy 를 덧붙인다, 라벨 enforce 대상)
+#   label-enforce               → 저장소 연결 workloads 의 <네임스페이스>/<워크로드>/deployment.yaml 라벨 한 줄 (audit → enforce)
+# GitHub 호출은 chat-gateway 가 한다. 어느 저장소·파일·브랜치인지와 PR 만 되는지는 연결 목록이 정한다 (여기서는 연결 이름만 안다).
 # 결정은 MLflow 등록 모델 tetragon-policy 의 태그 decision.<id> = <ignored|pr:번호>|<틀>|<값,값> 에 남긴다. 학습이 읽어 다시 제안하지 않는다.
 W = WF["policy"]
-GITHUB_API = "https://api.github.com/repos"
+GITHUB_API = REPOS
 POLICY_LIB = r"""
 const MLFLOW_UI = '__MLFLOW_UI__';
-const HOMELAB = 'UHeeJoon/homelab', DEPLOY = 'UHeeJoon/kube-chatops-deploy';
-const LEARNED = 'components/operators/tetragon-policies/learned-policies.yaml';
+const POLICY = 'policy', WORKLOADS = 'workloads';  // chat-gateway 의 저장소 연결 이름
 const GUARD = 'kube-chatops.io/runtime-guard';
 // ml/policy-learn 의 risk.py 와 같은 검사 (둘 다 통과해야 파일에 들어간다)
 const FORBIDDEN_EXEC = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'busybox', 'python', 'python3', 'java', 'node', 'php', 'ruby', 'perl', 'go',
@@ -978,7 +979,7 @@ const selector = `  podSelector:\n    matchLabels: { ${GUARD}: enforce }\n`;
 let plan;
 if (p.template === 'label-enforce') {
   const [ns, workload] = p.values[0].split('/');
-  plan = { repo: DEPLOY, path: `${ns}/${workload}/deployment.yaml`, mode: 'label', title: `${p.values[0]}: 런타임 보호 audit → enforce (제안 ${p.proposal})` };
+  plan = { repo: WORKLOADS, path: `${ns}/${workload}/deployment.yaml`, mode: 'label', title: `${p.values[0]}: 런타임 보호 audit → enforce (제안 ${p.proposal})` };
 } else {
   const name = `runtime-guard-learned-${p.proposal}-block`;
   let kprobes;
@@ -994,7 +995,7 @@ if (p.template === 'label-enforce') {
   }
   const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, Slack 승인 ${p.user_id}, ${kst}). 값: ${p.values.join(' ')}\n`
             + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: ${name}\nspec:\n${selector}  kprobes:\n${kprobes}`;
-  plan = { repo: HOMELAB, path: LEARNED, mode: 'append', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
+  plan = { repo: POLICY, path: '@file', mode: 'append', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
 }
 plan.branch = `policy/${p.proposal}`;
 plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 Slack 에서 <@${p.user_id}> 가 승인해 올린 PR 입니다.\n\n`
@@ -1008,15 +1009,15 @@ return [{ json: { ...p, plan } }];
 POLICY_BRANCH = """
 // main 의 커밋 → 새 브랜치 요청 본문
 const p = $('계획').item.json;
-if ($json.statusCode !== 200) return [{ json: { ...p, ok: false, note: `:warning: 저장소 \\`${p.plan.repo}\\` 를 읽지 못했습니다 (GitHub ${$json.statusCode}). n8n 의 GitHub 토큰에 이 저장소의 Contents·Pull requests 권한이 있는지 확인하세요.` } }];
+if ($json.statusCode !== 200) return [{ json: { ...p, ok: false, note: `:warning: 저장소 연결 \\`${p.plan.repo}\\` 로 읽지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). chat-gateway 의 저장소 연결과 GitHub App 설치를 확인하세요.` } }];
 return [{ json: { ...p, ok: true, base_sha: $json.body.object.sha } }];
 """
 POLICY_EDIT = """
 // 브랜치를 만들었으면 파일을 고친다. 브랜치가 이미 있으면(422) 같은 제안의 PR 이 올라가 있는 것이다.
 const p = $('브랜치 준비').item.json;
 const made = $('브랜치 만들기').item.json.statusCode;
-if (made === 422) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 가 이미 있습니다. 같은 제안의 PR 이 올라가 있는지 저장소 \\`${p.plan.repo}\\` 에서 확인하세요.` } }];
-if (made !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치를 만들지 못했습니다 (GitHub ${made}). 토큰의 Contents 쓰기 권한을 확인하세요.` } }];
+if (made === 422) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 가 이미 있습니다. 같은 제안의 PR 이 올라가 있는지 저장소(연결 \\`${p.plan.repo}\\`)에서 확인하세요.` } }];
+if (made !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치를 만들지 못했습니다 (${made}: ${String($('브랜치 만들기').item.json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}).` } }];
 const found = $json.statusCode === 200;
 if (!found && !($json.statusCode === 404 && p.plan.mode === 'append')) return [{ json: { ...p, ok: false, note: `:warning: 파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
 const src = found ? Buffer.from($json.body.content, 'base64').toString('utf8') : '';
@@ -1032,17 +1033,17 @@ if (p.plan.mode === 'label') {
 }
 const put = { message: p.plan.title + `\\n\\nSlack 승인 ${p.user_id}, 제안 ${p.proposal}`, content: Buffer.from(out, 'utf8').toString('base64'), branch: p.plan.branch };
 if (found) put.sha = $json.body.sha;
-return [{ json: { ...p, ok: true, put, pr: { title: p.plan.title, head: p.plan.branch, base: 'main', body: p.plan.body } } }];
+return [{ json: { ...p, ok: true, put, pr: { title: p.plan.title, head: p.plan.branch, base: '@default', body: p.plan.body } } }];
 """
 POLICY_PR = """
 // PR 결과 → 답장과 결정 기록
 const p = $('파일 고치기').item.json;
 const committed = $('커밋').item.json.statusCode;
 if (![200, 201].includes(committed)) throw new Error(`GitHub 커밋 실패 ${committed}: ${JSON.stringify($('커밋').item.json.body).slice(0, 300)}`);
-if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (GitHub ${$json.statusCode}). 토큰에 Pull requests 쓰기 권한이 있는지 확인하고, 저장소에서 직접 PR 을 열어 주세요.` } }];
+if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). 저장소에서 직접 PR 을 열어 주세요.` } }];
 const n = $json.body.number, url = $json.body.html_url;
 return [{ json: { ...p, ok: true, pr_number: n, pr_url: url, decision: `pr:${n}|${p.template}|${p.values.join(',')}`,
-  note: `:rocket: <@${p.user_id}> 승인으로 PR 을 올렸습니다: <${url}|${p.plan.repo.split('/')[1]}#${n}> · 리뷰 후 머지하면 CI → release → Argo CD 로 반영됩니다.` } }];
+  note: `:rocket: <@${p.user_id}> 승인으로 PR 을 올렸습니다: <${url}|${String($json.body.base?.repo?.name ?? 'PR').replace(/[`<>*_~|]/g, ' ')}#${n}> · 리뷰 후 머지하면 CI → release → Argo CD 로 반영됩니다.` } }];
 """
 POLICY_IGNORE = """
 const p = $json;
@@ -1063,7 +1064,7 @@ return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note + 
   audit: { flow: 'wf-06-policy', result: p.op === 'approve' ? 'approve:pr' : 'ignore', user_id: p.user_id, proposal: p.proposal, template: p.template, values: p.values, pr: p.pr_number ?? null, repo: p.plan?.repo ?? null } } }];
 """
 POLICY_NOTE = """
-// 처리하지 못한 것(권한 없음, 값 거절, 브랜치 있음, 토큰 권한)을 그대로 알린다
+// 처리하지 못한 것(권한 없음, 값 거절, 브랜치 있음, 연결이 허용하지 않음)을 그대로 알린다
 const p = $json;
 return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note || '처리하지 못했습니다.',
   audit: { flow: 'wf-06-policy', result: `${p.op}:stopped`, user_id: p.user_id, role: p.role, proposal: p.proposal ?? null } } }];
@@ -1071,7 +1072,7 @@ return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note ||
 AUDIT_06 = """
 return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-06-policy', result: 'reply' }), slack_status: $json.statusCode, execution_id: $execution.id } }];
 """
-REPO_URL = lambda tail: "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '" + tail + "' }}"  # noqa: E731
+REPO_URL = lambda tail: "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '/github" + tail + "' }}"  # noqa: E731
 policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
     webhook(W, "정책 제안", (0, 0), "policy", "hook_mlops"),
     code(W, "제안 카드", (220, 0), POLICY_CARDS),
@@ -1079,16 +1080,16 @@ policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
     code(W, "요청 정리", (220, 400), POLICY_REQUEST),
     if_true(W, "승인?", (440, 400), "={{ $json.op === 'approve' }}"),
     code(W, "계획", (660, 300), POLICY_PLAN),
-    http(W, "main 읽기", (880, 300), "GET", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/git/ref/heads/main' }}", None, "github", headers=GH),
+    http(W, "main 읽기", (880, 300), "GET", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/github/git/ref/heads/@default' }}", None, "gateway"),
     code(W, "브랜치 준비", (1100, 300), POLICY_BRANCH),
     if_true(W, "저장소 읽힘?", (1320, 300), "={{ $json.ok }}"),
     http(W, "브랜치 만들기", (1540, 200), "POST", REPO_URL("/git/refs"),
-         "={{ JSON.stringify({ ref: 'refs/heads/' + $json.plan.branch, sha: $json.base_sha }) }}", "github", headers=GH),
-    http(W, "파일 읽기", (1760, 200), "GET", "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '/contents/' + $('계획').item.json.plan.path + '?ref=main' }}", None, "github", headers=GH),
+         "={{ JSON.stringify({ ref: 'refs/heads/' + $json.plan.branch, sha: $json.base_sha }) }}", "gateway"),
+    http(W, "파일 읽기", (1760, 200), "GET", "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '/github/contents/' + $('계획').item.json.plan.path }}", None, "gateway"),
     code(W, "파일 고치기", (1980, 200), POLICY_EDIT),
     if_true(W, "고칠 수 있음?", (2200, 200), "={{ $json.ok }}"),
-    http(W, "커밋", (2420, 100), "PUT", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/contents/' + $json.plan.path }}", "={{ JSON.stringify($json.put) }}", "github", headers=GH),
-    http(W, "PR 만들기", (2640, 100), "POST", REPO_URL("/pulls"), "={{ JSON.stringify($('파일 고치기').item.json.pr) }}", "github", headers=GH),
+    http(W, "커밋", (2420, 100), "PUT", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/github/contents/' + $json.plan.path }}", "={{ JSON.stringify($json.put) }}", "gateway"),
+    http(W, "PR 만들기", (2640, 100), "POST", REPO_URL("/pulls"), "={{ JSON.stringify($('파일 고치기').item.json.pr) }}", "gateway"),
     code(W, "PR 결과", (2860, 100), POLICY_PR),
     if_true(W, "PR 올림?", (3080, 100), "={{ $json.ok }}"),
     if_true(W, "무시?", (660, 550), "={{ $json.op === 'ignore' }}"),
@@ -1132,7 +1133,7 @@ policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
 #   (agent /proposals), 재시작은 5분에 한 번, 증설은 최대 Deployment 가 선언한 값, 롤백은 마지막 변경이 이미 되돌리기면 거절.
 # 버튼 값은 제안 id 뿐이라 바꿔 보내도 다른 대상을 고를 수 없다. 모델이 쓴 문장은 실행에 쓰이지 않는다.
 W = WF["actions"]
-DEPLOY_REPO_API = "https://api.github.com/repos/UHeeJoon/kube-chatops-deploy"
+DEPLOY_REPO_API = f"{REPOS}/workloads/github"
 ACT_REQ = """
 const ev = $json;
 const id = ev.action?.id ?? '';
@@ -1285,7 +1286,7 @@ if (req.op === 'scale') {
   what = `마지막 변경 취소: "${pick.last_title}"${img}`;
   message = `${req.namespace}: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\n\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\n되돌아간 상태 ${pick.prev_sha}`;
 }
-return [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: 'main' } } }];
+return [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: '@default' } } }];
 """
 PREV_REF = r"""
 // 이 파일을 바꾼 최근 커밋 2개 중 두 번째(직전 상태)를 고른다.
@@ -1364,16 +1365,16 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
          headers={"Content-Type": "application/merge-patch+json"}),
     code(W, "재시작 결과", (1760, 380), RESTART_DONE),
     # 증설·롤백 (배포 저장소 커밋)
-    http(W, "현재 파일", (1100, 700), "GET", _FILE("'main'"), None, "github", headers=GH),
+    http(W, "현재 파일", (1100, 700), "GET", _FILE("'@default'"), None, "gateway"),
     if_true(W, "롤백?", (1320, 700), "={{ $('대상 판단').item.json.op === 'rollback' }}"),
     http(W, "최근 커밋", (1540, 620), "GET",
-         "={{ '" + DEPLOY_REPO_API + "/commits?sha=main&per_page=2&path=' + encodeURIComponent(" + _T + ".manifest) }}", None, "github", headers=GH),
+         "={{ '" + DEPLOY_REPO_API + "/commits?sha=@default&per_page=2&path=' + encodeURIComponent(" + _T + ".manifest) }}", None, "gateway"),
     code(W, "직전 커밋", (1760, 620), PREV_REF),
-    http(W, "이전 파일", (1980, 620), "GET", _FILE("($json.prev_sha ?? 'main')"), None, "github", headers=GH),
+    http(W, "이전 파일", (1980, 620), "GET", _FILE("($json.prev_sha ?? '@default')"), None, "gateway"),
     code(W, "파일 고치기", (2200, 700), GIT_EDIT),
     if_true(W, "커밋할 것?", (2420, 700), "={{ $json.ok }}"),
     http(W, "커밋", (2640, 640), "PUT",
-         "={{ '" + DEPLOY_REPO_API + "/contents/' + $json.manifest }}", "={{ JSON.stringify($json.put) }}", "github", headers=GH),
+         "={{ '" + DEPLOY_REPO_API + "/contents/' + $json.manifest }}", "={{ JSON.stringify($json.put) }}", "gateway"),
     code(W, "커밋 결과", (2860, 640), GIT_DONE),
     code(W, "답장 정리", (3080, 300), ACT_REPLY),
     http(W, "답장", (3300, 300), "POST", f"{GATEWAY}/slack/post", POST_SLACK, "gateway"),

@@ -4,6 +4,8 @@
   공통 이벤트 JSON 으로 n8n 내부 webhook 에 넘긴다. 판단(권한, 의도 분류)은 n8n 과 agent 가 한다.
 - 보내기: n8n 이 `/slack/post`, `/slack/update` 를 부르면 Slack 에 메시지를 쓴다.
   Slack 토큰은 이 서비스에만 있다 (n8n 에는 Slack 자격 증명이 없다).
+- 저장소: n8n 이 `/repos/<연결>/github/...` 를 부르면 연결 목록이 허용한 호출만 GitHub 에 보낸다 (app/repos.py).
+  GitHub 인증은 이 서비스에만 있다.
 - 감사: n8n 이 흐름이 끝날 때 `/audit` 에 결과를 보내면 JSON 한 줄로 남긴다 → Alloy → Loki.
 """
 
@@ -21,14 +23,14 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from prometheus_client import Counter, start_http_server
 from pydantic import BaseModel, Field
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
-from . import kubescope
+from . import kubescope, repos
 from .config import settings
 
 
@@ -52,6 +54,7 @@ AUDITS = Counter("gateway_audit_events_total", "감사 로그 수", ["flow", "re
 MIRRORS = Counter("gateway_kubescope_posts_total", "KubeScope 채널로 함께 보낸 글", ["status"])
 QUESTIONS = Counter("gateway_kubescope_questions_total", "KubeScope 채널에서 온 질문", ["status"])
 ACTIONS = Counter("gateway_kubescope_actions_total", "KubeScope 채널에서 누른 버튼", ["status"])
+REPO_CALLS = Counter("gateway_repo_calls_total", "저장소 연결로 들어온 GitHub 호출", ["connection", "method", "result"])
 ANSWERS = Counter("gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", ["method", "status"])
 
 bolt = AsyncApp(token=settings.slack_bot_token.get_secret_value())
@@ -372,12 +375,14 @@ async def lifespan(_: FastAPI):
     await handler.connect_async()
     state["socket"] = handler
     log.info("socket mode connected")
+    probe = asyncio.create_task(_load_repos())
     poller = None
     token = settings.kubescope_hook_token
     if token is not None and token.get_secret_value():
         poller = asyncio.create_task(_poll_questions())
         log.info("kubescope questions on")
     yield
+    probe.cancel()
     if poller is not None:
         poller.cancel()
     await handler.close_async()
@@ -455,6 +460,78 @@ async def slack_update(body: UpdateIn):
     else:
         _later(_mirror_update(resp["channel"], body.ts, body.text, body.blocks))
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
+
+
+# ---- 저장소 연결 ----
+
+async def _load_repos() -> None:
+    """연결 목록을 읽고 연결마다 한 번 읽어 본다. 설정이 틀려도 Slack 쪽은 떠 있어야 하므로 여기서 죽지 않는다."""
+    try:
+        conns = repos.load(settings.repo_connections_file)
+    except (ValueError, OSError) as e:
+        log.error("repo connections rejected", extra={"fields": {"error": str(e)[:300]}})
+        conns = {}
+    key, token = settings.github_app_private_key, settings.github_token
+    broker = repos.Broker(connections=conns, token=token.get_secret_value() if token and token.get_secret_value() else None,
+                          app_id=settings.github_app_id or None, app_key=key.get_secret_value() if key and key.get_secret_value() else None,
+                          api=settings.github_api_url.rstrip("/"))
+    state["repos"] = broker
+    if conns and broker.mode != "none":
+        state["repo_probe"] = await broker.probe(state["session"])
+    log.info("repo connections", extra={"fields": {"auth": broker.mode, "connections": {n: c.repo for n, c in conns.items()},
+                                                   "probe": state.get("repo_probe", {})}})
+
+
+def _broker() -> repos.Broker:
+    broker = state.get("repos")
+    if broker is None:
+        raise HTTPException(status_code=503, detail="저장소 연결을 아직 읽지 못했습니다")
+    return broker
+
+
+@api.get("/repos", dependencies=[Depends(require_token)])
+async def repo_list():
+    """연결 목록 (비밀 없음). probe 는 뜰 때 기본 브랜치를 읽어 본 응답 코드다 (200 이면 닿는다)."""
+    broker = _broker()
+    probe = state.get("repo_probe", {})
+    return {"auth": broker.mode, "connections": {n: {**c.public(), "probe": probe.get(n)} for n, c in broker.connections.items()}}
+
+
+@api.api_route("/repos/{name}/github/{rest:path}", methods=["GET", "PUT", "POST"], dependencies=[Depends(require_token)])
+async def repo_call(name: str, rest: str, request: Request):
+    """GitHub 응답 코드와 본문을 그대로 돌려준다. 연결이 허용하지 않는 호출은 403 과 이유."""
+    broker = _broker()
+    conn = broker.connections.get(name)
+    if conn is None:
+        REPO_CALLS.labels("unknown", request.method, "no_connection").inc()
+        return JSONResponse({"message": f"저장소 연결 '{name[:40]}' 이 없습니다. 연결 목록(repos.json)에 더하세요."}, status_code=404)
+    query = dict(request.query_params)
+    body = None
+    if request.method != "GET":
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"message": "본문은 JSON 객체여야 합니다"}, status_code=400)
+    rest, query, body = repos.resolve(conn, rest, query, body)
+    why = repos.check(conn, request.method, rest, query, body)
+    if why:
+        REPO_CALLS.labels(name, request.method, "denied").inc()
+        audit_log.info("audit", extra={"fields": {"audit": True, "flow": "gateway-repos", "result": "denied", "connection": name,
+                                                  "repo": conn.repo, "method": request.method, "path": rest[:200], "reason": why}})
+        return JSONResponse({"message": f"저장소 연결 '{name}' 이 허용하지 않습니다: {why}"}, status_code=403)
+    try:
+        status, data = await broker.call(state["session"], conn, request.method, rest, query, body)
+    except (aiohttp.ClientError, TimeoutError) as e:
+        REPO_CALLS.labels(name, request.method, "error").inc()
+        return JSONResponse({"message": f"GitHub 에 닿지 못했습니다: {type(e).__name__}"}, status_code=502)
+    REPO_CALLS.labels(name, request.method, str(status)).inc()
+    if request.method != "GET":  # 쓰기는 모두 남긴다
+        audit_log.info("audit", extra={"fields": {"audit": True, "flow": "gateway-repos", "result": f"github:{status}", "connection": name,
+                                                  "repo": conn.repo, "method": request.method, "path": rest[:200],
+                                                  "branch": str(body.get("branch") or body.get("ref") or body.get("head") or conn.branch)[:100]}})
+    return JSONResponse(data, status_code=status)
 
 
 @api.post("/audit", dependencies=[Depends(require_token)])

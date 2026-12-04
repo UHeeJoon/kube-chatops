@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     kubescope_hook_token: SecretStr | None = None
     # KubeScope 채널에서 사람이 챗봇에게 묻은 질문을 가져오는 곳 (같은 받는 토큰). 토큰이 없으면 끈다.
     kubescope_questions_url: str = "http://backend.kubescope.svc:8080/hooks/questions"
+    # 저장소 연결 (app/repos.py). 연결 목록은 비밀 없는 JSON 파일, 인증은 GitHub App(권장) 또는 토큰 하나.
+    # 파일이 없으면 저장소 기능은 꺼진다. 둘 다 있으면 App 을 쓴다.
+    repo_connections_file: str = "/config/repos.json"
+    github_app_id: str = ""
+    github_app_private_key: SecretStr | None = None
+    github_token: SecretStr | None = None
+    github_api_url: str = "https://api.github.com"
     metrics_port: int = 9090
     forward_timeout_seconds: float = 5.0
 

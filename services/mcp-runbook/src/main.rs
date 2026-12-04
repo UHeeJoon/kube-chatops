@@ -5,7 +5,7 @@
 //!   mcp-runbook serve            MCP 서버 (:8080 /mcp, /ingest, /healthz, :9090 /metrics). 시작할 때 런북 폴더를 수집한다
 //!   mcp-runbook download-model   임베딩 모델을 캐시 폴더에 받는다 (이미지 빌드 때 한 번)
 //!
-//! MCP 도구: search_runbooks, similar_incidents, incident_lookup, get_document
+//! MCP 도구: search_runbooks, similar_incidents, recent_incidents, incident_lookup, get_document
 //! 내부 API: POST /ingest {kind, source, title, content, meta} (에이전트가 사건 보고를 넣는다)
 //!
 //! 문서 내용은 신뢰할 수 없는 데이터다. 도구 결과로만 돌려주고, 이 서버는 그 안의 지시를 따르지 않는다.

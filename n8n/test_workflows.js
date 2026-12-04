@@ -311,12 +311,12 @@ assert(preq('policy_approve', val('exec-deny', ['python3.12'])).op === 'deny' &&
   && preq('policy_approve', val('label-enforce', ['demo/a', 'demo/b'])).op === 'deny', '정책 버튼: 값은 다시 검사한다 (런타임, 셸 문자, 루트 경로, 모르는 틀, 틀린 id)');
 const plan6 = (t, v) => run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1' })[0].json;
 let pl = plan6('exec-deny', ['shred', 'dd']).plan;
-assert(pl.repo === 'UHeeJoon/homelab' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
-  && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 homelab 에, 라벨 enforce 대상으로');
+assert(pl.repo === 'policy' && pl.path === '@file' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
+  && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 policy 연결의 파일에, 라벨 enforce 대상으로');
 const pdel = plan6('path-delete-deny', ['/etc/', '/var/www/']).plan;
 assert(pdel.doc.includes('values: [/etc, /var/www]') && (pdel.doc.match(/action: Override/g) ?? []).length === 2 && pdel.doc.includes('security_path_rmdir'), '정책 계획: 지우기 차단은 부모 폴더 조건 + Override');
 const plab = plan6('label-enforce', ['demo/demo-app']).plan;
-assert(plab.repo === 'UHeeJoon/kube-chatops-deploy' && plab.path === 'demo/demo-app/deployment.yaml' && plab.mode === 'label', '정책 계획: 라벨 올리기는 배포 저장소의 그 워크로드 파일');
+assert(plab.repo === 'workloads' && plab.path === 'demo/demo-app/deployment.yaml' && plab.mode === 'label', '정책 계획: 라벨 올리기는 workloads 연결의 그 워크로드 파일');
 const pedit = (planJson, fileRes, made = 201) => run(codeOf(pol, '파일 고치기'), fileRes, { '브랜치 준비': { ...planJson, base_sha: 's' }, '브랜치 만들기': { statusCode: made } })[0].json;
 let pe = pedit(plan6('exec-deny', ['shred']), { statusCode: 404 });
 assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().startsWith('# 정책 제안 학습') && !pe.put.sha && pe.pr.head === 'policy/abcdef012345', '정책 파일: 처음이면 새 파일');
