@@ -37,7 +37,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "// chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.\nconst ROLES = {\"U0B330BGTJA\": \"operator\"};\nconst ev = $json.body ?? {};\n// KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).\n// 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.\nconst role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');\nlet mode = 'route', reply = '';\nif (role === 'none') {\n  mode = 'reply';\n  reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${ev.user_id}\\` 등록을 요청하세요.`;\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {\n  mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)\n} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {\n  mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)\n} else if (ev.type === 'button_click') {\n  mode = 'reply';\n  reply = '승인 버튼 처리는 아직 준비 중입니다.';\n} else if ((t => t.length <= 20 && /^(사건|보고서|incidents?)(\\s|$)/i.test(t) && (/목록|기록|list|\\d/i.test(t) || /^\\S+$/.test(t)))((ev.text ?? '').trim())) {\n  // \"사건 목록\", \"사건 목록 조회\", \"사건 12 보여줘\" 처럼 뒤에 말이 붙거나 오타가 있어도 조회로 본다 (짧은 글만)\n  mode = 'incident';  // 사건 기록 조회 (agent DB, LLM 을 부르지 않는다)\n} else if (!(ev.text ?? '').trim()) {\n  mode = 'reply';\n  reply = '무엇을 도와드릴까요? 예: \"주문 조회가 느려졌어요, 원인 확인해줘\"';\n}\nreturn [{ json: { ...ev, role, mode, reply, started_at: Date.now() } }];"
+        "jsCode": "// chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.\nconst ROLES = {\"U0B330BGTJA\": \"operator\"};\nconst ev = $json.body ?? {};\n// KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).\n// 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.\nconst role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');\nlet mode = 'route', reply = '';\nif (role === 'none') {\n  mode = 'reply';\n  reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${ev.user_id}\\` 등록을 요청하세요.`;\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {\n  mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {\n  mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)\n} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {\n  mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)\n} else if (ev.type === 'button_click') {\n  mode = 'reply';\n  reply = '승인 버튼 처리는 아직 준비 중입니다.';\n} else if ((t => t.length <= 20 && /^(사건|보고서|incidents?)(\\s|$)/i.test(t) && (/목록|기록|list|\\d/i.test(t) || /^\\S+$/.test(t)))((ev.text ?? '').trim())) {\n  // \"사건 목록\", \"사건 목록 조회\", \"사건 12 보여줘\" 처럼 뒤에 말이 붙거나 오타가 있어도 조회로 본다 (짧은 글만)\n  mode = 'incident';  // 사건 기록 조회 (agent DB, LLM 을 부르지 않는다)\n} else if (!(ev.text ?? '').trim()) {\n  mode = 'reply';\n  reply = '무엇을 도와드릴까요? 예: \"주문 조회가 느려졌어요, 원인 확인해줘\"';\n}\nreturn [{ json: { ...ev, role, mode, reply, started_at: Date.now() } }];"
       }
     },
     {
@@ -199,6 +199,60 @@
         "workflowId": {
           "__rl": true,
           "value": "kcwf03actions001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "db7526b2-d085-55a1-9d7f-f2989af02735",
+      "name": "정책?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        650
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8538528b-9b66-51c4-b0e6-79507220f7c1",
+              "leftValue": "={{ $json.mode === 'policy' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "37fda59c-ff35-5866-a340-ec8fafd9607f",
+      "name": "정책 (WF-06)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        750
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "kcwf06policy0001",
           "mode": "id"
         },
         "options": {
@@ -528,6 +582,24 @@
         [
           {
             "node": "조치 (WF-03)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "정책?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "정책?": {
+      "main": [
+        [
+          {
+            "node": "정책 (WF-06)",
             "type": "main",
             "index": 0
           }

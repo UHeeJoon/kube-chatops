@@ -1,0 +1,268 @@
+"""기록 → 공격 세션 → 워크로드별 평소 행동 → 정책 제안.
+
+데이터가 작다 (7일에 1만 건, 실행 기록은 수백 건). 그래서 무거운 모델이 아니라 빈도 기준선 + 위험 분류 + 과거 기록에 걸어 보기다.
+모든 제안에는 근거(언제, 어느 파드, 무엇을)와 "지난 기록에 적용했으면 정상 실행이 몇 번 걸렸나" 가 붙는다.
+
+용어
+- 공격 세션: 차단(SIGKILL·OVERRIDE) 기록이 있는 파드의 그 앞뒤 WINDOW 분, 그리고 격리된 파드 전체.
+  차단 기록은 사람이 이미 "이건 공격" 이라고 정한 정책에 걸린 것이라 가장 믿을 만한 표지다.
+- 공격 쪽 기록: 세션 안이거나, 일부러 공격받는 워크로드(kube-chatops/purpose=security-test)의 것. 나머지가 "평소".
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
+
+from . import risk
+from .events import Event, basename
+
+WINDOW = timedelta(minutes=10)
+MIN_DAYS = 3  # 워크로드를 이보다 적게 봤으면 차단을 제안하지 않는다 (자료 부족)
+TOOLS_AUDIT = "runtime-guard-tools-audit"
+DELETE_AUDIT = "runtime-guard-delete-audit"
+PROTECTED_ROOTS = ("/etc/", "/usr/", "/app/", "/var/www/", "/opt/", "/boot/")
+# 지금 손으로 넣어 둔 차단 목록 (homelab runtime-guard.yaml, demo privesc-block). 이미 막는 것은 다시 제안하지 않는다.
+KNOWN_EXEC_DENY = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat", "nmap", "ssh", "scp", "sftp", "telnet", "ftp",
+                             "apt", "apt-get", "dpkg", "apk", "pip", "pip3", "npm", "yum", "dnf",
+                             "su", "sudo", "pkexec", "doas", "nsenter", "unshare", "capsh", "setcap", "chroot"})
+_EXEC_HOOKS = ("security_bprm_creds_for_exec", "sys_execve", "__x64_sys_execve", "__arm64_sys_execve")
+EVIDENCE = 5
+MIN_DELETE_DAYS = 2  # 지우기 기록 정책을 본 날 수 (넣은 날 + 하루). 그 전의 0건은 "평소에 안 지운다" 의 근거가 못 된다
+
+
+@dataclass(frozen=True)
+class Decided:
+    """이미 사람이 정한 것 (MLflow 태그에서 읽는다). 다시 제안하지 않는다."""
+    ids: frozenset[str] = frozenset()  # 제안 id (무시했거나 PR 을 올린 것)
+    exec_values: frozenset[str] = frozenset()  # exec-deny 로 이미 다룬 실행 파일
+    path_values: frozenset[str] = frozenset()
+
+
+class Sessions:
+    def __init__(self, events: Iterable[Event], window: timedelta = WINDOW) -> None:
+        spans: dict[str, list[list[datetime]]] = defaultdict(list)
+        self.quarantined: set[str] = set()
+        self.block_count = 0
+        for e in events:
+            if e.quarantined:
+                self.quarantined.add(e.pod)
+            if e.kind == "kprobe" and e.blocked:
+                self.block_count += 1
+                t = e.at
+                rows = spans[e.pod]
+                if rows and t - window <= rows[-1][1]:  # 시간순이라 앞 구간과 이어지면 늘린다
+                    rows[-1][1] = t + window
+                else:
+                    rows.append([t - window, t + window])
+        self.spans = dict(spans)
+
+    def __contains__(self, e: Event) -> bool:
+        if e.pod in self.quarantined:
+            return True
+        t = e.at
+        return any(a <= t <= b for a, b in self.spans.get(e.pod, ()))
+
+    @property
+    def count(self) -> int:
+        return sum(len(v) for v in self.spans.values())
+
+
+def _example(e: Event) -> dict[str, str]:
+    return {"time": e.time[:19] + "Z", "namespace": e.namespace, "pod": e.pod, "process": f"{e.binary} {e.args}".strip()[:160],
+            "parent": e.parent, "target": e.target, "policy": e.policy, "action": e.action}
+
+
+def _evidence(rows: Iterable[Event]) -> list[dict[str, str]]:
+    """근거로 보일 예. 실제 워크로드에서 일어난 것을 시험용 파드보다 앞에, 최근 것부터. 같은 실행(실행 기록 + 정책 기록)은 한 번만."""
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for e in sorted(rows, key=lambda e: (e.purpose == "security-test", _neg(e.time))):
+        key = (e.pod, f"{e.binary} {e.args}")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(_example(e))
+        if len(out) >= EVIDENCE:
+            break
+    return out
+
+
+def _neg(t: str) -> tuple[int, ...]:
+    """시각 문자열을 내림차순으로 정렬하기 위한 열쇠."""
+    return tuple(-ord(c) for c in t)
+
+
+def _root(path: str) -> str | None:
+    for r in PROTECTED_ROOTS:
+        if path == r.rstrip("/") or path.startswith(r):
+            return r
+    return None
+
+
+def _rm_roots(e: Event) -> set[str]:
+    """`rm -rf / --no-preserve-root`, `rm -rf /app /etc` 같은 실행이 노린 보호 경로."""
+    out: set[str] = set()
+    for word in e.args.split():
+        if word in ("/", "/*"):
+            return set(PROTECTED_ROOTS)
+        r = _root(word.rstrip("*"))
+        if r:
+            out.add(r)
+    return out
+
+
+def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime | None = None, min_days: int = MIN_DAYS) -> dict[str, Any]:
+    events = sorted(events, key=lambda e: e.time)
+    sessions = Sessions(events)
+
+    def attack(e: Event) -> bool:
+        return e.purpose == "security-test" or e in sessions
+
+    # ── 워크로드별 평소 행동 ──
+    days: dict[tuple[str, str], set[str]] = defaultdict(set)
+    guard: dict[tuple[str, str], str] = {}
+    purpose: dict[tuple[str, str], str] = {}
+    usual: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))  # 평소 실행 파일 → 본 날
+    for e in events:
+        key = (e.namespace, e.workload)
+        days[key].add(e.day)
+        if not e.quarantined:  # 격리된 파드는 라벨이 전부 떼어져 있다
+            if e.guard or key not in guard:
+                guard[key] = e.guard
+            if e.purpose:
+                purpose[key] = e.purpose
+        if e.kind == "exec" and not attack(e):
+            usual[key][basename(e.binary)].add(e.day)
+    all_days = sorted({e.day for e in events})
+    enforce_workloads = {k for k, g in guard.items() if g == "enforce"}
+
+    proposals: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    watch: list[dict[str, Any]] = []
+
+    def add(template: str, values: list[str], **body: Any) -> None:
+        reason = risk.validate(template, values)
+        pid = risk.proposal_id(template, values)
+        if reason:
+            skipped.append({"template": template, "values": values, "reason": reason})
+        elif pid in decided.ids:
+            skipped.append({"template": template, "values": values, "reason": "이미 정한 제안 (무시했거나 PR 을 올림)", "id": pid})
+        else:
+            proposals.append({"id": pid, "template": template, "values": values, **body})
+
+    # ── 1) 라벨 audit → enforce ──
+    audit_hits: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    for e in events:
+        if e.kind == "kprobe" and e.policy == TOOLS_AUDIT:
+            audit_hits[(e.namespace, e.workload)].append(e)
+    for key in sorted(k for k, g in guard.items() if g == "audit"):
+        ns, wl = key
+        name = f"{ns}/{wl}"
+        if purpose.get(key) == "security-test":
+            skipped.append({"template": "label-enforce", "values": [name], "reason": "일부러 공격받는 워크로드 (security-test): 재현 도구가 죽으므로 올리지 않는다"})
+            continue
+        seen = len(days[key])
+        normal = [e for e in audit_hits.get(key, []) if not attack(e)]
+        if seen < min_days:
+            skipped.append({"template": "label-enforce", "values": [name], "reason": f"자료 부족: {seen}일 봄 (최소 {min_days}일)"})
+        elif normal:
+            tools = sorted({basename(e.target) for e in normal})
+            skipped.append({"template": "label-enforce", "values": [name], "reason": f"평소에 쓰는 도구가 있다: {', '.join(tools)} ({len(normal)}번). 올리면 그 실행이 죽는다",
+                            "examples": [_example(e) for e in normal[:EVIDENCE]]})
+        else:
+            attacked = [e for e in audit_hits.get(key, []) if attack(e)]
+            add("label-enforce", [name], category="label", score=1.0 if attacked else 0.6,
+                title=f"{name} 을 차단 대상으로 (audit → enforce)",
+                summary=f"{seen}일 동안 평소 실행에서 내려받기·정찰 도구와 패키지 관리자를 쓴 적이 없습니다." + (f" 공격 중에는 {len(attacked)}번 쓰였습니다." if attacked else ""),
+                simulation={"days": seen, "attack_hits": len(attacked), "normal_hits": 0},
+                evidence=_evidence(attacked))
+
+    # ── 2) 공격 세션에서 지나간 실행 → exec-deny ──
+    blocked_exec = {e.exec_id for e in events if e.kind == "kprobe" and e.blocked}
+    blocked_names = {basename(e.target) for e in events if e.kind == "kprobe" and e.blocked and e.hook.endswith(_EXEC_HOOKS)}
+    passed: dict[str, list[Event]] = defaultdict(list)
+    for e in events:
+        if e.kind == "exec" and e in sessions and e.exec_id not in blocked_exec:
+            passed[basename(e.binary)].append(e)
+    by_cat: dict[str, list[tuple[str, list[Event], int]]] = defaultdict(list)
+    for name, rows in sorted(passed.items()):
+        cat, weight = risk.classify(name)
+        if name in risk.BY_PATH or name in KNOWN_EXEC_DENY or name in blocked_names or name in decided.exec_values:
+            continue
+        normal = [e for e in events if e.kind == "exec" and basename(e.binary) == name and (e.namespace, e.workload) in enforce_workloads and not attack(e)]
+        home = {(e.namespace, e.workload) for e in rows}
+        rare = not any(name in usual[k] for k in home)  # 그 워크로드의 평소 실행에 없던 것
+        if weight < risk.PROPOSE_WEIGHT or not risk.exec_value_ok(name):
+            if rare and name not in risk.FORBIDDEN_EXEC:
+                watch.append({"binary": name, "category": cat, "count": len(rows), "note": "공격 중에만 보인 실행 (차단 제안 기준 아래)", "examples": [_example(e) for e in rows[:2]]})
+            continue
+        if normal:
+            where = sorted({f"{e.namespace}/{e.workload}" for e in normal})
+            skipped.append({"template": "exec-deny", "values": [name], "reason": f"차단 대상 워크로드가 평소에 쓴다: {', '.join(where)} ({len(normal)}번)",
+                            "examples": [_example(e) for e in normal[:EVIDENCE]]})
+            continue
+        by_cat[cat].append((name, rows, len(rows)))
+    for cat, items in sorted(by_cat.items()):
+        values = sorted(n for n, _, _ in items)
+        rows = [e for _, r, _ in items for e in r]
+        add("exec-deny", values, category=cat, score=risk.CATEGORY.get(values[0], ("", 0.7))[1],
+            title=f"{risk.CATEGORY_KO.get(cat, cat)} 실행 차단: {', '.join(values)}",
+            summary=f"공격 중에 {len(rows)}번 실행됐고 막히지 않았습니다. 차단 대상 워크로드의 평소 실행에는 없습니다.",
+            simulation={"days": len(all_days), "attack_hits": len(rows), "normal_hits": 0, "workloads": len(enforce_workloads)},
+            evidence=_evidence(rows))
+
+    # ── 3) 시스템·앱 경로 지우기 → path-delete-deny ──
+    deletes = [e for e in events if e.kind == "kprobe" and e.policy == DELETE_AUDIT]
+    rm_execs = [e for e in events if e.kind == "exec" and basename(e.binary) in risk.BY_PATH and attack(e) and _rm_roots(e)]
+    normal_by_root: dict[str, list[Event]] = defaultdict(list)
+    attack_rows: list[Event] = list(rm_execs)
+    for e in deletes:
+        r = _root(e.target)
+        if r is None:
+            continue
+        if attack(e):
+            attack_rows.append(e)
+        elif (e.namespace, e.workload) in enforce_workloads:
+            normal_by_root[r].append(e)
+    guard_days = sorted({e.day for e in events if e.policy.startswith("runtime-guard-")})
+    watched = len(guard_days)  # 지우기 기록 정책이 켜진 뒤 본 날 수 (그 전의 0건은 "없었다" 가 아니다)
+    values = [r for r in PROTECTED_ROOTS if r not in normal_by_root and r not in decided.path_values]
+    for r, rows in sorted(normal_by_root.items()):
+        skipped.append({"template": "path-delete-deny", "values": [r], "reason": f"차단 대상 워크로드가 평소에 지운다 ({len(rows)}번)", "examples": [_example(e) for e in rows[:EVIDENCE]]})
+    if attack_rows and values:
+        if watched < MIN_DELETE_DAYS or not enforce_workloads:
+            skipped.append({"template": "path-delete-deny", "values": values,
+                            "reason": f"지우기 기록을 {watched}일째 보는 중 (최소 {MIN_DELETE_DAYS}일). 평소 지우기가 0건인지 아직 알 수 없다" if enforce_workloads else "차단 대상(enforce) 워크로드가 없다"})
+        else:
+            add("path-delete-deny", values, category="destructive", score=0.9,
+                title="시스템·앱 경로 지우기 차단",
+                summary=f"공격 중에 시스템 경로를 지우려는 실행이 {len(attack_rows)}번 있었습니다. 기록을 본 {watched}일 동안 차단 대상 워크로드의 평소 지우기는 0번입니다.",
+                simulation={"days": watched, "attack_hits": len(attack_rows), "normal_hits": 0, "workloads": len(enforce_workloads)},
+                evidence=_evidence(attack_rows))
+
+    # ── 지켜볼 것: 보호 라벨이 없는 워크로드에서 드물게 걸린 감시 기록 ──
+    unlabeled: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    for e in events:
+        key = (e.namespace, e.workload)
+        if e.kind == "kprobe" and not e.blocked and not guard.get(key) and not e.quarantined:
+            unlabeled[key].append(e)
+    for (ns, wl), rows in sorted(unlabeled.items(), key=lambda kv: len(kv[1])):
+        seen_days = len({e.day for e in rows})
+        if all_days and seen_days / len(all_days) >= 0.5:  # 절반 넘는 날에 보이면 그 워크로드의 평소 행동 (예: longhorn 의 nsenter)
+            continue
+        watch.append({"workload": f"{ns}/{wl}", "count": len(rows), "days": seen_days, "policies": sorted({e.policy for e in rows}),
+                      "note": "보호 라벨이 없는 워크로드에서 드물게 걸림. audit 라벨을 붙이면 실행 기록이 쌓인다", "examples": [_example(e) for e in rows[-2:]]})
+
+    proposals.sort(key=lambda p: (-p["score"], p["id"]))
+    return {
+        "generated_at": (now or datetime.now(timezone.utc)).isoformat()[:19] + "Z",
+        "stats": {"events": len(events), "exec": sum(e.kind == "exec" for e in events), "blocked": sessions.block_count, "sessions": sessions.count,
+                  "quarantined_pods": len(sessions.quarantined), "days": len(all_days), "workloads": len(days),
+                  "enforce": len(enforce_workloads), "audit": sum(g == "audit" for g in guard.values())},
+        "proposals": proposals,
+        "not_proposed": skipped,
+        "watch": watch[:10],
+    }

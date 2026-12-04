@@ -289,3 +289,44 @@ assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식�
   o = run(codeOf(intake, '준비'), { body: { ...click, platform: 'slack', user_id: 'U_UNKNOWN' } })[0].json;
   assert(o.role === 'none', 'Slack 버튼은 그대로 Slack 사용자 표로');
 }
+
+// ── WF-06 정책 제안: 카드, 버튼 값 재검사, 틀에서 만든 YAML, 파일 고치기 ──
+const pol = load('wf-06-policy.json');
+const prop = (template, values, extra = {}) => ({ id: 'abcdef012345', template, values, title: '시험 <!channel>', summary: '공격 중 3번 `x`',
+  simulation: { days: 5, attack_hits: 3, normal_hits: 0 }, evidence: [{ time: '2026-12-04T08:38:00Z', namespace: 'demo', pod: 'demo-app-1', process: '/usr/bin/shred -u `x` <@U1>', parent: '/usr/bin/bash' }], ...extra });
+const cards = body => run(codeOf(pol, '제안 카드'), { body });
+let pc = cards({ status: 'Succeeded', workflow: 'policy-learn-1', stats: { events: 10, sessions: 1 }, proposals: [prop('exec-deny', ['shred', 'dd']), prop('exec-deny', ['bash']), prop('path-delete-deny', ['/tmp/'])] });
+assert(pc.length === 3 && pc[0].json.blocks.at(-2).type === 'actions' && !pc[1].json.blocks && !pc[2].json.blocks, '정책 카드: 받을 수 없는 값(셸, /tmp)의 제안은 카드로 만들지 않는다');
+const btn = pc[0].json.blocks.at(-2).elements[0];
+assert(btn.action_id === 'policy_approve' && JSON.parse(btn.value).v.join() === 'shred,dd' && btn.value.length < 2000, '정책 카드: 버튼 값은 id·틀·값');
+assert(!/<!channel>|<@U1>/.test(JSON.stringify(pc[0].json.blocks)), '정책 카드: 기록의 글에서 Slack 표기 제거');
+assert(cards({ status: 'Failed', workflow: 'w', failures: 'boom' })[0].json.text.includes('실패'), '정책 카드: 학습 실패는 알림 한 줄');
+const preq = (id, value, role = 'operator') => run(codeOf(pol, '요청 정리'), { role, user_id: 'U1', action: { id, value } })[0].json;
+const val = (t, v, i = 'abcdef012345') => JSON.stringify({ i, t, v });
+assert(preq('policy_approve', val('exec-deny', ['shred'])).op === 'approve' && preq('policy_ignore', val('exec-deny', ['shred'])).op === 'ignore', '정책 버튼: 승인·무시');
+assert(preq('policy_approve', val('exec-deny', ['shred']), 'viewer').op === 'deny', '정책 버튼: operator 가 아니면 거절');
+assert(preq('policy_approve', val('exec-deny', ['python3.12'])).op === 'deny' && preq('policy_approve', val('exec-deny', ['a b; rm'])).op === 'deny'
+  && preq('policy_approve', val('path-delete-deny', ['/'])).op === 'deny' && preq('policy_approve', val('nope', ['x'])).op === 'deny'
+  && preq('policy_approve', val('exec-deny', ['shred'], '../x')).op === 'deny' && preq('policy_approve', 'not json').op === 'deny'
+  && preq('policy_approve', val('label-enforce', ['demo/a', 'demo/b'])).op === 'deny', '정책 버튼: 값은 다시 검사한다 (런타임, 셸 문자, 루트 경로, 모르는 틀, 틀린 id)');
+const plan6 = (t, v) => run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1' })[0].json;
+let pl = plan6('exec-deny', ['shred', 'dd']).plan;
+assert(pl.repo === 'UHeeJoon/homelab' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
+  && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 homelab 에, 라벨 enforce 대상으로');
+const pdel = plan6('path-delete-deny', ['/etc/', '/var/www/']).plan;
+assert(pdel.doc.includes('values: [/etc, /var/www]') && (pdel.doc.match(/action: Override/g) ?? []).length === 2 && pdel.doc.includes('security_path_rmdir'), '정책 계획: 지우기 차단은 부모 폴더 조건 + Override');
+const plab = plan6('label-enforce', ['demo/demo-app']).plan;
+assert(plab.repo === 'UHeeJoon/kube-chatops-deploy' && plab.path === 'demo/demo-app/deployment.yaml' && plab.mode === 'label', '정책 계획: 라벨 올리기는 배포 저장소의 그 워크로드 파일');
+const pedit = (planJson, fileRes, made = 201) => run(codeOf(pol, '파일 고치기'), fileRes, { '브랜치 준비': { ...planJson, base_sha: 's' }, '브랜치 만들기': { statusCode: made } })[0].json;
+let pe = pedit(plan6('exec-deny', ['shred']), { statusCode: 404 });
+assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().startsWith('# 정책 제안 학습') && !pe.put.sha && pe.pr.head === 'policy/abcdef012345', '정책 파일: 처음이면 새 파일');
+pe = pedit(plan6('exec-deny', ['shred']), file('apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: other\n'));
+assert(pe.ok && /name: other\n---\n# 학습 제안/.test(Buffer.from(pe.put.content, 'base64').toString()) && pe.put.sha === 's', '정책 파일: 있으면 문서 하나를 덧붙인다');
+assert(pedit(plan6('exec-deny', ['shred']), file('  name: runtime-guard-learned-abcdef012345-block\n')).ok === false, '정책 파일: 같은 정책이 있으면 고치지 않는다');
+assert(pedit(plan6('exec-deny', ['shred']), { statusCode: 404 }, 422).ok === false, '정책 파일: 브랜치가 이미 있으면 멈춘다');
+const dep6 = '      labels: { app.kubernetes.io/name: x, kube-chatops.io/runtime-guard: audit }\n';
+pe = pedit(plan6('label-enforce', ['demo/x']), file(dep6));
+assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().includes('runtime-guard: enforce }'), '정책 파일: 라벨 한 줄만 바꾼다');
+assert(pedit(plan6('label-enforce', ['demo/x']), file(dep6 + dep6)).ok === false && pedit(plan6('label-enforce', ['demo/x']), file('labels: {}\n')).ok === false
+  && pedit(plan6('label-enforce', ['demo/x']), { statusCode: 404 }).ok === false, '정책 파일: 라벨이 정확히 한 번 있을 때만');
+if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, pl.doc + '---\n' + pdel.doc);

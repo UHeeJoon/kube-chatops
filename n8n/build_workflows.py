@@ -7,6 +7,7 @@ n8n 화면에서 만든 워크플로는 내보내기 JSON 이 길고 diff 를 �
 - WF-01 intake: chat-gateway 이벤트 → 권한 확인 → agent /route → 조사(WF-02) 또는 바로 답장
 - WF-02 investigate: WF-01 또는 Alertmanager → (보안 알림이면 먼저 파드 격리) → agent /investigate → 스레드에 보고서
 - WF-03 actions: Slack 조치 버튼 → operator 확인 → 실행 (격리 파드 삭제, 재시작, 증설·롤백 커밋)
+- WF-06 policy: 정책 제안 학습의 제안 카드 → 승인(operator) → homelab·배포 저장소에 브랜치와 PR, 무시는 다시 제안하지 않음
 - WF-04 mlops: 학습 결과 카드(Argo onExit → webhook), 모델 상태, 재학습 버튼, 승격 버튼 → 배포 저장소 커밋 → 반영 확인 → champion
 - WF-99 audit: 각 흐름의 결과와 오류를 chat-gateway /audit 로 → Loki
 """
@@ -41,7 +42,7 @@ CRED = {
     "k8s_actions": {"id": "kck8sactions0001", "name": "kubernetes: demo 보안 조치"},
 }
 WF = {"intake": "kcwf01intake0001", "investigate": "kcwf02investig01", "actions": "kcwf03actions001", "mlops": "kcwf04mlops00001",
-      "quarantine": "kcwf05quaran0001", "audit": "kcwf99audit00001"}
+      "policy": "kcwf06policy0001", "quarantine": "kcwf05quaran0001", "audit": "kcwf99audit00001"}
 QUARANTINE_LABEL = "security.kube-chatops/quarantine"  # 이 라벨이 붙은 파드는 demo/security 의 CiliumNetworkPolicy 가 모든 통신을 막는다
 
 # Slack 사용자 ID → 역할. viewer: 조사와 조회, operator: viewer + 조치 승인 (Day 6).
@@ -150,6 +151,8 @@ if (role === 'none') {{
   reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${{ev.user_id}}\\` 등록을 요청하세요.`;
 }} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {{
   mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)
+}} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {{
+  mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)
 }} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {{
   mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)
 }} else if (ev.type === 'button_click') {{
@@ -229,6 +232,9 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
     if_true(W, "보안 조치?", (660, 550), "={{ $json.mode === 'security' }}"),
     node(W, "조치 (WF-03)", "n8n-nodes-base.executeWorkflow", 1.2, (880, 450),
          {"workflowId": {"__rl": True, "value": WF["actions"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
+    if_true(W, "정책?", (880, 650), "={{ $json.mode === 'policy' }}"),
+    node(W, "정책 (WF-06)", "n8n-nodes-base.executeWorkflow", 1.2, (1100, 750),
+         {"workflowId": {"__rl": True, "value": WF["policy"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
     if_true(W, "MLOps?", (1100, 550), "={{ $json.mode === 'mlops' || $json.next === 'mlops' }}"),
     node(W, "MLOps (WF-04)", "n8n-nodes-base.executeWorkflow", 1.2, (1320, 650),
          {"workflowId": {"__rl": True, "value": WF["mlops"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
@@ -246,7 +252,8 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
     ("Slack 이벤트", "준비"), ("준비", "분류 필요?"),
     ("분류 필요?", "의도 분류", 0), ("분류 필요?", "사건 조회?", 1),
     ("사건 조회?", "사건 기록", 0), ("사건 조회?", "보안 조치?", 1), ("사건 기록", "사건 답장"), ("사건 답장", "답장 정리"),
-    ("보안 조치?", "조치 (WF-03)", 0), ("보안 조치?", "MLOps?", 1),
+    ("보안 조치?", "조치 (WF-03)", 0), ("보안 조치?", "정책?", 1),
+    ("정책?", "정책 (WF-06)", 0), ("정책?", "MLOps?", 1),
     ("의도 분류", "다음 단계"), ("다음 단계", "조사?"),
     ("조사?", "조사 시작 (WF-02)", 0), ("조사?", "MLOps?", 1),
     ("MLOps?", "MLOps (WF-04)", 0), ("MLOps?", "답장 정리", 1),
@@ -872,6 +879,245 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
     ("Slack 글 정리", "Slack 글"), ("Slack 글", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
 ))
 
+# ---------------- WF-06 policy ----------------
+# 정책 제안 학습(ml/policy-learn, Argo)이 낸 제안 → 승인 카드 → 승인하면 PR.
+# 들어오는 길 두 개.
+#  1) 학습이 끝나면 webhook(policy) → 제안마다 카드 하나 ("이런 공격이 있었다 → 앞으로 이렇게 막자", 차단으로 PR / 무시)
+#  2) WF-01 에서 호출: policy_approve / policy_ignore 버튼. operator 만.
+# 승인: 버튼 값(제안 id, 틀, 값)을 여기서 다시 검사하고 YAML 을 여기서 만든다. 학습이 보낸 글을 그대로 파일에 쓰지 않는다
+#       (기록은 공격자가 쓴 글이다). 브랜치 policy/<id> → 파일 고치기 → PR. 머지는 사람이 한다.
+#   exec-deny, path-delete-deny → homelab components/operators/tetragon-policies/learned-policies.yaml (클러스터 TracingPolicy, 라벨 enforce 대상)
+#   label-enforce               → kube-chatops-deploy <네임스페이스>/<워크로드>/deployment.yaml 의 라벨 한 줄 (audit → enforce)
+# 결정은 MLflow 등록 모델 tetragon-policy 의 태그 decision.<id> = <ignored|pr:번호>|<틀>|<값,값> 에 남긴다. 학습이 읽어 다시 제안하지 않는다.
+W = WF["policy"]
+GITHUB_API = "https://api.github.com/repos"
+POLICY_LIB = r"""
+const MLFLOW_UI = '__MLFLOW_UI__';
+const HOMELAB = 'UHeeJoon/homelab', DEPLOY = 'UHeeJoon/kube-chatops-deploy';
+const LEARNED = 'components/operators/tetragon-policies/learned-policies.yaml';
+const GUARD = 'kube-chatops.io/runtime-guard';
+// ml/policy-learn 의 risk.py 와 같은 검사 (둘 다 통과해야 파일에 들어간다)
+const FORBIDDEN_EXEC = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'busybox', 'python', 'python3', 'java', 'node', 'php', 'ruby', 'perl', 'go',
+  'uvicorn', 'gunicorn', 'nginx', 'apache2', 'httpd', 'caddy', 'sleep', 'env', 'timeout', 'tini', 'dumb-init', 'pause']);
+const FORBIDDEN_PATH = new Set(['/', '/tmp/', '/proc/', '/dev/', '/sys/', '/run/', '/var/', '/var/tmp/', '/home/']);
+const TEMPLATE_KO = { 'label-enforce': '라벨 audit → enforce', 'exec-deny': '실행 차단', 'path-delete-deny': '지우기 차단' };
+function invalid(template, values) {
+  if (!Object.hasOwn(TEMPLATE_KO, template)) return '모르는 틀';
+  if (!Array.isArray(values) || values.length < 1 || values.length > 8 || new Set(values).size !== values.length || values.some(v => typeof v !== 'string')) return '값은 1~8개, 겹치지 않는 글이어야 합니다';
+  const bad = values.filter(v => {
+    if (template === 'exec-deny') return !/^[a-z0-9][a-z0-9._+-]{0,31}$/.test(v) || FORBIDDEN_EXEC.has(v) || FORBIDDEN_EXEC.has(v.replace(/[\d.]+$/, ''));
+    if (template === 'path-delete-deny') return !/^\/[a-z0-9._\/-]{1,62}\/$/.test(v) || FORBIDDEN_PATH.has(v) || v.includes('..') || v.includes('//');
+    return !/^[a-z0-9-]{1,63}\/[a-z0-9.-]{1,253}$/.test(v) || values.length !== 1;
+  });
+  return bad.length ? `받을 수 없는 값: ${bad.map(v => String(v).slice(0, 40)).join(', ')}` : null;
+}
+const clean = (t, n = 160) => String(t ?? '').replace(/[`<>*_~|\n\r]/g, ' ').slice(0, n);
+const sec = t => ({ type: 'section', text: { type: 'mrkdwn', text: String(t).slice(0, 2900) } });
+const ctx = t => ({ type: 'context', elements: [{ type: 'mrkdwn', text: String(t).slice(0, 2900) }] });
+""".replace("__MLFLOW_UI__", MLFLOW_UI)
+
+POLICY_CARDS = POLICY_LIB + r"""
+// 학습이 보낸 결과 → 제안마다 카드 하나 (최대 5개). 실패면 알림 한 줄.
+const r = $json.body ?? {};
+const channel = r.slack?.channel ?? null;
+if (r.status !== 'Succeeded') {
+  const text = `:x: *정책 제안 학습 실패* · \`${clean(r.workflow, 80)}\`\n${clean(r.failures, 600)}`;
+  return [{ json: { channel, thread_ts: null, text, audit: { flow: 'wf-06-policy', result: `learn:${clean(r.status, 20)}`, workflow: r.workflow ?? null } } }];
+}
+const out = [];
+for (const p of (r.proposals ?? []).slice(0, 5)) {
+  const id = String(p.id ?? '');
+  const bad = /^[a-f0-9]{12}$/.test(id) ? invalid(p.template, p.values) : '제안 id 모양이 아닙니다';
+  if (bad) { out.push({ json: { channel, thread_ts: null, text: `:warning: 정책 제안 하나를 버렸습니다 (${clean(bad, 200)})`, audit: { flow: 'wf-06-policy', result: 'proposal:invalid' } } }); continue; }
+  const sim = p.simulation ?? {};
+  const ev = (p.evidence ?? []).slice(0, 4).map(e => `• ${clean(e.time, 20)} \`${clean(e.namespace, 40)}/${clean(e.pod, 60)}\` \`${clean(e.process, 110)}\`` + (e.parent ? ` ← \`${clean(e.parent, 40)}\`` : ''));
+  const what = p.template === 'exec-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 실행을 종료합니다.`
+    : p.template === 'path-delete-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 아래를 지우려 하면 거부하고 그 프로세스를 종료합니다.`
+    : `\`${p.values[0]}\` 의 라벨을 \`audit\` → \`enforce\` 로 올립니다 (내려받기·정찰 도구와 패키지 관리자 실행이 종료됩니다).`;
+  const head = `:shield: *정책 제안* · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`;
+  const blocks = [sec(head)];
+  blocks.push(sec(`*기록에서 본 것*\n${clean(p.summary, 400)}` + (ev.length ? `\n${ev.join('\n')}` : '')));
+  blocks.push(sec(`*앞으로 이렇게 막자*\n${what}\n*지난 기록에 걸어 보면* (${Number(sim.days ?? 0)}일): 공격 쪽 ${Number(sim.attack_hits ?? 0)}건 · 평소 실행 *${Number(sim.normal_hits ?? 0)}건*`));
+  const value = JSON.stringify({ i: id, t: p.template, v: p.values });
+  blocks.push({ type: 'actions', elements: [
+    { type: 'button', style: 'primary', action_id: 'policy_approve', value, text: { type: 'plain_text', text: '차단으로 PR' },
+      confirm: { title: { type: 'plain_text', text: '정책 PR 올리기' }, confirm: { type: 'plain_text', text: 'PR 올리기' }, deny: { type: 'plain_text', text: '취소' },
+        text: { type: 'mrkdwn', text: '저장소에 브랜치와 PR 을 만듭니다. 머지는 사람이 리뷰한 뒤에 합니다.' } } },
+    { type: 'button', action_id: 'policy_ignore', value, text: { type: 'plain_text', text: '무시 (다시 제안하지 않음)' } },
+    { type: 'button', action_id: 'policy_link', url: `${MLFLOW_UI}/#/experiments`, text: { type: 'plain_text', text: 'MLflow' } },
+  ] });
+  blocks.push(ctx(`제안 \`${id}\` · 워크플로 \`${clean(r.workflow, 80)}\` · 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · 승인은 operator 만`));
+  out.push({ json: { channel, thread_ts: null, text: head.replace(/[*:`]/g, ''), blocks, audit: { flow: 'wf-06-policy', result: 'proposal:card', proposal: id, template: p.template } } });
+}
+return out;
+"""
+
+POLICY_REQUEST = POLICY_LIB + r"""
+// WF-01 이 넘긴 버튼 → 할 일. 승인·무시는 operator 만. 버튼 값은 여기서 다시 검사한다.
+const ev = $json;
+const id = ev.action?.id ?? '';
+if (id === 'policy_link') return [];
+let op = id === 'policy_approve' ? 'approve' : id === 'policy_ignore' ? 'ignore' : 'unknown';
+let v = null, note = '';
+try { v = JSON.parse(String(ev.action?.value ?? '')); } catch (e) { v = null; }
+const pid = String(v?.i ?? '');
+if (op !== 'unknown' && ev.role !== 'operator') { op = 'deny'; note = `:no_entry: 정책 제안의 승인과 무시는 operator 만 할 수 있습니다 (<@${ev.user_id}> 는 ${ev.role}).`; }
+else if (op === 'unknown') note = '알 수 없는 버튼입니다.';
+else {
+  const bad = /^[a-f0-9]{12}$/.test(pid) ? invalid(v?.t, v?.v) : '제안 id 모양이 아닙니다';
+  if (bad) { op = 'deny'; note = `:warning: 이 제안은 처리할 수 없습니다 (${clean(bad, 200)}).`; }
+}
+return [{ json: { ...ev, op, note, proposal: pid, template: v?.t ?? null, values: Array.isArray(v?.v) ? v.v : [] } }];
+"""
+
+POLICY_PLAN = POLICY_LIB + r"""
+// 승인된 제안 → 어느 저장소의 어느 파일을 어떻게 고칠지. 내용은 틀에서 만든다.
+const p = $json;
+const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });
+const selector = `  podSelector:\n    matchLabels: { ${GUARD}: enforce }\n`;
+let plan;
+if (p.template === 'label-enforce') {
+  const [ns, workload] = p.values[0].split('/');
+  plan = { repo: DEPLOY, path: `${ns}/${workload}/deployment.yaml`, mode: 'label', title: `${p.values[0]}: 런타임 보호 audit → enforce (제안 ${p.proposal})` };
+} else {
+  const name = `runtime-guard-learned-${p.proposal}-block`;
+  let kprobes;
+  if (p.template === 'exec-deny') {
+    const values = `[${p.values.map(v => '/' + v).join(', ')}]`;
+    const sel = type => `      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Postfix\n              values: ${values}\n          matchActions:\n            - action: Sigkill\n`;
+    kprobes = `    - call: security_bprm_creds_for_exec\n      syscall: false\n      args:\n        - { index: 0, type: linux_binprm }\n${sel()}`
+            + `    - call: sys_execve # busybox 링크·스크립트는 실제 실행 파일이 달라 시스템 호출에 넘긴 경로로도 본다\n      syscall: true\n      args:\n        - { index: 0, type: string }\n${sel()}`;
+  } else {
+    const values = `[${p.values.map(v => v.replace(/\/$/, '')).join(', ')}]`;
+    const hook = call => `    - call: ${call}\n      syscall: false\n      args:\n        - { index: 0, type: path } # 지워지는 것의 부모 폴더 (전체 경로)\n        - { index: 1, type: dentry }\n      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Prefix\n              values: ${values}\n          matchActions:\n            - action: Override\n              argError: -1 # EPERM: 지우기 실패\n            - action: Sigkill\n`;
+    kprobes = hook('security_path_unlink') + hook('security_path_rmdir');
+  }
+  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, Slack 승인 ${p.user_id}, ${kst}). 값: ${p.values.join(' ')}\n`
+            + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: ${name}\nspec:\n${selector}  kprobes:\n${kprobes}`;
+  plan = { repo: HOMELAB, path: LEARNED, mode: 'append', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
+}
+plan.branch = `policy/${p.proposal}`;
+plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 Slack 에서 <@${p.user_id}> 가 승인해 올린 PR 입니다.\n\n`
+  + `- 제안: \`${p.proposal}\` · 틀: ${TEMPLATE_KO[p.template]} · 값: \`${p.values.join('`, `')}\`\n`
+  + `- 근거와 지난 기록에 걸어 본 결과는 Slack 카드와 MLflow 실험 tetragon-policy 에 있습니다.\n`
+  + `- 머지 전에: 값이 평소 실행을 막지 않는지 한 번 더 보고, 차단 정책은 시험용 Job(라벨 enforce)으로 동작을 확인합니다.\n`
+  + (p.template === 'path-delete-deny' ? `- security_path_unlink 의 Override 는 이 커널에서 처음 쓰는 조합입니다. 머지 뒤 TetragonPolicyNotLoaded 알림을 확인합니다.\n` : '');
+return [{ json: { ...p, plan } }];
+"""
+
+POLICY_BRANCH = """
+// main 의 커밋 → 새 브랜치 요청 본문
+const p = $('계획').item.json;
+if ($json.statusCode !== 200) return [{ json: { ...p, ok: false, note: `:warning: 저장소 \\`${p.plan.repo}\\` 를 읽지 못했습니다 (GitHub ${$json.statusCode}). n8n 의 GitHub 토큰에 이 저장소의 Contents·Pull requests 권한이 있는지 확인하세요.` } }];
+return [{ json: { ...p, ok: true, base_sha: $json.body.object.sha } }];
+"""
+POLICY_EDIT = """
+// 브랜치를 만들었으면 파일을 고친다. 브랜치가 이미 있으면(422) 같은 제안의 PR 이 올라가 있는 것이다.
+const p = $('브랜치 준비').item.json;
+const made = $('브랜치 만들기').item.json.statusCode;
+if (made === 422) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 가 이미 있습니다. 같은 제안의 PR 이 올라가 있는지 저장소 \\`${p.plan.repo}\\` 에서 확인하세요.` } }];
+if (made !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치를 만들지 못했습니다 (GitHub ${made}). 토큰의 Contents 쓰기 권한을 확인하세요.` } }];
+const found = $json.statusCode === 200;
+if (!found && !($json.statusCode === 404 && p.plan.mode === 'append')) return [{ json: { ...p, ok: false, note: `:warning: 파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
+const src = found ? Buffer.from($json.body.content, 'base64').toString('utf8') : '';
+let out;
+if (p.plan.mode === 'label') {
+  const hits = src.match(/kube-chatops\\.io\\/runtime-guard: audit\\b/g) ?? [];
+  if (hits.length !== 1) return [{ json: { ...p, ok: false, note: `파일 \\`${p.plan.path}\\` 에 \\`kube-chatops.io/runtime-guard: audit\\` 가 ${hits.length}번 있습니다 (정확히 한 번이어야 고칩니다).` } }];
+  out = src.replace(/kube-chatops\\.io\\/runtime-guard: audit\\b/, 'kube-chatops.io/runtime-guard: enforce');
+} else {
+  if (src.includes(`name: ${p.plan.name}\\n`)) return [{ json: { ...p, ok: false, note: `정책 \\`${p.plan.name}\\` 이 이미 파일에 있습니다.` } }];
+  const head = '# 정책 제안 학습이 낸 제안 중 사람이 승인한 것 (n8n WF-06 이 PR 로 덧붙인다). 손으로 쓴 정책은 runtime-guard.yaml 에 둔다.\\n# 되돌리기: 해당 문서(--- 사이)를 지우는 PR.\\n';
+  out = found ? src.replace(/\\n*$/, '\\n') + '---\\n' + p.plan.doc : head + p.plan.doc;
+}
+const put = { message: p.plan.title + `\\n\\nSlack 승인 ${p.user_id}, 제안 ${p.proposal}`, content: Buffer.from(out, 'utf8').toString('base64'), branch: p.plan.branch };
+if (found) put.sha = $json.body.sha;
+return [{ json: { ...p, ok: true, put, pr: { title: p.plan.title, head: p.plan.branch, base: 'main', body: p.plan.body } } }];
+"""
+POLICY_PR = """
+// PR 결과 → 답장과 결정 기록
+const p = $('파일 고치기').item.json;
+const committed = $('커밋').item.json.statusCode;
+if (![200, 201].includes(committed)) throw new Error(`GitHub 커밋 실패 ${committed}: ${JSON.stringify($('커밋').item.json.body).slice(0, 300)}`);
+if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (GitHub ${$json.statusCode}). 토큰에 Pull requests 쓰기 권한이 있는지 확인하고, 저장소에서 직접 PR 을 열어 주세요.` } }];
+const n = $json.body.number, url = $json.body.html_url;
+return [{ json: { ...p, ok: true, pr_number: n, pr_url: url, decision: `pr:${n}|${p.template}|${p.values.join(',')}`,
+  note: `:rocket: <@${p.user_id}> 승인으로 PR 을 올렸습니다: <${url}|${p.plan.repo.split('/')[1]}#${n}> · 리뷰 후 머지하면 CI → release → Argo CD 로 반영됩니다.` } }];
+"""
+POLICY_IGNORE = """
+const p = $json;
+return [{ json: { ...p, ok: true, decision: `ignored|${p.template}|${p.values.join(',')}`, note: `:no_bell: <@${p.user_id}> 가 제안 \\`${p.proposal}\\` 을 무시했습니다. 다시 제안하지 않습니다.` } }];
+"""
+POLICY_TAG_BODY = "={{ JSON.stringify({ name: 'tetragon-policy', key: 'decision.' + $json.proposal, value: $json.decision }) }}"
+POLICY_DONE = r"""
+// 결정을 MLflow 에 남긴 뒤: 답장 + 카드의 버튼을 결과 한 줄로 바꾼다
+const p = $('결정 정리').item.json;
+const saved = $json.statusCode === 200;
+const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+const status = p.op === 'approve' ? `:rocket: *PR #${p.pr_number} 올림* · <@${p.user_id}> 승인 · ${kst}` : `:no_bell: *무시함* · <@${p.user_id}> · ${kst}`;
+const src = p.message?.blocks ?? [];
+const blocks = src.map(b => b.type === 'actions' && (b.elements ?? []).some(e => String(e.action_id).startsWith('policy_'))
+  ? { type: 'context', elements: [{ type: 'mrkdwn', text: status }] } : b);
+return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note + (saved ? '' : `\n:warning: 결정을 MLflow 에 남기지 못했습니다 (${$json.statusCode}). 다음 학습이 같은 제안을 다시 낼 수 있습니다.`),
+  card: { channel: p.channel_id, ts: src.length ? (p.message_ts ?? null) : null, text: p.message?.text || `정책 제안 ${p.proposal}`, blocks },
+  audit: { flow: 'wf-06-policy', result: p.op === 'approve' ? 'approve:pr' : 'ignore', user_id: p.user_id, proposal: p.proposal, template: p.template, values: p.values, pr: p.pr_number ?? null, repo: p.plan?.repo ?? null } } }];
+"""
+POLICY_NOTE = """
+// 처리하지 못한 것(권한 없음, 값 거절, 브랜치 있음, 토큰 권한)을 그대로 알린다
+const p = $json;
+return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note || '처리하지 못했습니다.',
+  audit: { flow: 'wf-06-policy', result: `${p.op}:stopped`, user_id: p.user_id, role: p.role, proposal: p.proposal ?? null } } }];
+"""
+AUDIT_06 = """
+return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-06-policy', result: 'reply' }), slack_status: $json.statusCode, execution_id: $execution.id } }];
+"""
+REPO_URL = lambda tail: "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '" + tail + "' }}"  # noqa: E731
+policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
+    webhook(W, "정책 제안", (0, 0), "policy", "hook_mlops"),
+    code(W, "제안 카드", (220, 0), POLICY_CARDS),
+    node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 400), {"inputSource": "passthrough"}),
+    code(W, "요청 정리", (220, 400), POLICY_REQUEST),
+    if_true(W, "승인?", (440, 400), "={{ $json.op === 'approve' }}"),
+    code(W, "계획", (660, 300), POLICY_PLAN),
+    http(W, "main 읽기", (880, 300), "GET", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/git/ref/heads/main' }}", None, "github", headers=GH),
+    code(W, "브랜치 준비", (1100, 300), POLICY_BRANCH),
+    if_true(W, "저장소 읽힘?", (1320, 300), "={{ $json.ok }}"),
+    http(W, "브랜치 만들기", (1540, 200), "POST", REPO_URL("/git/refs"),
+         "={{ JSON.stringify({ ref: 'refs/heads/' + $json.plan.branch, sha: $json.base_sha }) }}", "github", headers=GH),
+    http(W, "파일 읽기", (1760, 200), "GET", "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '/contents/' + $('계획').item.json.plan.path + '?ref=main' }}", None, "github", headers=GH),
+    code(W, "파일 고치기", (1980, 200), POLICY_EDIT),
+    if_true(W, "고칠 수 있음?", (2200, 200), "={{ $json.ok }}"),
+    http(W, "커밋", (2420, 100), "PUT", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/contents/' + $json.plan.path }}", "={{ JSON.stringify($json.put) }}", "github", headers=GH),
+    http(W, "PR 만들기", (2640, 100), "POST", REPO_URL("/pulls"), "={{ JSON.stringify($('파일 고치기').item.json.pr) }}", "github", headers=GH),
+    code(W, "PR 결과", (2860, 100), POLICY_PR),
+    if_true(W, "PR 올림?", (3080, 100), "={{ $json.ok }}"),
+    if_true(W, "무시?", (660, 550), "={{ $json.op === 'ignore' }}"),
+    code(W, "무시 정리", (880, 500), POLICY_IGNORE),
+    code(W, "결정 정리", (3300, 300), PASS),
+    http(W, "결정 기록", (3520, 300), "POST", f"{MLFLOW}/api/2.0/mlflow/registered-models/set-tag", POLICY_TAG_BODY, None),
+    code(W, "결과 글", (3740, 300), POLICY_DONE),
+    http(W, "카드 고치기", (3960, 450), "POST", f"{GATEWAY}/slack/update", CARD_BODY, "gateway"),
+    code(W, "못 한 것", (3300, 650), POLICY_NOTE),
+    code(W, "Slack 글 정리", (4180, 300), PASS),
+    http(W, "Slack 글", (4400, 300), "POST", f"{GATEWAY}/slack/post", POST_SLACK, "gateway"),
+    code(W, "감사 기록", (4620, 300), AUDIT_06),
+    call_audit(W, "감사 (WF-99)", (4840, 300)),
+], links(
+    ("정책 제안", "제안 카드"), ("제안 카드", "Slack 글 정리"),
+    ("WF-01 에서 호출", "요청 정리"), ("요청 정리", "승인?"),
+    ("승인?", "계획", 0), ("승인?", "무시?", 1),
+    ("계획", "main 읽기"), ("main 읽기", "브랜치 준비"), ("브랜치 준비", "저장소 읽힘?"),
+    ("저장소 읽힘?", "브랜치 만들기", 0), ("저장소 읽힘?", "못 한 것", 1),
+    ("브랜치 만들기", "파일 읽기"), ("파일 읽기", "파일 고치기"), ("파일 고치기", "고칠 수 있음?"),
+    ("고칠 수 있음?", "커밋", 0), ("고칠 수 있음?", "못 한 것", 1),
+    ("커밋", "PR 만들기"), ("PR 만들기", "PR 결과"), ("PR 결과", "PR 올림?"),
+    ("PR 올림?", "결정 정리", 0), ("PR 올림?", "못 한 것", 1),
+    ("무시?", "무시 정리", 0), ("무시?", "못 한 것", 1), ("무시 정리", "결정 정리"),
+    ("결정 정리", "결정 기록"), ("결정 기록", "결과 글"), ("결과 글", "카드 고치기"), ("결과 글", "Slack 글 정리"),
+    ("못 한 것", "Slack 글 정리"),
+    ("Slack 글 정리", "Slack 글"), ("Slack 글", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
+))
+
 # ---------------- WF-03 actions ----------------
 # Slack 조치 버튼 → operator 확인 → 실행.
 #   sec_delete_pod  격리 파드 삭제 (격리 라벨이 붙은 파드만)
@@ -1209,7 +1455,7 @@ audit = workflow(W, "WF-99 audit (감사 로그)", [
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     for wf, fname in ((intake, "wf-01-intake.json"), (investigate, "wf-02-investigate.json"), (actions, "wf-03-actions.json"),
-                      (mlops, "wf-04-mlops.json"), (quarantine, "wf-05-quarantine.json"),
+                      (mlops, "wf-04-mlops.json"), (quarantine, "wf-05-quarantine.json"), (policy, "wf-06-policy.json"),
                       (audit, "wf-99-audit.json")):
         (OUT / fname).write_text(json.dumps(wf, ensure_ascii=False, indent=2) + "\n")
         print(fname, len(wf["nodes"]), "nodes")

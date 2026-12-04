@@ -44,6 +44,9 @@ jobs:
       - name: 파드별 채점 단위 테스트 (의존성 없는 모듈)
         working-directory: services/mcp-anomaly
         run: python -m pytest -q tests
+      - name: 정책 제안 학습 단위 테스트 (기록 읽기·세션·제안, 표준 라이브러리만)
+        working-directory: ml/policy-learn
+        run: python -m pytest -q tests
       - run: pip install -r ml/anomaly-serve/requirements.txt
       - name: 서빙 계약 시험 (학습이 만든 모델 → 서빙 코드 → mcp-anomaly 요청 모양)
         working-directory: ml/anomaly-serve
