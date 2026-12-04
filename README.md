@@ -70,8 +70,11 @@ GitHub App 은 `services/chat-gateway/tools/github_app_setup.py` 로 만듭니�
 ```sh
 python3 services/chat-gateway/tools/github_app_setup.py --store kubectl --namespace aiops    # Secret chat-gateway-github-app
 python3 services/chat-gateway/tools/github_app_setup.py --store vault --vault-addr https://vault.example.com --vault-path secret/kube-chatops/mlops   # vault CLI 없이 HTTP 로, 토큰은 물어봄
+python3 services/chat-gateway/tools/github_app_setup.py --app-id 123456 --key-file ./app.pem --store ...   # 이미 만든 앱의 키를 넣기만
 python3 services/chat-gateway/tools/github_app_setup.py --store files --out ./github-app     # 파일로 받아 직접 옮김
 ```
+
+Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이 그 경로에 쓸 수 있는지를 먼저 봅니다. Vault 가 SSO 프록시(예: Cloudflare Access) 뒤에 있으면 스크립트가 닿지 못하므로 `kubectl port-forward svc/vault 8200` 으로 열고 `--vault-addr http://127.0.0.1:8200` 을 줍니다.
 
 끝나면 앱 설치 화면이 열립니다. 연결 목록에 있는 저장소만 골라 설치하고 `chat-gateway` 를 다시 띄우면 로그의 `auth` 가 `app` 으로 바뀝니다. 이 일을 `chat-gateway` 가 직접 하지 않는 것은 일부러입니다: 게이트웨이는 클러스터 API 권한도 바깥에서 들어오는 길도 없는 채로 둡니다.
 

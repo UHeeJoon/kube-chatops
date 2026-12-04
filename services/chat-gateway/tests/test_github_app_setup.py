@@ -113,28 +113,68 @@ def test_repos_of_reads_the_connection_list(tmp_path):
     assert setup.repos_of(str(tmp_path / "none.json")) == [] and setup.repos_of(None) == []
 
 
-def _vault(fail_first=None):
-    seen = []
+def _vault(replies):
+    """(상태, 본문) 을 차례로 돌려주는 가짜 Vault. 본문이 bytes 면 그대로 (JSON 이 아닌 응답)."""
+    seen, left = [], list(replies)
 
     def _open(req, timeout=0):
-        seen.append((req.get_method(), req.full_url, req.headers.get("Content-type"), req.headers.get("X-vault-token"), json.loads(req.data)))
-        if fail_first and len(seen) == 1:
-            raise urllib.error.HTTPError(req.full_url, fail_first, "x", {}, None)
-        return _Resp(b"{}")
+        seen.append((req.get_method(), req.full_url.split("/v1/")[1], req.headers.get("Content-type"), json.loads(req.data) if req.data else None))
+        assert req.headers["X-vault-token"] == "tok" and req.headers["User-agent"] == setup.UA
+        status, body = left.pop(0)
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        if status >= 400:
+            raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(raw))
+        r = _Resp(raw)
+        r.status = status
+        return r
     return seen, _open
 
 
-def test_vault_patch_adds_keys_without_reading():
-    seen, o = _vault()
-    setup.vault_patch("https://v.example/", "tok", "secret/kube-chatops/mlops", {"a": "1"}, o)
-    assert seen == [("PATCH", "https://v.example/v1/secret/data/kube-chatops/mlops", "application/merge-patch+json", "tok", {"data": {"a": "1"}})]
+P = "secret/kube-chatops/mlops"
 
 
-def test_vault_patch_creates_when_missing_and_explains_refusals():
-    seen, o = _vault(fail_first=404)
-    setup.vault_patch("https://v.example", "tok", "secret/x/y", {"a": "1"}, o)
-    assert [(m, c) for m, _, c, _, _ in seen] == [("PATCH", "application/merge-patch+json"), ("POST", "application/json")]
-    with pytest.raises(RuntimeError, match="403"):
-        setup.vault_patch("https://v.example", "tok", "secret/x/y", {"a": "1"}, _vault(fail_first=403)[1])
+def test_vault_check_passes_writers_and_stops_everyone_else():
+    for caps in (["root"], ["patch"], ["read", "update"], ["create", "update"]):
+        seen, o = _vault([(200, {"data": {"capabilities": caps}})])
+        assert setup.vault_check("https://v/", "tok", P, o) == caps
+        assert seen == [("POST", "sys/capabilities-self", "application/json", {"paths": ["secret/data/kube-chatops/mlops"]})]
+    with pytest.raises(RuntimeError, match="쓸 수 없습니다"):
+        setup.vault_check("https://v", "tok", P, _vault([(200, {"capabilities": ["read"]})])[1])
+    with pytest.raises(RuntimeError, match="토큰"):
+        setup.vault_check("https://v", "tok", P, _vault([(403, {"errors": ["permission denied"]})])[1])
     with pytest.raises(RuntimeError, match="마운트/경로"):
-        setup.vault_patch("https://v.example", "tok", "secret", {"a": "1"}, _vault()[1])
+        setup.vault_check("https://v", "tok", "secret", _vault([])[1])
+
+
+def test_vault_behind_a_login_proxy_is_reported_as_such():
+    # 2026-12-05: Cloudflare 가 403 "error code: 1010" 을, Access 가 로그인 화면으로 302 를 돌려줬다
+    for reply in ((403, b"error code: 1010\n"), (302, b"<html>Sign in</html>")):
+        with pytest.raises(RuntimeError, match="port-forward"):
+            setup.vault_check("https://v", "tok", P, _vault([reply])[1])
+
+
+def test_vault_patch_adds_keys_without_reading():
+    seen, o = _vault([(200, {})])
+    setup.vault_patch("https://v", "tok", P, {"a": "1"}, ["patch"], o)
+    assert seen == [("PATCH", "secret/data/kube-chatops/mlops", "application/merge-patch+json", {"data": {"a": "1"}})]
+    seen, o = _vault([(404, {"errors": []}), (200, {})])
+    setup.vault_patch("https://v", "tok", P, {"a": "1"}, ["root"], o)
+    assert [(m, c) for m, _, c, _ in seen] == [("PATCH", "application/merge-patch+json"), ("POST", "application/json")]
+
+
+def test_vault_without_patch_merges_and_writes_that_version_only():
+    seen, o = _vault([(200, {"data": {"data": {"old": "keep", "a": "0"}, "metadata": {"version": 7}}}), (200, {})])
+    setup.vault_patch("https://v", "tok", P, {"a": "1"}, ["read", "update"], o)
+    assert seen[1] == ("POST", "secret/data/kube-chatops/mlops", "application/json", {"data": {"old": "keep", "a": "1"}, "options": {"cas": 7}})
+    with pytest.raises(RuntimeError, match="403"):
+        setup.vault_patch("https://v", "tok", P, {"a": "1"}, ["patch"], _vault([(403, {"errors": ["denied"]})])[1])
+
+
+def test_existing_app_is_stored_without_creating_one(tmp_path, capsys):
+    key = tmp_path / "k.pem"
+    key.write_text(PEM)
+    assert setup.main(["--app-id", "4242", "--key-file", str(key), "--store", "files", "--out", str(tmp_path / "o"), "--no-browser"]) == 0
+    assert (tmp_path / "o" / "app_id").read_text() == "4242" and (tmp_path / "o" / "private_key").read_text() == PEM
+    assert "PRIVATE KEY" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        setup.main(["--app-id", "4242", "--store", "files"])

@@ -11,7 +11,9 @@ chat-gateway 자신은 이 일을 하지 않는다: 클러스터 API 권한도 �
 
   python3 github_app_setup.py --store kubectl --namespace aiops
   python3 github_app_setup.py --store vault --vault-addr https://vault.example.com --vault-path secret/kube-chatops/mlops
-      (vault CLI 가 없어도 된다. 토큰은 물어보며 화면에 보이지 않는다)
+      (vault CLI 가 없어도 된다. 토큰은 물어보며 화면에 보이지 않는다. 앱을 만들기 전에 Vault 에 쓸 수 있는지 먼저 본다.
+       Vault 가 SSO 프록시 뒤에 있으면 kubectl port-forward 로 열고 http://127.0.0.1:8200 을 준다)
+  python3 github_app_setup.py --app-id 123456 --key-file ./app.pem --store ...   # 이미 만든 앱의 키를 넣기만 한다
   python3 github_app_setup.py --store files --out ./github-app      # 파일로만 받아 직접 옮긴다
   python3 github_app_setup.py --org my-org ...                       # 조직 소유 앱
 """
@@ -151,31 +153,73 @@ def store_commands(store: str, app_id: Path, key: Path, args: argparse.Namespace
     return []
 
 
-def vault_patch(addr: str, token: str, path: str, values: dict[str, str], opener: Callable[..., Any] = urllib.request.urlopen) -> None:
-    """Vault KV v2 에 키를 더한다 (HTTP API, vault CLI 가 없어도 된다). 같은 경로의 다른 키는 그대로 둔다. 값을 읽어 오지 않는다."""
+UA = "kube-chatops-setup"  # 기본값(Python-urllib)은 일부 프록시가 봇으로 보고 막는다
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """로그인 화면으로 돌리는 앞단(SSO 프록시)을 따라가지 않는다: 토큰을 다른 곳에 보내지 않고, 막힌 것을 막혔다고 안다."""
+
+    def redirect_request(self, *_: Any, **__: Any) -> None:
+        return None
+
+
+_vault_open = urllib.request.build_opener(_NoRedirect).open
+
+
+def _vault_call(addr: str, token: str, method: str, path: str, body: dict[str, Any] | None, ctype: str = "application/json",
+                opener: Callable[..., Any] | None = None) -> tuple[int, Any]:
+    req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path}", method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"X-Vault-Token": token, "Content-Type": ctype, "User-Agent": UA})
+    try:
+        with (opener or _vault_open)(req, timeout=20) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read() if e.fp else b""
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Vault 에 닿지 못했습니다 ({addr}): {e.reason}") from None
+    try:
+        return status, json.loads(raw) if raw else {}
+    except ValueError:
+        # Vault 는 항상 JSON 으로 답한다. 아니면 Vault 가 아니라 그 앞의 것이 답한 것이다.
+        raise RuntimeError(f"{addr} 의 응답이 Vault 의 것이 아닙니다 (HTTP {status}). 앞단의 로그인이나 방화벽에 막힌 것으로 보입니다. "
+                           "kubectl port-forward 로 Vault 에 바로 붙어 --vault-addr http://127.0.0.1:8200 으로 다시 하세요") from None
+
+
+def _vault_paths(path: str) -> tuple[str, str]:
     mount, _, rest = path.strip("/").partition("/")
     if not mount or not rest:
         raise RuntimeError("--vault-path 는 '마운트/경로' 모양이어야 합니다 (예: secret/kube-chatops/mlops)")
-    url = f"{addr.rstrip('/')}/v1/{urllib.parse.quote(mount)}/data/{urllib.parse.quote(rest)}"
-    body = json.dumps({"data": values}).encode()
+    return f"{urllib.parse.quote(mount)}/data/{urllib.parse.quote(rest)}", f"{mount}/data/{rest}"
 
-    def send(method: str, ctype: str) -> None:
-        req = urllib.request.Request(url, method=method, data=body, headers={"X-Vault-Token": token, "Content-Type": ctype})
-        with opener(req, timeout=20) as r:
-            r.read()
 
-    try:
-        try:
-            send("PATCH", "application/merge-patch+json")
-        except urllib.error.HTTPError as e:
-            if e.code != 404:  # 404: 그 경로에 아직 아무것도 없다 → 새로 만든다
-                raise
-            send("POST", "application/json")
-    except urllib.error.HTTPError as e:
-        hint = "토큰에 이 경로의 patch(또는 create) 권한이 있는지 보세요" if e.code == 403 else "주소와 경로를 확인하세요"
-        raise RuntimeError(f"Vault 가 거절했습니다 (HTTP {e.code}). {hint}") from None
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Vault 에 닿지 못했습니다 ({addr}): {e.reason}") from None
+def vault_check(addr: str, token: str, path: str, opener: Callable[..., Any] | None = None) -> list[str]:
+    """앱을 만들기 전에: Vault 에 닿는가, 토큰이 맞는가, 이 경로에 쓸 수 있는가. 쓸 수 있으면 권한 목록을 돌려준다."""
+    _, logical = _vault_paths(path)
+    status, data = _vault_call(addr, token, "POST", "sys/capabilities-self", {"paths": [logical]}, opener=opener)
+    if status != 200:
+        raise RuntimeError(f"Vault 가 토큰을 받지 않았습니다 (HTTP {status}). 토큰이 만료됐거나 잘못 붙여 넣었습니다")
+    caps = [str(c) for c in (data.get("data") or data).get("capabilities", [])]
+    if "root" in caps or "patch" in caps or ("update" in caps and ("read" in caps or "create" in caps)):
+        return caps
+    raise RuntimeError(f"이 토큰은 {path} 에 쓸 수 없습니다 (권한: {', '.join(caps) or '없음'})")
+
+
+def vault_patch(addr: str, token: str, path: str, values: dict[str, str], caps: list[str], opener: Callable[..., Any] | None = None) -> None:
+    """Vault KV v2 에 키를 더한다 (HTTP API, vault CLI 가 없어도 된다). 같은 경로의 다른 키는 그대로 둔다."""
+    url, _ = _vault_paths(path)
+    if "root" in caps or "patch" in caps:
+        status, _ = _vault_call(addr, token, "PATCH", url, {"data": values}, "application/merge-patch+json", opener)
+        if status == 404:  # 그 경로에 아직 아무것도 없다 → 새로 만든다
+            status, _ = _vault_call(addr, token, "POST", url, {"data": values}, opener=opener)
+    else:  # patch 권한이 없는 토큰: 지금 값을 읽어 합친 뒤 그 판(cas)에만 쓴다. 읽은 값은 어디에도 남기지 않는다
+        status, cur = _vault_call(addr, token, "GET", url, None, opener=opener)
+        if status not in (200, 404):
+            raise RuntimeError(f"Vault 가 거절했습니다 (HTTP {status})")
+        old = (cur.get("data") or {}) if status == 200 else {}
+        body = {"data": {**(old.get("data") or {}), **values}, "options": {"cas": int((old.get("metadata") or {}).get("version", 0))}}
+        status, _ = _vault_call(addr, token, "POST", url, body, opener=opener)
+    if status not in (200, 204):
+        raise RuntimeError(f"Vault 가 거절했습니다 (HTTP {status})")
 
 
 def run_store(cmds: list[list[str]]) -> None:
@@ -211,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--vault-path", help="--store vault 일 때 KV 경로 (예: secret/kube-chatops/mlops). 이미 있는 값은 그대로 두고 두 키만 더한다")
     p.add_argument("--vault-app-id-key", default="github_app_id")
     p.add_argument("--vault-key-key", default="github_app_private_key")
+    p.add_argument("--app-id", help="이미 만든 앱의 ID. 앱을 새로 만들지 않고 --key-file 의 키와 함께 넣기만 한다")
+    p.add_argument("--key-file", help="이미 만든 앱의 개인 키(.pem). 앱 설정 › Private keys › Generate a private key 로 받는다")
     p.add_argument("--connections", help="연결 목록(repos.json). 주면 설치할 저장소를 알려 준다")
     p.add_argument("--github-url", default="https://github.com")
     p.add_argument("--api-url", default="https://api.github.com")
@@ -218,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--no-browser", action="store_true", help="브라우저를 열지 않고 주소만 찍는다")
     args = p.parse_args(argv)
-    vault_token = ""
+    vault_token, vault_caps = "", []
     if args.store == "vault":
         if not args.vault_path or not args.vault_addr:
             p.error("--store vault 는 --vault-addr(또는 VAULT_ADDR)와 --vault-path 가 필요합니다")
@@ -226,6 +272,22 @@ def main(argv: list[str] | None = None) -> int:
         vault_token = os.environ.get("VAULT_TOKEN") or getpass.getpass("Vault 토큰 (Vault 화면 오른쪽 위 사람 아이콘 › Copy token): ").strip()
         if not vault_token:
             p.error("Vault 토큰이 비었습니다")
+        try:
+            vault_caps = vault_check(args.vault_addr, vault_token, args.vault_path)
+        except RuntimeError as e:
+            print(f"시작하지 않았습니다 (앱도 만들지 않음): {e}", file=sys.stderr)
+            return 1
+    if bool(args.app_id) != bool(args.key_file):
+        p.error("--app-id 와 --key-file 은 같이 줍니다")
+
+    if args.app_id:  # 이미 있는 앱: 만들지 않고 넣기만 한다
+        try:
+            pem = Path(args.key_file).read_text()
+        except OSError as e:
+            p.error(f"--key-file 을 읽지 못했습니다: {e}")
+        if not args.app_id.isdigit() or "PRIVATE KEY" not in pem:
+            p.error("--app-id 는 숫자, --key-file 은 GitHub 에서 받은 개인 키(.pem)여야 합니다")
+        return finish({"id": int(args.app_id), "pem": pem}, args, vault_token, vault_caps)
 
     state = secrets.token_urlsafe(24)
     flow = Flow("", {}, state, args.api_url.rstrip("/"))
@@ -242,13 +304,17 @@ def main(argv: list[str] | None = None) -> int:
         print(flow.error or "시간 안에 끝나지 않았습니다. 다시 실행하세요.", file=sys.stderr)
         return 1
 
-    app = flow.app
+    return finish(flow.app, args, vault_token, vault_caps)
+
+
+def finish(app: dict[str, Any], args: argparse.Namespace, vault_token: str, vault_caps: list[str]) -> int:
+    """받은 앱 ID 와 개인 키를 넣고 다음 할 일을 알려 준다."""
     try:
         if args.store == "files":
             write_files(app, Path(args.out))
             print(f"app_id 와 private_key 를 {Path(args.out).resolve()} 에 썼습니다 (본인만 읽기). Secret {SECRET_NAME} 의 같은 이름 키로 옮긴 뒤 지우세요.")
         elif args.store == "vault":
-            vault_patch(args.vault_addr, vault_token, args.vault_path, {args.vault_app_id_key: str(app["id"]), args.vault_key_key: str(app["pem"])})
+            vault_patch(args.vault_addr, vault_token, args.vault_path, {args.vault_app_id_key: str(app["id"]), args.vault_key_key: str(app["pem"])}, vault_caps)
         else:
             with tempfile.TemporaryDirectory() as tmp:
                 run_store(store_commands(args.store, *write_files(app, Path(tmp) / "app"), args))
