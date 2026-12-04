@@ -103,8 +103,6 @@ def test_store_commands_pass_paths_not_values():
     k = setup.store_commands("kubectl", Path("/t/app_id"), Path("/t/private_key"), args)
     assert k[0][:8] == ["kubectl", "--context", "c1", "-n", "ns", "create", "secret", "generic"]
     assert "--from-file=private_key=/t/private_key" in k[0] and "--dry-run=client" in k[0] and k[1][-3:] == ["apply", "-f", "-"]
-    v = setup.store_commands("vault", Path("/t/app_id"), Path("/t/private_key"), args)
-    assert v == [["vault", "kv", "patch", "secret/a/b", "github_app_id=@/t/app_id", "github_app_private_key=@/t/private_key"]]
     assert setup.store_commands("files", Path("a"), Path("b"), args) == []
 
 
@@ -113,3 +111,30 @@ def test_repos_of_reads_the_connection_list(tmp_path):
     f.write_text(json.dumps({"model": {"repo": "o/a"}, "workloads": {"repo": "o/a"}, "policy": {"repo": "o/b"}}))
     assert setup.repos_of(str(f)) == ["o/a", "o/b"]
     assert setup.repos_of(str(tmp_path / "none.json")) == [] and setup.repos_of(None) == []
+
+
+def _vault(fail_first=None):
+    seen = []
+
+    def _open(req, timeout=0):
+        seen.append((req.get_method(), req.full_url, req.headers.get("Content-type"), req.headers.get("X-vault-token"), json.loads(req.data)))
+        if fail_first and len(seen) == 1:
+            raise urllib.error.HTTPError(req.full_url, fail_first, "x", {}, None)
+        return _Resp(b"{}")
+    return seen, _open
+
+
+def test_vault_patch_adds_keys_without_reading():
+    seen, o = _vault()
+    setup.vault_patch("https://v.example/", "tok", "secret/kube-chatops/mlops", {"a": "1"}, o)
+    assert seen == [("PATCH", "https://v.example/v1/secret/data/kube-chatops/mlops", "application/merge-patch+json", "tok", {"data": {"a": "1"}})]
+
+
+def test_vault_patch_creates_when_missing_and_explains_refusals():
+    seen, o = _vault(fail_first=404)
+    setup.vault_patch("https://v.example", "tok", "secret/x/y", {"a": "1"}, o)
+    assert [(m, c) for m, _, c, _, _ in seen] == [("PATCH", "application/merge-patch+json"), ("POST", "application/json")]
+    with pytest.raises(RuntimeError, match="403"):
+        setup.vault_patch("https://v.example", "tok", "secret/x/y", {"a": "1"}, _vault(fail_first=403)[1])
+    with pytest.raises(RuntimeError, match="마운트/경로"):
+        setup.vault_patch("https://v.example", "tok", "secret", {"a": "1"}, _vault()[1])

@@ -69,7 +69,7 @@ GitHub App 은 `services/chat-gateway/tools/github_app_setup.py` 로 만듭니�
 
 ```sh
 python3 services/chat-gateway/tools/github_app_setup.py --store kubectl --namespace aiops    # Secret chat-gateway-github-app
-python3 services/chat-gateway/tools/github_app_setup.py --store vault --vault-path secret/kube-chatops/mlops
+python3 services/chat-gateway/tools/github_app_setup.py --store vault --vault-addr https://vault.example.com --vault-path secret/kube-chatops/mlops   # vault CLI 없이 HTTP 로, 토큰은 물어봄
 python3 services/chat-gateway/tools/github_app_setup.py --store files --out ./github-app     # 파일로 받아 직접 옮김
 ```
 

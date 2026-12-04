@@ -10,7 +10,8 @@ GitHub 의 "매니페스트로 앱 만들기" 흐름을 쓴다. 권한을 손으
 chat-gateway 자신은 이 일을 하지 않는다: 클러스터 API 권한도 바깥에서 들어오는 길도 없는 채로 둔다.
 
   python3 github_app_setup.py --store kubectl --namespace aiops
-  python3 github_app_setup.py --store vault --vault-path secret/kube-chatops/mlops
+  python3 github_app_setup.py --store vault --vault-addr https://vault.example.com --vault-path secret/kube-chatops/mlops
+      (vault CLI 가 없어도 된다. 토큰은 물어보며 화면에 보이지 않는다)
   python3 github_app_setup.py --store files --out ./github-app      # 파일로만 받아 직접 옮긴다
   python3 github_app_setup.py --org my-org ...                       # 조직 소유 앱
 """
@@ -18,6 +19,7 @@ chat-gateway 자신은 이 일을 하지 않는다: 클러스터 API 권한도 �
 from __future__ import annotations
 
 import argparse
+import getpass
 import hmac
 import html
 import json
@@ -146,9 +148,34 @@ def store_commands(store: str, app_id: Path, key: Path, args: argparse.Namespace
         return [["kubectl", *ctx, "-n", args.namespace, "create", "secret", "generic", SECRET_NAME,
                  f"--from-file=app_id={app_id}", f"--from-file=private_key={key}", "--dry-run=client", "-o", "yaml"],
                 ["kubectl", *ctx, "-n", args.namespace, "apply", "-f", "-"]]
-    if store == "vault":
-        return [["vault", "kv", "patch", args.vault_path, f"{args.vault_app_id_key}=@{app_id}", f"{args.vault_key_key}=@{key}"]]
     return []
+
+
+def vault_patch(addr: str, token: str, path: str, values: dict[str, str], opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+    """Vault KV v2 에 키를 더한다 (HTTP API, vault CLI 가 없어도 된다). 같은 경로의 다른 키는 그대로 둔다. 값을 읽어 오지 않는다."""
+    mount, _, rest = path.strip("/").partition("/")
+    if not mount or not rest:
+        raise RuntimeError("--vault-path 는 '마운트/경로' 모양이어야 합니다 (예: secret/kube-chatops/mlops)")
+    url = f"{addr.rstrip('/')}/v1/{urllib.parse.quote(mount)}/data/{urllib.parse.quote(rest)}"
+    body = json.dumps({"data": values}).encode()
+
+    def send(method: str, ctype: str) -> None:
+        req = urllib.request.Request(url, method=method, data=body, headers={"X-Vault-Token": token, "Content-Type": ctype})
+        with opener(req, timeout=20) as r:
+            r.read()
+
+    try:
+        try:
+            send("PATCH", "application/merge-patch+json")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:  # 404: 그 경로에 아직 아무것도 없다 → 새로 만든다
+                raise
+            send("POST", "application/json")
+    except urllib.error.HTTPError as e:
+        hint = "토큰에 이 경로의 patch(또는 create) 권한이 있는지 보세요" if e.code == 403 else "주소와 경로를 확인하세요"
+        raise RuntimeError(f"Vault 가 거절했습니다 (HTTP {e.code}). {hint}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Vault 에 닿지 못했습니다 ({addr}): {e.reason}") from None
 
 
 def run_store(cmds: list[list[str]]) -> None:
@@ -180,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="./github-app", help="--store files 일 때 쓸 디렉터리")
     p.add_argument("--namespace", default="aiops")
     p.add_argument("--context", help="kubectl 컨텍스트")
+    p.add_argument("--vault-addr", default=os.environ.get("VAULT_ADDR", ""), help="Vault 주소 (예: https://vault.example.com). 없으면 환경 변수 VAULT_ADDR")
     p.add_argument("--vault-path", help="--store vault 일 때 KV 경로 (예: secret/kube-chatops/mlops). 이미 있는 값은 그대로 두고 두 키만 더한다")
     p.add_argument("--vault-app-id-key", default="github_app_id")
     p.add_argument("--vault-key-key", default="github_app_private_key")
@@ -190,8 +218,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--no-browser", action="store_true", help="브라우저를 열지 않고 주소만 찍는다")
     args = p.parse_args(argv)
-    if args.store == "vault" and not args.vault_path:
-        p.error("--store vault 는 --vault-path 가 필요합니다")
+    vault_token = ""
+    if args.store == "vault":
+        if not args.vault_path or not args.vault_addr:
+            p.error("--store vault 는 --vault-addr(또는 VAULT_ADDR)와 --vault-path 가 필요합니다")
+        # 앱을 만들기 전에 받는다: 만든 뒤에 넣을 곳이 없으면 키를 잃는다. 입력은 화면에 보이지 않는다.
+        vault_token = os.environ.get("VAULT_TOKEN") or getpass.getpass("Vault 토큰 (Vault 화면 오른쪽 위 사람 아이콘 › Copy token): ").strip()
+        if not vault_token:
+            p.error("Vault 토큰이 비었습니다")
 
     state = secrets.token_urlsafe(24)
     flow = Flow("", {}, state, args.api_url.rstrip("/"))
@@ -213,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.store == "files":
             write_files(app, Path(args.out))
             print(f"app_id 와 private_key 를 {Path(args.out).resolve()} 에 썼습니다 (본인만 읽기). Secret {SECRET_NAME} 의 같은 이름 키로 옮긴 뒤 지우세요.")
+        elif args.store == "vault":
+            vault_patch(args.vault_addr, vault_token, args.vault_path, {args.vault_app_id_key: str(app["id"]), args.vault_key_key: str(app["pem"])})
         else:
             with tempfile.TemporaryDirectory() as tmp:
                 run_store(store_commands(args.store, *write_files(app, Path(tmp) / "app"), args))
