@@ -19,7 +19,7 @@ from mcp_common import ToolInputError, allowed_namespaces, instrumented, serve, 
 from .scope import check_query
 
 PROM_URL = os.environ.get("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090")
-MAX_RANGE_MINUTES = int(os.environ.get("MCP_MAX_RANGE_MINUTES", "360"))
+MAX_RANGE_MINUTES = int(os.environ.get("MCP_MAX_RANGE_MINUTES", "1440"))
 MAX_SERIES = int(os.environ.get("MCP_MAX_SERIES", "20"))
 MAX_POINTS = int(os.environ.get("MCP_MAX_POINTS", "60"))
 # 알림 목록에서 허용 네임스페이스 외에 더 보여 줄 곳 (이상 탐지 서빙 등 이 프로젝트의 것)
@@ -67,7 +67,7 @@ async def query_instant(query: str) -> str:
 @server.tool()
 @instrumented
 async def query_range(query: str, minutes: int = 60) -> str:
-    """PromQL 을 최근 `minutes` 분(최대 360) 동안 조회한다. 추세, 변화 시점 확인용.
+    """PromQL 을 최근 `minutes` 분(최대 1440 = 24시간, 점 개수는 그대로라 길수록 간격이 넓어진다) 동안 조회한다. 추세, 변화 시점 확인용.
 
     각 시계열마다 최소, 최대, 평균, 마지막 값과 일정 간격으로 줄인 값 목록(최대 60개)을 돌려준다.
     """

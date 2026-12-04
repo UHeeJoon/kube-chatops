@@ -168,11 +168,13 @@ pub struct LookupStats {
 /// 마지막 보고가 이 시간 안이면 "진행 중" 으로 본다 (에이전트의 사건 묶기 시간과 같은 정도)
 const ONGOING_MINUTES: i32 = 60;
 /// 같은 개체가 나온 보고들. 사건 번호가 없는 옛 문서는 문서 하나를 사건 하나로 본다.
+/// $ns: 네임스페이스 목록을 묶는 자리 (null 이면 전부). 묻는 사람이 볼 수 있는 곳의 사건만 돌려줄 때 쓴다.
 macro_rules! matched {
-    () => {
-        "select d.id, d.title, d.source, d.meta, d.updated_at, coalesce(d.meta->>'incident_id', 'doc-' || d.id) as inc
+    ($ns:literal) => {
+        concat!("select d.id, d.title, d.source, d.meta, d.updated_at, coalesce(d.meta->>'incident_id', 'doc-' || d.id) as inc
      from entities e join documents d on d.id = e.document_id
-     where d.kind = 'incident' and e.kind = $1 and e.value = $2"
+     where d.kind = 'incident' and e.kind = $1 and e.value = $2
+       and (", $ns, "::text[] is null or d.meta->>'namespace' = any(", $ns, "))")
     };
 }
 
@@ -180,8 +182,8 @@ macro_rules! matched {
 ///
 /// 횟수는 보고가 아니라 사건으로 센다 (11-28 검토). 사건 하나는 알림이 다시 울릴 때마다 보고를 남기고, 보고마다 문서가 하나다.
 /// 문서 수로 세면 공격 한 번(WAF → 웹셸 → 격리)이 "3번 왔다" 가 되고, 방금 남긴 자기 보고가 "과거 사건" 으로 돌아온다.
-pub async fn lookup(pool: &PgPool, kind: &str, value: &str, limit: i64) -> Result<(LookupStats, Vec<Related>)> {
-    let stats = sqlx::query(concat!("with m as (", matched!(), ")
+pub async fn lookup(pool: &PgPool, kind: &str, value: &str, limit: i64, namespaces: Option<&[String]>) -> Result<(LookupStats, Vec<Related>)> {
+    let stats = sqlx::query(concat!("with m as (", matched!("$4"), ")
          select count(distinct inc), count(*),
                 count(distinct inc) filter (where updated_at > now() - make_interval(mins => $3)),
                 to_char(min(updated_at) at time zone 'Asia/Seoul', 'YYYY-MM-DD HH24:MI')
@@ -189,10 +191,11 @@ pub async fn lookup(pool: &PgPool, kind: &str, value: &str, limit: i64) -> Resul
     .bind(kind)
     .bind(value)
     .bind(ONGOING_MINUTES)
+    .bind(namespaces)
     .fetch_one(pool)
     .await?;
     let stats = LookupStats { incidents: stats.get(0), reports: stats.get(1), ongoing: stats.get(2), first: stats.get(3) };
-    let rows = sqlx::query_as::<_, Related>(concat!("with m as (", matched!(), ")
+    let rows = sqlx::query_as::<_, Related>(concat!("with m as (", matched!("$5"), ")
          select document_id, title, source, meta, recorded_at, reports, ongoing from (
            select distinct on (inc) id as document_id, title, source, meta, updated_at,
                   to_char(updated_at at time zone 'Asia/Seoul', 'YYYY-MM-DD HH24:MI') as recorded_at,
@@ -205,6 +208,7 @@ pub async fn lookup(pool: &PgPool, kind: &str, value: &str, limit: i64) -> Resul
     .bind(value)
     .bind(limit)
     .bind(ONGOING_MINUTES)
+    .bind(namespaces)
     .fetch_all(pool)
     .await?;
     Ok((stats, rows))
@@ -214,7 +218,7 @@ pub async fn lookup(pool: &PgPool, kind: &str, value: &str, limit: i64) -> Resul
 ///
 /// "가장 최근 장애가 뭐였나" 는 비슷한 글 찾기로 답할 수 없다 (11-28: 질문과 글이 닮은 옛 사건을 "최근" 이라고 답했다).
 /// 문제 없음(ok)으로 끝난 조사는 장애가 아니므로 뺀다.
-pub async fn recent(pool: &PgPool, limit: i64) -> Result<Vec<Related>> {
+pub async fn recent(pool: &PgPool, limit: i64, namespaces: Option<&[String]>) -> Result<Vec<Related>> {
     let rows = sqlx::query_as::<_, Related>(
         "select document_id, title, source, meta, recorded_at, reports, ongoing from (
            select distinct on (inc) id as document_id, title, source, meta, updated_at,
@@ -222,13 +226,15 @@ pub async fn recent(pool: &PgPool, limit: i64) -> Result<Vec<Related>> {
                   count(*) over (partition by inc) as reports,
                   max(updated_at) over (partition by inc) > now() - make_interval(mins => $2) as ongoing
            from (select d.*, coalesce(d.meta->>'incident_id', 'doc-' || d.id) as inc from documents d
-                 where d.kind = 'incident' and coalesce(d.meta->>'severity', '') <> 'ok') m
+                 where d.kind = 'incident' and coalesce(d.meta->>'severity', '') <> 'ok'
+                   and ($3::text[] is null or d.meta->>'namespace' = any($3))) m
            order by inc, updated_at desc
          ) latest
          order by updated_at desc limit $1",
     )
     .bind(limit)
     .bind(ONGOING_MINUTES)
+    .bind(namespaces)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -271,13 +277,13 @@ pub fn or_query(query: &str) -> String {
     words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" | ")
 }
 
-pub async fn search(pool: &PgPool, kind: &str, query: &str, embedding: &[f32], limit: i64) -> Result<Vec<Hit>> {
+pub async fn search(pool: &PgPool, kind: &str, query: &str, embedding: &[f32], limit: i64, namespaces: Option<&[String]>) -> Result<Vec<Hit>> {
     let tsquery = or_query(query);
     let hits = sqlx::query_as::<_, Hit>(
         "with vec as (
            select c.id, row_number() over (order by c.embedding <=> $1::vector, c.id) as rank
            from chunks c join documents d on d.id = c.document_id
-           where d.kind = $2
+           where d.kind = $2 and ($7::text[] is null or d.meta->>'namespace' = any($7))
            order by c.embedding <=> $1::vector
            limit $5
          ), txt as (
@@ -285,7 +291,7 @@ pub async fn search(pool: &PgPool, kind: &str, query: &str, embedding: &[f32], l
            -- (11-28: 다시 색인해 번호가 바뀌자 떼어 둔 질문의 1순위 적중이 0.81 → 0.69 로 떨어졌다). 동점은 뜻이 가까운 쪽을 앞에 둔다.
            select c.id, row_number() over (order by ts_rank(c.tsv, q) desc, c.embedding <=> $1::vector, c.id) as rank
            from chunks c join documents d on d.id = c.document_id, to_tsquery('simple', nullif($3, '')) q
-           where d.kind = $2 and c.tsv @@ q
+           where d.kind = $2 and c.tsv @@ q and ($7::text[] is null or d.meta->>'namespace' = any($7))
            order by ts_rank(c.tsv, q) desc, c.embedding <=> $1::vector, c.id
            limit $5
          ), fused as (
@@ -312,6 +318,7 @@ pub async fn search(pool: &PgPool, kind: &str, query: &str, embedding: &[f32], l
     .bind(RRF_K)
     .bind(CANDIDATES)
     .bind(limit)
+    .bind(namespaces)
     .fetch_all(pool)
     .await?;
     Ok(hits)

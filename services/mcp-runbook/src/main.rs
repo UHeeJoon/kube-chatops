@@ -203,7 +203,7 @@ impl App {
         }
     }
 
-    async fn search_json(&self, tool: &str, kind: &str, query: &str, k: Option<i64>) -> String {
+    async fn search_json(&self, tool: &str, kind: &str, query: &str, k: Option<i64>, namespaces: Option<&[String]>) -> String {
         let started = Instant::now();
         let query = query.trim();
         let k = k.unwrap_or(3);
@@ -213,11 +213,14 @@ impl App {
         if !(1..=MAX_K).contains(&k) {
             return format!("입력 오류: k 는 1~{MAX_K} 사이여야 합니다");
         }
+        if !valid_namespaces(namespaces) {
+            return NAMESPACES_ERROR.to_string();
+        }
         // 질의에 알림 이름이 있으면 그 알림을 맡은 런북을 1순위로 올린다 (넉넉히 찾은 뒤 앞으로 옮긴다)
         let owner = if kind == "runbook" { self.owners.read().ok().and_then(|o| owner_of(&o, query).cloned()) } else { None };
         let found = async {
             let embedding = self.embedder.query(query).await?;
-            let hits = db::search(&self.pool, kind, query, &embedding, if owner.is_some() { k.max(OWNER_SEARCH_K) } else { k }).await?;
+            let hits = db::search(&self.pool, kind, query, &embedding, if owner.is_some() { k.max(OWNER_SEARCH_K) } else { k }, namespaces).await?;
             Ok::<_, anyhow::Error>(promote(hits, owner.as_ref(), k as usize))
         }
         .await;
@@ -272,6 +275,8 @@ struct SearchArgs {
     query: String,
     /// 돌려줄 결과 수 (1~10, 기본 3)
     k: Option<i64>,
+    /// 이 네임스페이스들의 사건만 (생략하면 전부). 묻는 사람의 권한 범위로 좁힐 때 호출하는 쪽이 넣는다
+    namespaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -282,18 +287,24 @@ struct LookupArgs {
     value: String,
     /// 돌려줄 사건 수 (1~10, 기본 5)
     k: Option<i64>,
+    /// 이 네임스페이스들의 사건만 (생략하면 전부). 묻는 사람의 권한 범위로 좁힐 때 호출하는 쪽이 넣는다
+    namespaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RecentArgs {
     /// 돌려줄 사건 수 (1~10, 기본 5)
     k: Option<i64>,
+    /// 이 네임스페이스들의 사건만 (생략하면 전부). 묻는 사람의 권한 범위로 좁힐 때 호출하는 쪽이 넣는다
+    namespaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DocumentArgs {
     /// search_runbooks 또는 similar_incidents 결과의 document_id
     document_id: i64,
+    /// 이 네임스페이스들의 사건만 (생략하면 전부). 묻는 사람의 권한 범위로 좁힐 때 호출하는 쪽이 넣는다
+    namespaces: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -310,12 +321,12 @@ impl RunbookServer {
 
     #[tool(description = "운영 런북에서 관련 구역을 찾는다. 알림이나 증상을 조사할 때 '무엇을 확인하고 어떻게 조치하나' 의 근거로 쓴다. 뜻이 비슷한 글과 같은 낱말이 든 글을 함께 찾는다. 결과의 title·source 를 보고서 근거에 인용한다.")]
     async fn search_runbooks(&self, Parameters(args): Parameters<SearchArgs>) -> String {
-        self.app.search_json("search_runbooks", "runbook", &args.query, args.k).await
+        self.app.search_json("search_runbooks", "runbook", &args.query, args.k, None).await
     }
 
     #[tool(description = "과거 사건 보고에서 비슷한 것을 찾는다. '전에도 같은 일이 있었나, 그때 원인과 조치는 무엇이었나' 를 볼 때 쓴다. meta 에 사건 번호(incident_id), 알림 이름, 시각이 있다.")]
     async fn similar_incidents(&self, Parameters(args): Parameters<SearchArgs>) -> String {
-        self.app.search_json("similar_incidents", "incident", &args.query, args.k).await
+        self.app.search_json("similar_incidents", "incident", &args.query, args.k, args.namespaces.as_deref()).await
     }
 
     #[tool(description = "값이 정확히 같은 개체가 나온 과거 사건을 최근 것부터 찾는다. '이 출발 IP 가 전에도 왔나', '이 알림이 얼마나 자주 울렸나', '이 파드가 전에도 격리됐나' 처럼 재발 여부를 볼 때 쓴다. total 은 사건 수 (사건 하나가 보고를 여러 번 남겨도 1), ongoing 은 그 가운데 최근 1시간 안에 보고가 있던 사건 수. 비슷한 글을 찾는 similar_incidents 와 달리 값이 일치하는 것만 나온다.")]
@@ -327,7 +338,10 @@ impl RunbookServer {
         if !db::valid_entity(value) || !(1..=MAX_K).contains(&k) {
             return format!("입력 오류: value 는 영문·숫자와 . : - _ / 만 (120자 이하), k 는 1~{MAX_K}");
         }
-        match db::lookup(&self.app.pool, kind, value, k).await {
+        if !valid_namespaces(args.namespaces.as_deref()) {
+            return NAMESPACES_ERROR.to_string();
+        }
+        match db::lookup(&self.app.pool, kind, value, k, args.namespaces.as_deref()).await {
             Ok((stats, rows)) => {
                 SEARCHES.with_label_values(&["incident_lookup", if rows.is_empty() { "empty" } else { "hit" }]).inc();
                 let incidents: Vec<Value> = rows.iter().map(|r| compact_incident(r, kind)).collect();
@@ -348,7 +362,10 @@ impl RunbookServer {
         if !(1..=MAX_K).contains(&k) {
             return format!("입력 오류: k 는 1~{MAX_K}");
         }
-        match db::recent(&self.app.pool, k).await {
+        if !valid_namespaces(args.namespaces.as_deref()) {
+            return NAMESPACES_ERROR.to_string();
+        }
+        match db::recent(&self.app.pool, k, args.namespaces.as_deref()).await {
             Ok(rows) => {
                 SEARCHES.with_label_values(&["recent_incidents", if rows.is_empty() { "empty" } else { "hit" }]).inc();
                 let incidents: Vec<Value> = rows.iter().map(|r| compact_incident(r, "")).collect();
@@ -365,6 +382,8 @@ impl RunbookServer {
     #[tool(description = "문서 하나의 전문을 돌려준다 (런북 전체 절차, 사건 보고 전체). 검색 결과의 일부만으로 부족할 때 쓴다.")]
     async fn get_document(&self, Parameters(args): Parameters<DocumentArgs>) -> String {
         match db::document(&self.app.pool, args.document_id).await {
+            // 범위가 주어지면 그 밖의 사건 보고는 없는 문서로 답한다 (있다는 것도 알리지 않는다). 런북은 범위와 무관하다.
+            Ok(Some(doc)) if !in_scope(&doc.kind, &doc.meta, args.namespaces.as_deref()) => format!("입력 오류: document_id {} 인 문서가 없습니다", args.document_id),
             Ok(Some(doc)) => {
                 let mut value = serde_json::to_value(&doc).unwrap_or_default();
                 value["content"] = json!(clip(&doc.content, 6000));
@@ -375,6 +394,24 @@ impl RunbookServer {
             Err(e) => format!("도구 실행 실패: {e}"),
         }
     }
+}
+
+const NAMESPACES_ERROR: &str = "입력 오류: namespaces 는 네임스페이스 이름 목록이어야 합니다 (50개 이하)";
+
+/// 네임스페이스 목록의 모양 (DNS 라벨). 빈 목록은 "볼 수 있는 곳이 없다" 는 뜻으로 받아 결과가 0건이 된다.
+fn valid_namespaces(namespaces: Option<&[String]>) -> bool {
+    namespaces.is_none_or(|list| {
+        list.len() <= 50 && list.iter().all(|n| !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    })
+}
+
+/// 사건 보고가 주어진 범위 안의 것인지. 범위가 없으면 전부, 런북은 언제나 안.
+fn in_scope(kind: &str, meta: &Value, namespaces: Option<&[String]>) -> bool {
+    let Some(list) = namespaces else { return true };
+    if kind != "incident" {
+        return true;
+    }
+    meta.get("namespace").and_then(Value::as_str).is_some_and(|ns| list.iter().any(|n| n == ns))
 }
 
 /// 사건 조회 한 줄: 재발 판단에 쓰는 것만 남긴다 (몇 번 사건인지, 언제, 무엇이었나, 함께 나온 다른 개체).
@@ -575,8 +612,20 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{compact_incident, db};
+    use crate::{compact_incident, db, in_scope, valid_namespaces};
     use serde_json::json;
+
+    #[test]
+    fn namespace_scope() {
+        let demo = vec!["demo".to_string()];
+        assert!(valid_namespaces(None) && valid_namespaces(Some(&demo)) && valid_namespaces(Some(&[])));
+        assert!(!valid_namespaces(Some(&["Demo".to_string()])) && !valid_namespaces(Some(&["a b".to_string()])) && !valid_namespaces(Some(&[String::new()])));
+        let incident = json!({"namespace": "demo", "incident_id": 3});
+        assert!(in_scope("incident", &incident, None) && in_scope("incident", &incident, Some(&demo)));
+        assert!(!in_scope("incident", &incident, Some(&["shop".to_string()])) && !in_scope("incident", &incident, Some(&[])));
+        assert!(!in_scope("incident", &json!({}), Some(&demo)), "네임스페이스를 모르는 사건은 범위가 있을 때 보이지 않는다");
+        assert!(in_scope("runbook", &json!({}), Some(&[])), "런북은 범위와 무관");
+    }
 
     #[test]
     fn compact_incident_keeps_recurrence_facts() {

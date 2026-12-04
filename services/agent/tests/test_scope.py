@@ -17,7 +17,8 @@ def test_fixed_and_unknown_tools():
     assert check("loki__security_events", {}, DEMO) is None
     assert check("loki__security_events", {}, NOLOGS) is not None
     assert check("anomaly__detect_anomalies", {}, NOLOGS) is not None
-    assert check("runbook__similar_incidents", {"query": "x"}, DEMO) is not None
+    assert check("runbook__similar_incidents", {"query": "x"}, DEMO) is None  # 서버가 namespaces 로 거른다 (Toolbox 가 덮어씀)
+    assert check("runbook__recent_incidents", {}, EMPTY) is not None
     assert check("runbook__search_runbooks", {"query": "x"}, EMPTY) is None
     assert check("kubescope__list_resources", {}, EMPTY) is None  # KubeScope 는 위임 토큰이 거른다
     assert check("newserver__anything", {}, DEMO) is not None
@@ -30,7 +31,8 @@ def test_usable_hides_tools():
     assert usable("k8s__get_events", NOLOGS)
     assert not usable("k8s__get_events", EMPTY)
     assert usable("runbook__search_runbooks", EMPTY)
-    assert not usable("runbook__similar_incidents", DEMO)
+    assert usable("runbook__similar_incidents", DEMO) and usable("runbook__recent_incidents", DEMO) and usable("runbook__get_document", DEMO)
+    assert not usable("runbook__recent_incidents", EMPTY)
 
 
 def test_promql():
@@ -46,6 +48,25 @@ def test_promql():
     for q in bad:
         assert promql_outside(q, ["demo"]) is not None, q
     assert promql_outside('up{namespace="demo"}', []) is not None
+
+
+def test_promql_hubble():
+    # 12-04: 프롬프트가 안내하는 Hubble 조회(source_namespace)가 "namespace= 조건이 없다" 로 거절됐다
+    ok = ['sum by (source_workload, destination_namespace) (increase(hubble_drop_total{source_namespace="demo"}[6h]))',
+          'sum by (port) (increase(hubble_port_distribution_total{destination_namespace="demo"}[15m]))',
+          'increase(hubble_drop_total{source_namespace="demo", destination_namespace="demo"}[1h])',
+          'sum by (destination, port, verdict) (increase(hubble_flows_to_world_total{source="demo"}[6h]))']
+    for q in ok:
+        assert promql_outside(q, ["demo"]) is None, q
+    bad = ['hubble_drop_total{namespace="demo"}',  # Hubble 파드의 라벨: 흐름을 고르지 못한다
+           'hubble_drop_total{source_namespace="kube-system"}', 'hubble_drop_total{source_namespace=~".*"}',
+           'hubble_drop_total{source_namespace="demo", destination_namespace="kube-system"}',
+           'hubble_drop_total{destination_namespace!="demo", source_namespace="demo"}',
+           'hubble_flows_to_world_total{source=~".*", namespace="demo"}', 'hubble_flows_to_world_total{source="kube-system"}',
+           'up{source="demo"}', 'hubble_drop_total']
+    for q in bad:
+        assert promql_outside(q, ["demo"]) is not None, q
+    assert promql_outside('hubble_drop_total{source_namespace="demo", destination_namespace="kube-system"}', ["demo", "kube-system"]) is None
 
 
 def test_toolbox_blocks_before_calling(monkeypatch):

@@ -49,8 +49,8 @@ class Settings(BaseSettings):
     job_retention_days: int = 7  # 끝난 작업 행을 지우기까지. 0 이면 지우지 않는다
     repeat_alert_minutes: int = 20  # 같은 알림·같은 대상을 이 시간 안에 조사했으면 다시 조사하지 않고 앞의 결과를 알려 준다 (0 이면 끔)
     # 질문 모드(단순 조회): 짧은 답, 작은 상한. 모델과 effort 는 스레드의 첫 턴에 정해 끝까지 쓴다 (바꾸면 그 스레드의 대화 캐시가 깨진다)
-    answer_max_llm_calls: int = 4
-    answer_max_tool_calls: int = 5
+    answer_max_llm_calls: int = 6
+    answer_max_tool_calls: int = 8  # 12-04: 5 는 "최근 6시간 흐름 검토" 같은 질문에서 조회 두세 가지를 다시 하다 끊겼다
 
     # MCP 서버: 이름=URL, 토큰은 MCP_TOKEN_<이름 대문자>
     mcp_servers: str = (

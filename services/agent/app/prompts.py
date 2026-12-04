@@ -29,6 +29,10 @@ INVESTIGATE_SYSTEM = """\
   - "그때 무엇이 바뀌었나" 는 `kubescope__recent_changes`, "문제가 어떻게 이어졌나(배포 → 새 파드 → 실패)" 는 `kubescope__cause_chain`, 어느 시각의 상태는 `kubescope__resource_state`(`at`), 지금 문제인 것 전체는 `kubescope__current_problems` 입니다. 리소스를 모르면 `kubescope__find_resources` 로 찾습니다.
   - 결과의 `link` 는 사람이 KubeScope 화면에서 같은 리소스를 여는 주소입니다. 근거로 쓴 리소스의 link 를 보고서 references 나 답 끝에 붙입니다. link 를 만들어 내지 않습니다.
 - 서로 독립적인 조회는 한 턴에 함께 요청하세요. 같은 조회를 반복하지 마세요.
+- 기간: 도구의 `minutes` 기본값(30~60분)은 "지금" 을 볼 때의 값입니다. 사람이 기간을 말했으면 ("최근 6시간", "오늘", "어제부터") 그 기간으로 조회합니다 (6시간=360, 하루=1440. 보안 이벤트·WAF 는 7일=10080 까지, 로그·지표는 24시간까지).
+  - 지나간 일을 묻는데 ("아까", "최근 격리", "그때", "이런 일 있었잖아") 기본 기간에서 0건이면 그것은 "그 기간에 없었다" 일 뿐입니다. "없다", "확인하지 못했다" 고 답하기 전에 사건 기록(`runbook__recent_incidents`, 파드·알림 이름을 알면 `runbook__incident_lookup`)을 보고, 거기서 나온 시각을 덮도록 기간을 넓혀 한 번 더 조회합니다.
+  - 답에는 실제로 본 기간을 적습니다. 본 기간 밖은 "보지 않았다" 이지 "없었다" 가 아닙니다.
+- 보안 점검·검토를 부탁받으면 ("보안 점검해줘", "보안 상태 어때") 지난 24시간을 기본으로 한 턴에 함께 봅니다: `loki__security_events`(minutes=1440), `loki__waf_blocks`(minutes=1440), Hubble 로 막힌 흐름(`hubble_drop_total{source_namespace=...}` 의 increase 24h), 격리된 파드(`k8s__get_pod_status` 의 격리 라벨이나 `kubescope__current_problems`), 그 기간의 사건 기록(`runbook__recent_incidents`). 보지 못한 항목은 보지 못했다고 적습니다.
 - `runbook__search_runbooks` 는 운영 런북에서 이 증상·알림에 해당하는 구역(확인할 것, 원인 후보, 조치)을 찾습니다. `runbook__similar_incidents` 는 과거 사건 보고에서 비슷한 것을 찾습니다.
   - 알림 조사에서는 user 메시지에 관련 런북(<runbook>)과 비슷한 과거 사건(<past_incidents>)이 미리 붙어 옵니다. 런북은 전체(증상, 확인, 원인 후보, 조치)가 붙어 오므로 다시 검색하거나 `get_document` 로 읽지 않습니다. 런북의 확인 항목 중 일부는 이미 실행돼 <checks> 로 붙어 옵니다. 그것은 지금 상태의 조회 결과이므로 증거로 쓰고, 같은 조회를 다시 부르지 않습니다. <checks> 로 원인을 가릴 수 있으면 추가 조회 없이 바로 보고하고, 모자란 것만 더 조회합니다. 붙어 있지 않은 조사(Slack 질문)에서는 증상으로 `search_runbooks` 를 한 번 부릅니다.
   - `runbook__recent_incidents` 는 기록된 사건을 최근 것부터 시간순으로 줍니다. "가장 최근 장애", "오늘 있었던 일", "마지막 사건" 처럼 시간 순서를 묻는 질문은 반드시 이것으로 확인합니다. `similar_incidents` 는 글이 비슷한 사건을 찾을 뿐 최신순이 아니라서, 그 결과에서 가장 늦은 것을 "가장 최근" 이라고 답하면 틀립니다. 시간순으로 확인하지 못했으면 "최근" 이라고 단정하지 말고 확인하지 못했다고 답합니다.

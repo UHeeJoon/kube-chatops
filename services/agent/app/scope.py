@@ -45,8 +45,13 @@ BY_ARG = {
     "loki__search_logs": "logs",
     "loki__error_summary": "logs",
 }
-# 범위와 관계없는 것: 일반 런북 문서. 지난 사건(similar_incidents)은 다른 네임스페이스의 사건이 섞이므로 막는다.
+# 범위와 관계없는 것: 일반 런북 문서.
 FREE = {"runbook__search_runbooks"}
+# 지난 사건 기록. 다른 네임스페이스의 사건이 섞이지 않게 Toolbox 가 인자 namespaces 를 묻는 사람의 범위로 덮어쓴다 (모델이 무엇을 넣든).
+# 12-04 까지는 통째로 막았는데, 프롬프트는 "지난 일은 사건 기록으로 답하라" 고 해서 KubeScope 질문에서 "사건 기록 도구가 없다" 는 답이 나왔다.
+INCIDENT = {"runbook__similar_incidents", "runbook__recent_incidents", "runbook__incident_lookup", "runbook__get_document"}
+# Hubble 지표는 namespace 라벨이 Hubble 파드의 것이다. 흐름의 네임스페이스는 이 라벨들에 있다 (프롬프트가 안내하는 조회도 이 모양).
+NS_LABELS = ("namespace", "source_namespace", "destination_namespace")
 
 
 def usable(name: str, scope: AgentScope) -> bool:
@@ -54,6 +59,8 @@ def usable(name: str, scope: AgentScope) -> bool:
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
         return True
+    if name in INCIDENT:
+        return bool(scope.namespaces)
     if name in FIXED:
         kind, ns = FIXED[name]
         return ns in getattr(scope, kind)
@@ -71,6 +78,8 @@ def check(name: str, args: dict[str, Any], scope: AgentScope) -> str | None:
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
         return None
+    if name in INCIDENT:
+        return None if scope.namespaces else "묻는 사람은 사건 기록을 볼 수 있는 네임스페이스가 없습니다."
     if name in FIXED:
         kind, ns = FIXED[name]
         return None if ns in getattr(scope, kind) else _deny(ns, kind)
@@ -104,7 +113,10 @@ def _deny(ns: str, kind: str) -> str:
 _KEYWORDS = {"by", "without", "on", "ignoring", "group_left", "group_right", "bool", "offset", "and", "or", "unless", "inf", "nan", "atan2", "start", "end"}
 _GROUPING = {"by", "without", "on", "ignoring", "group_left", "group_right"}
 _TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`|\[[^\]]*\]|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[A-Za-z]*|[A-Za-z_:][A-Za-z0-9_:.]*|\{|\}|\(|\)|,|=~|!~|!=|==|=|[^\s]')
-_NS_EXACT = re.compile(r'(?:^|[{,])\s*namespace\s*=\s*"([^"]*)"\s*(?=,|\})')
+_NS_EXACT = re.compile(r'(?:^|[{,])\s*(?:source_|destination_)?namespace\s*=\s*"([^"]*)"\s*(?=,|\})')
+_FLOW_EXACT = re.compile(r'(?:^|[{,])\s*(?:source_|destination_)namespace\s*=\s*"([^"]*)"\s*(?=,|\})')
+# hubble_flows_to_world_total 은 출발 네임스페이스가 source 라벨에 있다
+_SOURCE_EXACT = re.compile(r'(?:^|[{,])\s*source\s*=\s*"([^"]*)"\s*(?=,|\})')
 
 
 def promql_outside(query: str, allowed: list[str]) -> str | None:
@@ -124,10 +136,22 @@ def promql_outside(query: str, allowed: list[str]) -> str | None:
                 j += 1
             block = "".join(tokens[i : j + 1])
             found = _NS_EXACT.findall(block)
-            if len(found) != 1 or re.search(r"namespace\s*(=~|!~|!=)", block):
-                return 'PromQL 의 모든 선택자에 namespace="<볼 수 있는 곳>" 조건이 정확히 하나 있어야 합니다 (정규식·부정은 안 됨). 볼 수 있는 곳: ' + _list(allowed)
-            if found[0] not in allowed:
-                return _deny(found[0], "metrics")
+            metric = tokens[i - 1] if i > 0 else ""
+            hubble = metric.startswith("hubble_")
+            to_world = metric.startswith("hubble_flows_to_world")
+            if to_world:
+                found += _SOURCE_EXACT.findall(block)
+            # 흐름 지표는 출발·도착 둘 다 적을 수 있다 (demo → kube-system). 적은 것은 모두 볼 수 있는 곳이어야 한다.
+            if not found or re.search(r"namespace\s*(=~|!~|!=)", block) or (to_world and re.search(r"(?:^|[{,])\s*source\s*(=~|!~|!=)", block)):
+                return ('PromQL 의 모든 선택자에 namespace="<볼 수 있는 곳>" 조건이 있어야 합니다 (Hubble 지표는 source_namespace 또는 destination_namespace, '
+                        '정규식·부정은 안 됨). 볼 수 있는 곳: ' + _list(allowed))
+            # Hubble 지표의 namespace 라벨은 Hubble 파드의 것이다. 그것만으로는 흐름을 고르지 못해 모든 네임스페이스의 흐름이 보인다.
+            if hubble and not (_FLOW_EXACT.search(block) or (to_world and _SOURCE_EXACT.search(block))):
+                return ('Hubble 지표는 source_namespace="<볼 수 있는 곳>" 또는 destination_namespace 로 조회하세요 '
+                        '(hubble_flows_to_world_total 은 source). namespace 라벨은 Hubble 파드의 것입니다. 볼 수 있는 곳: ' + _list(allowed))
+            outside = [v for v in found if v not in allowed]
+            if outside:
+                return _deny(outside[0], "metrics")
             selectors += 1
             i = j + 1
             continue

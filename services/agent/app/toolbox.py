@@ -22,7 +22,7 @@ from prometheus_client import Counter, Histogram
 
 from .config import settings
 from .safety import guard_tool_text
-from .scope import Delegation, check, usable
+from .scope import INCIDENT, Delegation, check, usable
 
 TOOL_CALLS = Counter("agent_tool_calls_total", "에이전트가 부른 MCP 도구 수", ["server", "tool", "status"])
 MCP_UNAVAILABLE = Counter("agent_mcp_unavailable_total", "연결하지 못해 요청에서 뺀 MCP 서버 수", ["server"])
@@ -82,6 +82,8 @@ class Toolbox:
                 TOOL_CALLS.labels(server, tool, "denied").inc()
                 log.info("범위 밖 도구 호출을 막음: %s", full_name)
                 return f"<tool_output>\n{reason}\n</tool_output>", True
+            if full_name in INCIDENT:  # 사건 기록은 묻는 사람이 볼 수 있는 네임스페이스의 것만 (서버가 거른다)
+                args = {**args, "namespaces": list(self.delegation.scope.namespaces)}
         client = self._clients.get(server)
         if client is None:
             return f"알 수 없는 도구: {full_name}", True

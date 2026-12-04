@@ -19,7 +19,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp_common import ToolInputError, check_namespace, instrumented, serve, to_json
 
 LOKI_URL = os.environ.get("LOKI_URL", "http://loki.monitoring.svc:3100")
-MAX_RANGE_MINUTES = int(os.environ.get("MCP_MAX_RANGE_MINUTES", "120"))
+# 12-04: 120분이던 한도 때문에 "최근 6시간", "아까 그 격리" 를 볼 수 없었다. 줄 수 한도(MAX_LINES, SECURITY_SCAN_LINES)가 따로 있어 기간을 늘려도 양은 같다.
+MAX_RANGE_MINUTES = int(os.environ.get("MCP_MAX_RANGE_MINUTES", "1440"))  # 로그: 24시간
+SECURITY_MAX_RANGE_MINUTES = int(os.environ.get("MCP_SECURITY_MAX_RANGE_MINUTES", "10080"))  # 보안 이벤트·WAF: 7일 (Loki 보존 기간, 양이 적다)
 MAX_LINES = int(os.environ.get("MCP_MAX_LINES", "100"))
 MAX_LINE_CHARS = 600
 SECURITY_NAMESPACE = "demo"
@@ -54,9 +56,9 @@ def _selector(namespace: str, service: str | None) -> str:
     return "{" + ", ".join(labels) + "}"
 
 
-def _window(minutes: int) -> tuple[int, int]:
-    if not 1 <= minutes <= MAX_RANGE_MINUTES:
-        raise ToolInputError(f"minutes 는 1~{MAX_RANGE_MINUTES} 사이여야 합니다")
+def _window(minutes: int, most: int = MAX_RANGE_MINUTES) -> tuple[int, int]:
+    if not 1 <= minutes <= most:
+        raise ToolInputError(f"minutes 는 1~{most} 사이여야 합니다")
     end = time.time_ns()
     return end - minutes * 60 * 10**9, end
 
@@ -126,7 +128,7 @@ async def search_logs(
     - service: Deployment 이름 (예: demo-app). 그 Deployment 의 파드 로그만 본다
     - contains: 이 문자열이 들어간 줄만 (대소문자 구분)
     - errors_only: 오류로 보이는 줄만 (level error/critical, exception, traceback)
-    - minutes: 최근 몇 분 (최대 120), limit: 최대 줄 수 (최대 100)
+    - minutes: 최근 몇 분 (최대 1440 = 24시간), limit: 최대 줄 수 (최대 100)
     ts 는 epoch 밀리초다.
     """
     if not 1 <= limit <= MAX_LINES:
@@ -181,7 +183,7 @@ async def security_events(minutes: int = 60, pod: str | None = None, limit: int 
     dropper-block=임시 경로·웹 루트의 파일 실행, privesc-block=su·sudo 등 실행 또는 setuid 비트 설정.
     target=실행·쓰기·권한 변경하려던 파일, hook=커널 함수. action: SIGKILL=프로세스 종료, OVERRIDE=그 호출만 실패(EPERM), POST=기록만.
     - pod: 이 파드만 (생략하면 demo 전체)
-    - minutes: 최근 몇 분 (최대 120), limit: 돌려줄 최근 이벤트 수 (최대 50)
+    - minutes: 최근 몇 분 (최대 10080 = 7일. 지난 일을 물으면 그 시각까지 덮게 넓힌다: 6시간=360, 하루=1440), limit: 돌려줄 최근 이벤트 수 (최대 50)
     결과: 파드별 요약(시도 횟수, 처음·마지막 시각, 시도한 실행 파일, 조치) + 최근 시도. 시각은 UTC.
     action: SIGKILL=차단함, POST=기록만 (demo 밖이거나 차단 정책이 없는 파드).
     """
@@ -192,7 +194,7 @@ async def security_events(minutes: int = 60, pod: str | None = None, limit: int 
     query = f'{TETRAGON_SELECTOR} |= "process_kprobe" |= {_quote(f'"namespace":"{SECURITY_NAMESPACE}"')}'
     if pod:
         query += f" |= {_quote(f'"name":"{pod}"')}"
-    start, end = _window(minutes)
+    start, end = _window(minutes, SECURITY_MAX_RANGE_MINUTES)
     data = await _get("query_range", {"query": query, "start": start, "end": end, "limit": SECURITY_SCAN_LINES, "direction": "backward"})
     # 같은 실행 시도 하나에 정책 둘(클러스터 전체 기록용 webshell-audit, demo 차단용 webshell-block)이 각각 이벤트를 낸다 → 하나로 합친다
     attempts: dict[tuple, dict] = {}
@@ -249,11 +251,11 @@ async def waf_blocks(minutes: int = 60, limit: int = 10) -> str:
     client_ip 는 실제 접속자 IP 다 (Cloudflare 가 넣는 CF-Connecting-IP. load-gen 같은 클러스터 안 요청은 사설 IP).
     count = 규칙에 걸려 403 으로 막힌 수, rate_limited = 요청 수 제한(10초 100건)에 걸려 429 로 거절된 수.
     rules 는 걸린 CRS 규칙(id: 설명, 횟수). 942xxx=SQLi, 930xxx=경로 조작, 932xxx=명령 주입, 941xxx=XSS, 913xxx=스캐너, 944xxx=Java(Log4Shell 등), 933xxx=PHP.
-    - minutes: 최근 몇 분 (최대 120), limit: 돌려줄 IP 수 (최대 30)
+    - minutes: 최근 몇 분 (최대 10080 = 7일), limit: 돌려줄 IP 수 (최대 30)
     """
     if not 1 <= limit <= 30:
         raise ToolInputError("limit 는 1~30 사이여야 합니다")
-    start, end = _window(minutes)
+    start, end = _window(minutes, SECURITY_MAX_RANGE_MINUTES)
     # Coraza 감사 로그: 막은 요청 하나 = JSON 한 줄 (실제 IP, 요청, 걸린 규칙 전부). Caddyfile 의 SecAuditLog 설정
     data = await _get("query_range", {"query": f'{WAF_SELECTOR} |= "\\"transaction\\""', "start": start, "end": end,
                                       "limit": SECURITY_SCAN_LINES, "direction": "backward"})
