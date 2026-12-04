@@ -50,12 +50,13 @@ k8s__get_pod_status {"namespace": "demo"}
 
 - 격리를 풀려고 라벨을 손으로 되돌리지 않는다. 격리하는 순간 Deployment 가 대신할 새 파드를 이미 띄웠기 때문에, 라벨을 되돌리면 ReplicaSet 의 파드가 하나 넘쳐 컨트롤러가 아무 파드나 하나 지운다 (멀쩡한 새 파드일 수 있다).
 - 서비스는 새 파드가 이미 맡고 있으므로 해제할 것이 없다. 오탐임을 확인했으면 격리된 파드를 [격리 파드 삭제] 로 지우면 끝이다.
-- 같은 오탐이 되풀이되면 원인이 된 Tetragon 정책(`demo/security/runtime-policies.yaml`)이나 알림 규칙을 고친다. 고치기 전까지는 자동 격리가 계속되고, 격리 상한(3개)에 걸리면 자동 격리가 멈춘다.
+- 같은 오탐이 되풀이되면 원인이 된 Tetragon 정책(배포 저장소 `demo/security/tracingpolicy.yaml` 의 `webshell-block`, `demo/security/runtime-policies.yaml` 의 나머지 셋)이나 알림 규칙을 고친다. 고치기 전까지는 자동 격리가 계속되고, 격리 상한(3개)에 걸리면 자동 격리가 멈춘다.
 - 꼭 그 파드를 다시 서비스에 넣어야 한다면: 먼저 Deployment 의 replicas 를 1 줄인 뒤 원래 라벨(어노테이션 `security.kube-chatops/original-labels`)을 되돌리고 replicas 를 원래대로 한다. 격리 정책 때문에 조치 계정(n8n)은 이것을 할 수 없고 사람이 한다.
 
 ## 사람이 디버깅할 때 (오탐 격리 피하기)
 
 - demo 의 파드에서 `/tmp`, `/dev/shm`, `/var/tmp`, `/run`, 웹 루트(`/var/www`)에 있는 파일을 실행하면 `dropper-block` 이 한 번만 걸려도 그 파드가 격리된다. `kubectl exec` 로 도구를 복사해 실행해도 똑같이 걸린다 (정책은 누가 실행했는지 구분하지 않는다. 구분하면 그 길이 우회로가 된다).
 - 도구가 필요하면 파일을 복사하지 말고 임시 컨테이너를 붙인다: `kubectl -n demo debug -it <pod> --image=<digest 로 고정한 이미지> --target=<컨테이너>`. 이미지 안의 `/bin`, `/usr/bin` 에 있는 프로그램은 이 정책에 걸리지 않는다.
+- 다만 파드 라벨이 `kube-chatops.io/runtime-guard: enforce` 인 워크로드(지금 demo-app, load-gen, waf)에서는 경로와 상관없이 내려받기·정찰·원격 접속 도구(`curl`, `wget`, `nc`, `nmap`, `ssh` 등)와 패키지 설치(`apt`, `apk`, `pip`, `npm` 등) 실행이 종료된다 (클러스터 정책 `runtime-guard-recon-block`, `runtime-guard-pkg-block`, 알림 `RuntimeGuardBlocked`). 이 정책은 그 프로세스만 종료하고 파드를 격리하지 않는다. 셸은 막지 않는다. 대상을 파드 라벨로 고르므로 임시 컨테이너에서 실행해도 같은 파드의 실행으로 걸릴 수 있다.
 - 그래도 격리됐다면 위의 "오탐일 때" 절차를 따른다 (라벨을 되돌리지 않는다).
 
