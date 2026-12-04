@@ -57,6 +57,6 @@ k8s__get_pod_status {"namespace": "demo"}
 
 - demo 의 파드에서 `/tmp`, `/dev/shm`, `/var/tmp`, `/run`, 웹 루트(`/var/www`)에 있는 파일을 실행하면 `dropper-block` 이 한 번만 걸려도 그 파드가 격리된다. `kubectl exec` 로 도구를 복사해 실행해도 똑같이 걸린다 (정책은 누가 실행했는지 구분하지 않는다. 구분하면 그 길이 우회로가 된다).
 - 도구가 필요하면 파일을 복사하지 말고 임시 컨테이너를 붙인다: `kubectl -n demo debug -it <pod> --image=<digest 로 고정한 이미지> --target=<컨테이너>`. 이미지 안의 `/bin`, `/usr/bin` 에 있는 프로그램은 이 정책에 걸리지 않는다.
-- 다만 파드 라벨이 `kube-chatops.io/runtime-guard: enforce` 인 워크로드(지금 demo-app, load-gen, waf)에서는 경로와 상관없이 내려받기·정찰·원격 접속 도구(`curl`, `wget`, `nc`, `nmap`, `ssh` 등)와 패키지 설치(`apt`, `apk`, `pip`, `npm` 등) 실행이 종료된다 (클러스터 정책 `runtime-guard-recon-block`, `runtime-guard-pkg-block`, 알림 `RuntimeGuardBlocked`). 이 정책은 그 프로세스만 종료하고 파드를 격리하지 않는다. 셸은 막지 않는다. 대상을 파드 라벨로 고르므로 임시 컨테이너에서 실행해도 같은 파드의 실행으로 걸릴 수 있다.
+- 다만 파드 라벨이 `kube-chatops.io/runtime-guard: enforce` 인 워크로드(지금 demo-app, load-gen, waf)에서는 경로와 상관없이 내려받기·정찰·원격 접속 도구(`curl`, `wget`, `nc`, `nmap`, `ssh` 등)와 패키지 설치(`apt`, `apk`, `pip`, `npm` 등) 실행이 종료된다 (클러스터 정책 `runtime-guard-recon-block`, `runtime-guard-pkg-block`, 알림 `RuntimeGuardBlocked`). 이 정책은 그 프로세스만 종료하고 파드를 격리하지 않는다. 셸은 막지 않는다. 대상을 파드 라벨로 고르므로 임시 컨테이너에서 실행해도 같은 파드의 실행으로 걸릴 수 있다. 이 알림의 확인과 판단은 `runtime-guard-blocked.md` 에 있다.
 - 그래도 격리됐다면 위의 "오탐일 때" 절차를 따른다 (라벨을 되돌리지 않는다).
 

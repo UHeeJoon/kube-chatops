@@ -661,7 +661,8 @@ mod tests {
         let owners = super::alert_owners(&files);
         for (alert, file) in [("DemoHighLatency", "high-latency.md"), ("DemoHighErrorRate", "high-error-rate.md"), ("DemoMemoryNearLimit", "memory-leak-oom.md"),
                               ("DemoMemoryLeakSuspected", "memory-leak-oom.md"), ("DemoSinglePodAnomaly", "anomaly-findings.md"), ("DemoAnomalyUnexplained", "anomaly-findings.md"),
-                              ("AnomalyBaselineDrift", "anomaly-findings.md"), ("AnomalyMonitorStale", "anomaly-monitor.md"), ("DemoWafAttackBlocked", "waf-attack.md")] {
+                              ("AnomalyBaselineDrift", "anomaly-findings.md"), ("AnomalyMonitorStale", "anomaly-monitor.md"), ("DemoWafAttackBlocked", "waf-attack.md"),
+                              ("RuntimeGuardBlocked", "runtime-guard-blocked.md"), ("DemoCompromiseBlocked", "runtime-compromise.md")] {
             assert_eq!(owners.get(alert).map(String::as_str), Some(format!("runbooks/{file}").as_str()), "{alert}");
         }
     }
