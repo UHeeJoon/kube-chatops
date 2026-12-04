@@ -65,6 +65,16 @@ flowchart LR
 
 워크플로에는 저장소 이름과 GitHub 토큰이 없습니다. 커밋과 PR 은 `chat-gateway` 의 저장소 연결(`/repos/<연결>/github/...`, 연결 이름 `model`·`workloads`·`policy`)을 거치고, 어느 저장소의 어느 파일을 바로 커밋 또는 PR 로 고칠 수 있는지는 배포 쪽 연결 목록이 정합니다. 인증은 GitHub App(권장) 또는 토큰 하나입니다.
 
+GitHub App 은 `services/chat-gateway/tools/github_app_setup.py` 로 만듭니다 (운영자 PC 에서 한 번, 표준 라이브러리만 씀). 브라우저에서 앱 이름만 확인하면 권한(Contents·Pull requests 쓰기, Metadata 읽기, 웹훅 꺼짐, 비공개)이 정해진 앱이 만들어지고, 앱 ID 와 개인 키는 화면에 찍히지 않고 고른 곳으로 들어갑니다.
+
+```sh
+python3 services/chat-gateway/tools/github_app_setup.py --store kubectl --namespace aiops    # Secret chat-gateway-github-app
+python3 services/chat-gateway/tools/github_app_setup.py --store vault --vault-path secret/kube-chatops/mlops
+python3 services/chat-gateway/tools/github_app_setup.py --store files --out ./github-app     # 파일로 받아 직접 옮김
+```
+
+끝나면 앱 설치 화면이 열립니다. 연결 목록에 있는 저장소만 골라 설치하고 `chat-gateway` 를 다시 띄우면 로그의 `auth` 가 `app` 으로 바뀝니다. 이 일을 `chat-gateway` 가 직접 하지 않는 것은 일부러입니다: 게이트웨이는 클러스터 API 권한도 바깥에서 들어오는 길도 없는 채로 둡니다.
+
 워크플로를 고칠 때는 `n8n/build_workflows.py` 를 고치고 `python3 n8n/build_workflows.py` 로 JSON 을 다시 만듭니다. CI 가 생성 결과와 커밋된 JSON 이 같은지, `node n8n/test_workflows.js n8n/workflows` 가 통과하는지 봅니다.
 
 ## 런타임 보호와 정책 제안
