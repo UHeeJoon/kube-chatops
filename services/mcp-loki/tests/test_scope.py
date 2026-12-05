@@ -62,13 +62,17 @@ def test_runtime_judgements_keeps_demo_only(monkeypatch):
             {"step": "flagged", "namespace": "demo", "pod": "attack-lab-python-1", "workload": "attack-lab-python", "entry": "rce", "level": "critical",
              "score": 1.0, "flaggedAt": "2026-12-05T14:38:35Z", "id": "s1", "reasons": [{"code": "signal", "score": 0.5, "text": "kill", "match": "kill"}],
              "commands": ["sleep 300 & kill -9 $p"], "securityTest": True},
+            {"step": "updated", "updatedAt": "2026-12-05T14:40:00Z", "namespace": "demo", "pod": "attack-lab-python-1", "workload": "attack-lab-python", "entry": "rce",
+             "level": "critical", "score": 1.0, "flaggedAt": "2026-12-05T14:38:35Z", "id": "s1",
+             "reasons": [{"code": "signal", "score": 0.5, "text": "kill", "match": "kill"}, {"code": "history", "score": 0.5, "text": "기록", "match": "history -c"}],
+             "commands": ["sleep 300 & kill -9 $p", "history -c"], "securityTest": True},
             {"step": "flagged", "namespace": "kube-system", "pod": "x", "level": "critical", "score": 1.0, "flaggedAt": "2026-12-05T14:39:00Z"},
         ]
         return {"result": [{"stream": {}, "values": [["1", json.dumps(r)] for r in rows]}]}
 
     monkeypatch.setattr(main, "_get", fake_get)
     out = json.loads(asyncio.run(main.runtime_judgements(minutes=60)))
-    assert out["total"] == 1 and out["recent"][0]["pod"] == "attack-lab-python-1" and out["by_pod"][0]["codes"] == ["signal"]
+    assert out["total"] == 1 and out["recent"][0]["pod"] == "attack-lab-python-1" and out["by_pod"][0]["codes"] == ["history", "signal"] and len(out["recent"][0]["commands"]) == 2
     assert seen["query"].startswith(main.JUDGE_SELECTOR) and '"namespace\\": \\"demo\\"' in seen["query"]
     seen.clear()
     asyncio.run(main.runtime_judgements(pod='x" |= "y'))  # 입력 오류는 도구 결과 글로 돌아간다 (instrumented)

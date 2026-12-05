@@ -120,3 +120,15 @@ def test_marked_normal_is_not_scored(tmp_path):
     j.add(ev("exec", "2026-12-05T10:00:01Z", "/usr/bin/pg_dump", "app", exec_id="a2", parent_id="a"))
     assert j.sessions["a"].score() == 0
     assert kill(Judge(normal=normal), "2027-01-02T10:00:00Z", "b") is not None  # 기한 지남
+
+
+def test_updates_after_flag():
+    """심각으로 오른 뒤의 명령도 남긴다: 단계는 그대로라 flagged 는 다시 안 나오고, pending_updates 가 한 번 돌려준다."""
+    j = Judge()
+    s = j.add(ev("exec", "2026-12-05T10:00:00Z", "/bin/sh", '-c "env; id"', parent="/usr/local/bin/python3", exec_id="r0", parent_id="web"))
+    assert s is not None and s.level == "critical" and j.pending_updates() == []  # 원격 실행 + 비밀 읽기
+    assert j.add(ev("exec", "2026-12-05T10:00:01Z", "/bin/sh", '-c "unset HISTFILE"', parent="/usr/local/bin/python3", exec_id="r1", parent_id="web")) is None
+    assert j.add(ev("exec", "2026-12-05T10:00:02Z", "/bin/sh", '-c "sleep 300 & p=$!; kill -9 $p"', parent="/usr/local/bin/python3", exec_id="r2", parent_id="web")) is None
+    up = j.pending_updates()
+    assert len(up) == 1 and "signal" in {r["code"] for r in up[0].reasons()} and len(up[0].commands) == 3
+    assert j.pending_updates() == []

@@ -158,6 +158,7 @@ class Session:
     commands: list[str] = field(default_factory=list)
     level: str = ""
     flagged_at: str = ""
+    logged: int = 0  # 마지막으로 로그에 남길 때의 신호·명령 수 (pending_update 참고)
 
     def score(self, *, novelty: bool = True) -> float:
         total = min(0.05 * len(self.discovery), 0.2) + sum(s.score for s in self.signals.values())
@@ -176,6 +177,9 @@ class Session:
         if self.discovery:
             rows.append({"code": "discovery", "score": min(0.05 * len(self.discovery), 0.2), "text": "둘러보기", "match": ", ".join(sorted(self.discovery))})
         return sorted(rows, key=lambda r: -r["score"])
+
+    def size(self) -> int:
+        return len(self.signals) + len(self.novel) + len(self.discovery) + len(self.commands)
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "namespace": self.namespace, "workload": self.workload, "pod": self.pod, "entry": self.entry, "started": self.started,
@@ -288,9 +292,19 @@ class Judge:
         score = s.score()
         level = CRITICAL_NAME if score >= CRITICAL else ANOMALOUS_NAME if score >= ANOMALOUS else ""
         if level and level != s.level and (s.level != CRITICAL_NAME):
-            s.level, s.flagged_at = level, e.time
+            s.level, s.flagged_at, s.logged = level, e.time, s.size()
             return s
         return None
+
+    def pending_updates(self) -> list[Session]:
+        """판단이 오른 뒤 신호나 명령이 더 쌓인 세션 (단계는 그대로). 로그에 updated 로 남겨 화면이 그 뒤의 행동도 보게 한다.
+        부를 때마다 표시를 지우므로 차례(1분)마다 세션 하나에 한 줄을 넘지 않는다."""
+        out = []
+        for s in self.sessions.values():
+            if s.level and s.size() != s.logged:
+                s.logged = s.size()
+                out.append(s)
+        return out
 
     def expire(self, now: datetime) -> None:
         cut = (now - self.keep).strftime("%Y-%m-%dT%H:%M:%S")
@@ -430,6 +444,8 @@ def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: f
                     if s is not None:
                         stats["runtime_judge_flagged_total"] = stats.get("runtime_judge_flagged_total", 0) + 1
                         log(step="flagged", **s.to_dict())
+                for s in j.pending_updates():
+                    log(step="updated", updatedAt=s.last, **s.to_dict())
                 j.expire(now)
                 stats["runtime_judge_events_total"] = stats.get("runtime_judge_events_total", 0) + len(fresh)
                 stats["last_success"] = time.time()
