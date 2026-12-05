@@ -35,6 +35,7 @@ DEFAULT_NAMESPACE = "demo"
 FIXED = {
     "loki__security_events": ("logs", "demo"),
     "loki__waf_blocks": ("logs", "demo"),
+    "loki__runtime_judgements": ("logs", "demo"),
     "anomaly__detect_anomalies": ("metrics", "demo"),
 }
 BY_ARG = {

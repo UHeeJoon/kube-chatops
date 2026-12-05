@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from policylearn.events import parse_line
-from policylearn.judge import Judge, _metrics_text, build_baseline, command_signals, entry_of
+from policylearn.judge import Judge, Normal, _metrics_text, build_baseline, command_signals, entry_of, load_normal
 
 AUDIT = {"kube-chatops.io/runtime-guard": "audit"}
 LAB = {**AUDIT, "kube-chatops/purpose": "security-test"}
@@ -100,3 +100,23 @@ def test_baseline_skips_flagged_sessions():
         rows.append(ev("exec", t, "/usr/bin/curl", "x", parent="/bin/sh", exec_id=f"c{d}", parent_id=f"r{d}"))
     base = build_baseline(rows)
     assert base[("demo", "web")] == {"pg_isready"}
+
+
+def test_marked_normal_is_not_scored(tmp_path):
+    """운영자가 정상으로 표시한 행동(normal.yaml)은 점수에 넣지 않는다. 기한이 지나면 다시 센다."""
+    f = tmp_path / "normal.yaml"
+    f.write_text('{"items": [{"namespace": "demo", "workload": "web", "code": "signal", "note": "배포 스크립트가 워커를 다시 띄움", "until": "2026-12-31"},'
+                 ' {"namespace": "demo", "workload": "*", "code": "novel", "match": "pg_dump"}, {"workload": "빠진 것"}]}')
+    normal = load_normal(str(f))
+    assert normal == [Normal("demo", "web", "signal", "", "2026-12-31"), Normal("demo", "*", "novel", "pg_dump", "")]
+    assert load_normal(str(tmp_path / "없음.yaml")) == []
+
+    def kill(j, t, sid):
+        j.add(ev("exec", t, "/bin/bash", "", parent="/proc/self/fd/7", exec_id=sid))
+        return j.add(ev("kprobe", t, "/bin/bash", "", exec_id=sid, policy="runtime-guard-signal-audit", kargs=[{"int_arg": 7}, {"int_arg": 15}]))
+
+    j = Judge(baseline={("demo", "web"): {"bash"}}, normal=normal)
+    assert kill(j, "2026-12-05T10:00:00Z", "a") is None
+    j.add(ev("exec", "2026-12-05T10:00:01Z", "/usr/bin/pg_dump", "app", exec_id="a2", parent_id="a"))
+    assert j.sessions["a"].score() == 0
+    assert kill(Judge(normal=normal), "2027-01-02T10:00:00Z", "b") is not None  # 기한 지남

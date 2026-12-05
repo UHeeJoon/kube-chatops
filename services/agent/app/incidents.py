@@ -89,6 +89,7 @@ SEVERITY_RANK = {"critical": 3, "warning": 2, "ok": 1}
 TIMELINE_TOOLS = (
     ("blocked_requests", "loki__waf_blocks", {"minutes": TIMELINE_MINUTES, "limit": 10}),
     ("kernel_events", "loki__security_events", {"minutes": TIMELINE_MINUTES, "limit": 30}),
+    ("runtime_judgements", "loki__runtime_judgements", {"minutes": TIMELINE_MINUTES, "limit": 10}),
 )
 
 
@@ -339,6 +340,9 @@ def search_document(incident_id: int, report_no: int, alertname: str | None, nam
     # 값으로 찾을 개체 (incident_lookup). 형식 검사는 받는 쪽(mcp-runbook)이 한 번 더 한다.
     kernel = timeline.get("kernel_events")
     pods = [p.get("pod") for p in (kernel.get("by_pod") or kernel.get("pods") or [])] if isinstance(kernel, dict) else []
+    judged = timeline.get("runtime_judgements")
+    pods += [p.get("pod") for p in judged.get("by_pod") or []] if isinstance(judged, dict) else []
+    pods = list(dict.fromkeys(pods))
     rules = sorted({r for ip in (blocked.get("by_ip") or blocked.get("ips") or []) for r in (ip.get("rules") or {})}) if isinstance(blocked, dict) else []
     entities = {"alert": [alertname] if alertname else [], "ip": [str(x) for x in ips[:20] if x], "rule": sorted({str(r).split(":")[0].strip() for r in rules})[:20],  # "942100: SQL Injection ..." → 번호만 (받는 쪽은 공백이 든 값을 버린다)
                 "pod": [str(p) for p in pods[:20] if p] + ([str(pod)] if pod else [])}
@@ -394,6 +398,13 @@ def timeline_rows(inc: dict[str, Any]) -> list[tuple[str, str]]:
         if isinstance(kernel, dict):
             for p in kernel.get("by_pod") or kernel.get("pods") or []:
                 add(p.get("first"), f"파드 `{p.get('pod')}` 에서 커널 보안 이벤트 {p.get('count', 0)}건 시작 (시도 {', '.join(map(str, (p.get('targets') or [])[:3])) or '-'}, 조치 {', '.join(map(str, p.get('actions') or [])) or '-'}, 마지막 {_kst(p.get('last'))})")
+        judged = tl.get("runtime_judgements")
+        if isinstance(judged, dict):
+            for j in judged.get("recent") or []:
+                level = {"anomalous": "이상", "critical": "심각"}.get(j.get("level"), j.get("level"))
+                entry = {"exec": "밖에서 들어온 셸", "rce": "웹 서버가 띄운 셸"}.get(j.get("entry"), j.get("entry"))
+                codes = ", ".join(str(x.get("code")) for x in (j.get("reasons") or [])[:5])
+                add(j.get("flagged_at"), f"파드 `{j.get('pod')}` 의 세션({entry})을 {level}으로 판단 (점수 {j.get('score')}, 신호 {codes or '-'})")
         add(r.get("at"), f"에이전트 보고 #{r['id']}: {(r.get('report') or {}).get('headline') or r.get('question') or ''}")
     return sorted(rows)
 

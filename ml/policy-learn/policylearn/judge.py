@@ -183,11 +183,47 @@ class Session:
                 "reasons": self.reasons(), "commands": self.commands[-20:]}
 
 
+@dataclass(frozen=True)
+class Normal:
+    """운영자가 정상으로 확인한 행동 (배포 저장소 mlops/runtime-judge/normal.yaml). 맞으면 그 신호·실행 파일을 점수에 넣지 않는다.
+
+    namespace·workload 는 정확히 같아야 한다 ("*" 는 아무거나). code 는 신호 이름(signal, novel, tool …), match 는 걸린 글에
+    들어 있어야 하는 글 (비우면 그 신호 전부). until(YYYY-MM-DD) 이 지나면 무시한다.
+    """
+
+    namespace: str
+    workload: str
+    code: str
+    match: str = ""
+    until: str = ""
+
+    def covers(self, ns: str, workload: str, code: str, match: str, today: str) -> bool:
+        if self.until and today > self.until:
+            return False
+        return (self.namespace in ("*", ns) and self.workload in ("*", workload) and self.code == code
+                and (not self.match or self.match in match))
+
+
+def load_normal(path: str) -> list[Normal]:
+    """normal.yaml 을 읽는다 (JSON 도 YAML 이라 같은 파일에 JSON 을 둔다). 없거나 틀리면 빈 목록: 판단을 멈추지 않는다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for r in (doc.get("items") if isinstance(doc, dict) else None) or []:
+        if isinstance(r, dict) and r.get("namespace") and r.get("workload") and r.get("code"):
+            out.append(Normal(str(r["namespace"]), str(r["workload"]), str(r["code"]), str(r.get("match") or ""), str(r.get("until") or "")))
+    return out
+
+
 class Judge:
     """세션 상태. 기록을 시간순으로 넣으면(add) 단계가 오른 세션을 돌려준다."""
 
-    def __init__(self, baseline: dict[tuple[str, str], set[str]] | None = None, keep: timedelta = timedelta(hours=2)):
+    def __init__(self, baseline: dict[tuple[str, str], set[str]] | None = None, keep: timedelta = timedelta(hours=2), normal: list[Normal] | None = None):
         self.baseline = baseline or {}
+        self.normal = normal or []
         self.keep = keep
         self.root: OrderedDict[str, str] = OrderedDict()  # exec_id → 세션 id
         self.sessions: dict[str, Session] = {}
@@ -215,6 +251,9 @@ class Judge:
                     self.root.popitem(last=False)
         return self.sessions.get(sid) if sid else None
 
+    def _normal(self, s: Session, code: str, match: str, at: str) -> bool:
+        return any(n.covers(s.namespace, s.workload, code, match, at[:10]) for n in self.normal)
+
     def add(self, e: Event) -> Session | None:
         s = self._session_of(e)
         if s is None:
@@ -225,13 +264,15 @@ class Judge:
             if text:
                 s.commands.append(text[:200])
                 for sig in command_signals(text):
+                    if self._normal(s, sig.code, sig.match or text, e.time):
+                        continue
                     if sig.code == "discovery":
                         s.discovery.add(sig.match)
                     else:
                         s.signals.setdefault(sig.code, sig)
             name = basename(e.binary)
             known = self.baseline.get((e.namespace, e.workload))
-            if known is not None and name not in known and name not in SHELLS:
+            if known is not None and name not in known and name not in SHELLS and not self._normal(s, "novel", name, e.time):
                 s.novel.add(name)
         else:
             for rx, code, score, txt in _POLICY:
@@ -241,7 +282,8 @@ class Judge:
                         match = f"kill -{SIGNAL_NAMES.get(e.ints[1], e.ints[1])} {e.ints[0]}"
                     if e.blocked:
                         txt += " (막힘)"
-                    s.signals.setdefault(code, Signal(code, score, txt, match))
+                    if not self._normal(s, code, match, e.time):
+                        s.signals.setdefault(code, Signal(code, score, txt, match))
                     break
         score = s.score()
         level = CRITICAL_NAME if score >= CRITICAL else ANOMALOUS_NAME if score >= ANOMALOUS else ""
@@ -271,10 +313,11 @@ def _seconds(a: str, b: str) -> float:
     return abs((datetime.fromisoformat(_iso(b)) - datetime.fromisoformat(_iso(a))).total_seconds())
 
 
-def build_baseline(events: Iterable[Event], min_days: int = 2) -> dict[tuple[str, str], set[str]]:
-    """워크로드마다 평소 실행 파일: 이상으로 판단되지 않은 실행 가운데 이틀 이상 본 것. 일부러 공격받는 워크로드도 같은 방식."""
+def build_baseline(events: Iterable[Event], min_days: int = 2, normal: list[Normal] | None = None) -> dict[tuple[str, str], set[str]]:
+    """워크로드마다 평소 실행 파일: 이상으로 판단되지 않은 실행 가운데 이틀 이상 본 것. 일부러 공격받는 워크로드도 같은 방식.
+    정상으로 표시한 행동은 점수에 들지 않으므로 그 세션의 실행 파일도 기준에 들어간다."""
     events = list(events)
-    j = Judge()
+    j = Judge(normal=normal)
     flagged: set[str] = set()
     for e in events:
         if (s := j.add(e)) is not None:
@@ -319,7 +362,7 @@ def _esc(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:120]
 
 
-def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: float = 7.0) -> None:
+def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: float = 7.0, normal_path: str = "") -> None:
     lock = threading.Lock()
     stats: dict[str, float] = {}
     j = Judge()
@@ -361,7 +404,8 @@ def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: f
         now = datetime.now(timezone.utc)
         try:
             if time.time() - refreshed > 6 * 3600:
-                base = build_baseline(parse_lines(fetch_lines(loki_url, now - timedelta(days=baseline_days), now)))
+                base = build_baseline(parse_lines(fetch_lines(loki_url, now - timedelta(days=baseline_days), now)),
+                                      normal=load_normal(normal_path) if normal_path else None)
                 with lock:
                     j.baseline = base
                 refreshed = time.time()
@@ -376,7 +420,11 @@ def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: f
                 fresh.append(e)
             while len(seen) > 100_000:
                 seen.popitem(last=False)
+            normal = load_normal(normal_path) if normal_path else []  # ConfigMap 이 바뀌면 다음 차례부터 (kubelet 이 1분 안에 파일을 바꾼다)
             with lock:
+                if normal != j.normal:
+                    j.normal = normal
+                    log(step="normal", items=len(normal))
                 for e in fresh:
                     s = j.add(e)
                     if s is not None:
@@ -393,4 +441,5 @@ def serve(loki_url: str, port: int = 8080, every: float = 60.0, baseline_days: f
 
 
 def main_from_env() -> None:
-    serve(os.environ.get("LOKI_URL", "http://loki.monitoring.svc:3100"), int(os.environ.get("PORT", "8080")), float(os.environ.get("EVERY_SECONDS", "60")))
+    serve(os.environ.get("LOKI_URL", "http://loki.monitoring.svc:3100"), int(os.environ.get("PORT", "8080")), float(os.environ.get("EVERY_SECONDS", "60")),
+          normal_path=os.environ.get("NORMAL_FILE", ""))
