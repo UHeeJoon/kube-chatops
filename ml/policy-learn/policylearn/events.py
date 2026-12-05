@@ -42,6 +42,8 @@ class Event:
     purpose: str = ""  # security-test 면 일부러 공격받는 워크로드
     quarantined: bool = False
     labels_known: bool = field(default=True, compare=False)
+    ints: tuple[int, ...] = field(default=(), compare=False)  # kprobe 의 정수 인자 (sys_kill: 받는 pid, 시그널)
+    cpid: int = field(default=0, compare=False)  # 컨테이너 안의 PID (1 이면 컨테이너 시작 프로세스)
 
     @property
     def at(self) -> datetime:
@@ -130,7 +132,22 @@ def parse_line(line: str) -> Event | None:
         guard=str(labels.get(GUARD_LABEL) or ""),
         purpose=str(labels.get(PURPOSE_LABEL) or ""),
         quarantined=labels.get(QUARANTINE_LABEL) == "true",
+        ints=_ints(ev) if kind == "kprobe" else (),
+        cpid=_int((pod.get("container") or {}).get("pid")),
     )
+
+
+def _int(v: Any) -> int:
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _ints(ev: dict[str, Any]) -> tuple[int, ...]:
+    out = []
+    for a in ev.get("args") or []:
+        v = a.get("int_arg")
+        if isinstance(v, int) and not isinstance(v, bool):
+            out.append(v)
+    return tuple(out)
 
 
 def parse_lines(lines: Iterator[str]) -> list[Event]:

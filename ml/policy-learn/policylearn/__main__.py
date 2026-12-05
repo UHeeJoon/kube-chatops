@@ -17,8 +17,13 @@ def main() -> None:
     n = sub.add_parser("notify", help="실패했을 때만 n8n 으로 알린다 (Argo onExit)")
     n.add_argument("--status", required=True)
     n.add_argument("--failures", default="")
+    sub.add_parser("judge", help="런타임 이상 판단 서비스 (1분마다 Tetragon 기록을 읽어 세션을 판단, :8080/metrics·/sessions)")
     a = p.parse_args()
-    if a.step == "run":
+    if a.step == "judge":
+        from . import judge
+
+        judge.main_from_env()
+    elif a.step == "run":
         steps.run(a.days, a.history_days, a.dry_run)
     else:
         steps.notify_failure(a.status, a.failures)

@@ -1,0 +1,102 @@
+from datetime import datetime, timezone
+
+from policylearn.events import parse_line
+from policylearn.judge import Judge, _metrics_text, build_baseline, command_signals, entry_of
+
+AUDIT = {"kube-chatops.io/runtime-guard": "audit"}
+LAB = {**AUDIT, "kube-chatops/purpose": "security-test"}
+
+
+def ev(kind, t, binary, args="", *, pod="web-6d9f8-abcde", workload="web", parent="/usr/bin/bash", exec_id, parent_id="", policy="", hook="", kargs=None, labels=None, action="POST", cpid=77):
+    proc = {"exec_id": exec_id, "parent_exec_id": parent_id, "binary": binary, "arguments": args, "start_time": t,
+            "pod": {"namespace": "demo", "name": pod, "workload": workload, "workload_kind": "Deployment", "pod_labels": labels or AUDIT, "container": {"pid": cpid}}}
+    body = {"process": proc, "parent": {"binary": parent}}
+    if kind == "kprobe":
+        body |= {"policy_name": policy, "action": f"KPROBE_ACTION_{action}", "function_name": hook, "args": kargs or []}
+    import json
+
+    e = parse_line(json.dumps({"time": t, f"process_{kind}": body}))
+    assert e is not None
+    return e
+
+
+def codes(text):
+    return [s.code for s in command_signals(text)]
+
+
+def test_command_signals_match_kubescope_rules():
+    assert codes("sleep 300 & p=$!; kill -9 $p") == ["signal"]
+    assert codes("nohup timeout -s 9 5 killall app") == ["signal"]
+    assert codes("unset HISTFILE; history -c 2>/dev/null") == ["history"]
+    assert codes("echo aWQ7IHVuYW1lIC1yCg== | base64 -d | sh") == ["encoded"]
+    assert codes("cp /bin/ls /tmp/y; chmod 4755 /tmp/y") == ["tamper"]
+    assert codes("rm -rf /tmp/q.txt") == []
+    assert codes("echo kill") == []
+    assert codes("env") == ["secret"]
+
+
+def test_entry():
+    assert entry_of(ev("exec", "2026-12-05T10:00:00Z", "/bin/sh", '-c "id"', parent="/usr/local/bin/python3", exec_id="a")) == "rce"
+    assert entry_of(ev("exec", "2026-12-05T10:00:00Z", "/bin/bash", "", parent="/proc/self/fd/7", exec_id="b")) == "exec"
+    assert entry_of(ev("exec", "2026-12-05T10:00:00Z", "/usr/bin/id", "", parent="/bin/bash", exec_id="c")) == ""
+    # 컨테이너 시작 스크립트 (컨테이너 안 PID 1) 는 밖에서 들어온 셸이 아니다 (새 파드가 뜰 때 rm -f apache2.pid 를 오판했다)
+    assert entry_of(ev("exec", "2026-12-05T10:00:00Z", "/bin/sh", "/usr/local/bin/docker-php-entrypoint", parent="/proc/self/fd/6", exec_id="d", cpid=1)) == ""
+
+
+def test_rce_requests_from_one_server_are_one_session():
+    """원격 실행은 요청마다 셸이 따로 뜬다: 같은 웹 서버 프로세스의 10분 안 셸은 한 세션으로, 알림도 단계가 오를 때만."""
+    j = Judge()
+    flags = []
+    for i, cmd in enumerate(["id", "sleep 300 & p=$!; kill -9 $p", "unset HISTFILE; history -c"]):
+        s = j.add(ev("exec", f"2026-12-05T10:00:0{i}Z", "/bin/sh", f'-c "{cmd}"', parent="/usr/local/bin/python3", exec_id=f"r{i}", parent_id="web"))
+        flags.append(s.level if s else None)
+    assert flags == ["anomalous", "critical", None] and len(j.sessions) == 1
+    # 10분이 지나면 새 세션
+    assert j.add(ev("exec", "2026-12-05T10:20:00Z", "/bin/sh", '-c "id"', parent="/usr/local/bin/python3", exec_id="r9", parent_id="web")) is not None
+    assert len(j.sessions) == 2
+
+
+def test_kubectl_exec_kill_is_anomalous():
+    """다른 사람이 kubectl exec 로 들어와 둘러보고 프로세스를 죽인다 → 이상. 셸 내장 kill 은 kprobe(시그널 기록)로 보인다."""
+    j = Judge()
+    assert j.add(ev("exec", "2026-12-05T10:00:00Z", "/bin/bash", "", parent="/proc/self/fd/7", exec_id="sh1")) is None
+    assert j.add(ev("exec", "2026-12-05T10:00:05Z", "/usr/bin/ps", "aux", exec_id="ps1", parent_id="sh1")) is None
+    s = j.add(ev("kprobe", "2026-12-05T10:00:09Z", "/bin/bash", "", exec_id="sh1", policy="runtime-guard-signal-audit", hook="__x64_sys_kill",
+                 kargs=[{"int_arg": 1}, {"int_arg": 9}]))
+    assert s is not None and s.level == "anomalous" and s.entry == "exec" and s.score() == 0.55
+    assert s.reasons()[0]["match"] == "kill -KILL 1"
+    # 같은 신호는 한 번, 더 오르면 그때만 알린다
+    assert j.add(ev("kprobe", "2026-12-05T10:00:10Z", "/bin/bash", "", exec_id="sh1", policy="runtime-guard-signal-audit", kargs=[{"int_arg": 2}, {"int_arg": 9}])) is None
+    s = j.add(ev("exec", "2026-12-05T10:00:12Z", "/bin/sh", '-c "unset HISTFILE; history -c"', exec_id="sh2", parent_id="sh1"))
+    assert s is not None and s.level == "critical"
+
+
+def test_app_internal_kill_is_not_a_session():
+    """앱이 스스로 자식에게 보내는 시그널(세션 밖)은 판단하지 않는다."""
+    j = Judge()
+    assert j.add(ev("kprobe", "2026-12-05T10:00:00Z", "/usr/local/bin/uvicorn", "", exec_id="app", policy="runtime-guard-signal-audit", kargs=[{"int_arg": 7}, {"int_arg": 15}])) is None
+    assert j.sessions == {}
+
+
+def test_rce_and_novelty():
+    lab = {"labels": LAB, "pod": "attack-lab-python-6ff5f-7txcg", "workload": "attack-lab-python"}
+    base = {("demo", "attack-lab-python"): {"python3"}}
+    j = Judge(baseline=base)
+    s = j.add(ev("exec", "2026-12-05T10:00:00Z", "/bin/sh", '-c "id; uname -a"', parent="/usr/local/bin/python3", exec_id="r1", **lab))
+    assert s is not None and s.entry == "rce" and s.level == "anomalous"  # 웹 서버가 셸을 띄움 0.6 + 둘러보기
+    s = j.add(ev("exec", "2026-12-05T10:00:01Z", "/usr/bin/base64", "-d", parent="/bin/sh", exec_id="r2", parent_id="r1", **lab))
+    assert s is not None and s.level == "critical" and "base64" in s.novel  # 처음 보는 실행 파일까지 더해 심각
+    text = _metrics_text(j, {}, datetime(2026, 12, 5, 10, 5, tzinfo=timezone.utc))
+    assert 'session_pod="attack-lab-python-6ff5f-7txcg"' in text and 'security_test="true"' in text and 'entry="rce"' in text
+    assert "uname" not in text  # 명령 글은 레이블에 넣지 않는다
+
+
+def test_baseline_skips_flagged_sessions():
+    rows = []
+    for d in (1, 2):
+        t = f"2026-12-0{d}T10:00:00Z"
+        rows.append(ev("exec", t, "/usr/bin/pg_isready", "", parent="/proc/self/fd/6", exec_id=f"p{d}"))  # 프로브 (exec 진입, 점수 0)
+        rows.append(ev("exec", t, "/bin/sh", '-c "kill -9 1"', parent="/usr/local/bin/python3", exec_id=f"r{d}"))  # 공격
+        rows.append(ev("exec", t, "/usr/bin/curl", "x", parent="/bin/sh", exec_id=f"c{d}", parent_id=f"r{d}"))
+    base = build_baseline(rows)
+    assert base[("demo", "web")] == {"pg_isready"}
