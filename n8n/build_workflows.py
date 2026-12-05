@@ -989,8 +989,13 @@ if (p.template === 'label-enforce') {
     kprobes = `    - call: security_bprm_creds_for_exec\n      syscall: false\n      args:\n        - { index: 0, type: linux_binprm }\n${sel()}`
             + `    - call: sys_execve # busybox 링크·스크립트는 실제 실행 파일이 달라 시스템 호출에 넘긴 경로로도 본다\n      syscall: true\n      args:\n        - { index: 0, type: string }\n${sel()}`;
   } else {
-    const values = `[${p.values.map(v => v.replace(/\/$/, '')).join(', ')}]`;
-    const hook = call => `    - call: ${call}\n      syscall: false\n      args:\n        - { index: 0, type: path } # 지워지는 것의 부모 폴더 (전체 경로)\n        - { index: 1, type: dentry }\n      selectors:\n        - matchArgs:\n            - index: 0\n              operator: Prefix\n              values: ${values}\n          matchActions:\n            - action: Override\n              argError: -1 # EPERM: 지우기 실패\n            - action: Sigkill\n`;
+    // 부모 폴더가 그 경로 자체(Equal)이거나 그 아래(끝에 / 를 붙인 Prefix). "/app" 하나로 Prefix 를 걸면 /apple·/app-data 도 걸린다.
+    const dirs = p.values.map(v => v.replace(/\/+$/, ''));
+    const exact = `[${dirs.join(', ')}]`, under = `[${dirs.map(d => d + '/').join(', ')}]`;
+    const act = `          matchActions:\n            - action: Override\n              argError: -1 # EPERM: 지우기 실패\n            - action: Sigkill\n`;
+    const hook = call => `    - call: ${call}\n      syscall: false\n      args:\n        - { index: 0, type: path } # 지워지는 것의 부모 폴더 (전체 경로)\n        - { index: 1, type: dentry }\n      selectors:\n`
+      + `        - matchArgs:\n            - index: 0\n              operator: Equal\n              values: ${exact}\n${act}`
+      + `        - matchArgs:\n            - index: 0\n              operator: Prefix\n              values: ${under}\n${act}`;
     kprobes = hook('security_path_unlink') + hook('security_path_rmdir');
   }
   const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, Slack 승인 ${p.user_id}, ${kst}). 값: ${p.values.join(' ')}\n`

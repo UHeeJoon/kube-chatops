@@ -314,7 +314,8 @@ let pl = plan6('exec-deny', ['shred', 'dd']).plan;
 assert(pl.repo === 'policy' && pl.path === '@file' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
   && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 policy 연결의 파일에, 라벨 enforce 대상으로');
 const pdel = plan6('path-delete-deny', ['/etc/', '/var/www/']).plan;
-assert(pdel.doc.includes('values: [/etc, /var/www]') && (pdel.doc.match(/action: Override/g) ?? []).length === 2 && pdel.doc.includes('security_path_rmdir'), '정책 계획: 지우기 차단은 부모 폴더 조건 + Override');
+assert(pdel.doc.includes('operator: Equal\n              values: [/etc, /var/www]') && pdel.doc.includes('operator: Prefix\n              values: [/etc/, /var/www/]')
+  && (pdel.doc.match(/action: Override/g) ?? []).length === 4 && pdel.doc.includes('security_path_rmdir'), '정책 계획: 지우기 차단은 부모 폴더가 그 경로(Equal)이거나 그 아래(Prefix /) + Override');
 const plab = plan6('label-enforce', ['demo/demo-app']).plan;
 assert(plab.repo === 'workloads' && plab.path === 'demo/demo-app/deployment.yaml' && plab.mode === 'label', '정책 계획: 라벨 올리기는 workloads 연결의 그 워크로드 파일');
 const pedit = (planJson, fileRes, made = 201) => run(codeOf(pol, '파일 고치기'), fileRes, { '브랜치 준비': { ...planJson, base_sha: 's' }, '브랜치 만들기': { statusCode: made } })[0].json;
