@@ -131,3 +131,19 @@ def test_broker_app_mode_scopes_token_to_repo_and_call():
     assert seen[1][1] == {"repositories": ["platform"], "permissions": {"contents": "read"}}
     assert seen[4][1] == {"repositories": ["platform"], "permissions": {"pull_requests": "write"}}
     assert seen[2][1] == "Bearer ghs_2" and seen[5][1] == "Bearer ghs_5"
+
+
+def test_file_per_item():
+    conns = parse({"policy": {"repo": "me/homelab", "file": "policies/learned-{name}.yaml", "pull_request": True}})
+    c = conns["policy"]
+    assert c.paths == ("policies/learned-*.yaml",)
+    rest, _, _ = resolve(c, "contents/@file:f96cb2ef592f", {}, None)
+    assert rest == "contents/policies/learned-f96cb2ef592f.yaml"
+    assert check(c, "GET", rest, {}, None) is None
+    # 틀린 이름·이름 없는 @file 은 바뀌지 않고, check 가 거절한다
+    for bad in ("contents/@file:../x", "contents/@file:A_B", "contents/@file"):
+        r, _, _ = resolve(c, bad, {}, None)
+        assert r == bad and check(c, "GET", r, {}, None) is not None
+    with pytest.raises(ValueError):
+        parse({"p": {"repo": "me/h", "file": "a/{name}-{name}.yaml", "pull_request": True}})
+

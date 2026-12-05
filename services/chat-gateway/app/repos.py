@@ -11,7 +11,8 @@
   branch          기본 브랜치 (없으면 main)
   paths           고칠 수 있는 파일 (fnmatch 패턴. `*` 는 `/` 도 넘는다)
   deny            paths 에 맞아도 막을 파일 (선택)
-  file            용도가 파일 하나일 때 그 경로 (선택, paths 에 자동 포함)
+  file            용도가 파일 하나일 때 그 경로 (선택, paths 에 자동 포함). `{name}` 을 한 번 넣으면 항목마다 파일 하나:
+                  워크플로가 `contents/@file:<이름>` 으로 부르고(이름은 소문자·숫자·-), paths 에는 `{name}` 자리를 `*` 로 넣는다
   direct_commit   기본 브랜치에 바로 커밋해도 되는가 (없으면 false)
   pull_request    브랜치를 만들고 PR 을 올려도 되는가 (없으면 false)
   branch_prefix   만들 수 있는 브랜치 이름의 앞부분 (없으면 "policy/")
@@ -36,6 +37,8 @@ _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 _PATH = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 _SHA = re.compile(r"^[a-f0-9]{7,40}$")
+_FILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+NAME_SLOT = "{name}"
 
 
 @dataclass(frozen=True)
@@ -79,9 +82,9 @@ def parse(raw: dict[str, Any]) -> dict[str, Connection]:
         if not _REPO.match(repo) or not _BRANCH.match(branch):
             raise ValueError(f"{name}: repo 는 owner/name, branch 는 브랜치 이름이어야 합니다")
         file = v.get("file")
-        if file is not None and not _PATH.match(str(file)):
+        if file is not None and (not _PATH.match(str(file).replace(NAME_SLOT, "x", 1)) or str(file).count(NAME_SLOT) > 1):
             raise ValueError(f"{name}: file 경로가 올바르지 않습니다")
-        paths = tuple(str(p) for p in v.get("paths", [])) + ((str(file),) if file else ())
+        paths = tuple(str(p) for p in v.get("paths", [])) + ((str(file).replace(NAME_SLOT, "*"),) if file else ())
         deny = tuple(str(p) for p in v.get("deny", []))
         if not paths or any(not p or p.startswith("/") or ".." in p for p in paths + deny):
             raise ValueError(f"{name}: paths 가 비었거나 올바르지 않습니다")
@@ -101,9 +104,13 @@ def load(path: str) -> dict[str, Connection]:
 
 
 def resolve(conn: Connection, rest: str, query: dict[str, str], body: dict[str, Any] | None) -> tuple[str, dict[str, str], dict[str, Any] | None]:
-    """워크플로가 몰라도 되는 것을 연결에서 채운다: `@file` → 연결의 파일, `@default` → 기본 브랜치."""
-    if rest == "contents/@file" and conn.file:
+    """워크플로가 몰라도 되는 것을 연결에서 채운다: `@file` → 연결의 파일 (`@file:<이름>` → 항목마다 파일), `@default` → 기본 브랜치."""
+    if conn.file and NAME_SLOT not in conn.file and rest == "contents/@file":
         rest = f"contents/{conn.file}"
+    elif conn.file and NAME_SLOT in conn.file and rest.startswith("contents/@file:"):
+        item = rest.removeprefix("contents/@file:")
+        if _FILE_NAME.match(item):  # 틀린 이름은 그대로 두면 check 가 거절한다
+            rest = f"contents/{conn.file.replace(NAME_SLOT, item)}"
     if rest == "git/ref/heads/@default":
         rest = f"git/ref/heads/{conn.branch}"
     query = {k: conn.branch if k in ("ref", "sha") and v == "@default" else v for k, v in query.items()}

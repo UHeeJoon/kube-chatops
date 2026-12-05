@@ -311,7 +311,7 @@ assert(preq('policy_approve', val('exec-deny', ['python3.12'])).op === 'deny' &&
   && preq('policy_approve', val('label-enforce', ['demo/a', 'demo/b'])).op === 'deny', '정책 버튼: 값은 다시 검사한다 (런타임, 셸 문자, 루트 경로, 모르는 틀, 틀린 id)');
 const plan6 = (t, v) => run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1' })[0].json;
 let pl = plan6('exec-deny', ['shred', 'dd']).plan;
-assert(pl.repo === 'policy' && pl.path === '@file' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
+assert(pl.repo === 'policy' && pl.path === '@file:abcdef012345' && pl.mode === 'create' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
   && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 policy 연결의 파일에, 라벨 enforce 대상으로');
 const pdel = plan6('path-delete-deny', ['/etc/', '/var/www/']).plan;
 assert(pdel.doc.includes('operator: Equal\n              values: [/etc, /var/www]') && pdel.doc.includes('operator: Prefix\n              values: [/etc/, /var/www/]')
@@ -321,9 +321,7 @@ assert(plab.repo === 'workloads' && plab.path === 'demo/demo-app/deployment.yaml
 const pedit = (planJson, fileRes, made = 201) => run(codeOf(pol, '파일 고치기'), fileRes, { '브랜치 준비': { ...planJson, base_sha: 's' }, '브랜치 만들기': { statusCode: made } })[0].json;
 let pe = pedit(plan6('exec-deny', ['shred']), { statusCode: 404 });
 assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().startsWith('# 정책 제안 학습') && !pe.put.sha && pe.pr.head === 'policy/abcdef012345', '정책 파일: 처음이면 새 파일');
-pe = pedit(plan6('exec-deny', ['shred']), file('apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: other\n'));
-assert(pe.ok && /name: other\n---\n# 학습 제안/.test(Buffer.from(pe.put.content, 'base64').toString()) && pe.put.sha === 's', '정책 파일: 있으면 문서 하나를 덧붙인다');
-assert(pedit(plan6('exec-deny', ['shred']), file('  name: runtime-guard-learned-abcdef012345-block\n')).ok === false, '정책 파일: 같은 정책이 있으면 고치지 않는다');
+assert(pedit(plan6('exec-deny', ['shred']), file('  name: runtime-guard-learned-abcdef012345-block\n')).ok === false, '정책 파일: 제안마다 파일 하나, 이미 있으면 고치지 않는다');
 assert(pedit(plan6('exec-deny', ['shred']), { statusCode: 404 }, 422).ok === false, '정책 파일: 브랜치가 이미 있으면 멈춘다');
 const dep6 = '      labels: { app.kubernetes.io/name: x, kube-chatops.io/runtime-guard: audit }\n';
 pe = pedit(plan6('label-enforce', ['demo/x']), file(dep6));

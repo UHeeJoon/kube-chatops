@@ -887,7 +887,7 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
 #  2) WF-01 에서 호출: policy_approve / policy_ignore 버튼. operator 만.
 # 승인: 버튼 값(제안 id, 틀, 값)을 여기서 다시 검사하고 YAML 을 여기서 만든다. 학습이 보낸 글을 그대로 파일에 쓰지 않는다
 #       (기록은 공격자가 쓴 글이다). 브랜치 policy/<id> → 파일 고치기 → PR. 머지는 사람이 한다.
-#   exec-deny, path-delete-deny → 저장소 연결 policy 의 파일 (클러스터 TracingPolicy 를 덧붙인다, 라벨 enforce 대상)
+#   exec-deny, path-delete-deny → 저장소 연결 policy 의 파일, 제안마다 하나 (@file:<제안 id>, 클러스터 TracingPolicy, 라벨 enforce 대상)
 #   label-enforce               → 저장소 연결 workloads 의 <네임스페이스>/<워크로드>/deployment.yaml 라벨 한 줄 (audit → enforce)
 # GitHub 호출은 chat-gateway 가 한다. 어느 저장소·파일·브랜치인지와 PR 만 되는지는 연결 목록이 정한다 (여기서는 연결 이름만 안다).
 # 결정은 MLflow 등록 모델 tetragon-policy 의 태그 decision.<id> = <ignored|pr:번호>|<틀>|<값,값> 에 남긴다. 학습이 읽어 다시 제안하지 않는다.
@@ -1000,7 +1000,8 @@ if (p.template === 'label-enforce') {
   }
   const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, Slack 승인 ${p.user_id}, ${kst}). 값: ${p.values.join(' ')}\n`
             + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: ${name}\nspec:\n${selector}  kprobes:\n${kprobes}`;
-  plan = { repo: POLICY, path: '@file', mode: 'append', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
+  // 제안마다 파일 하나 (연결의 file 이 learned-{name}.yaml 꼴): PR 이 여럿 열려도 서로 충돌하지 않고, 되돌리기는 파일 지우기다
+  plan = { repo: POLICY, path: `@file:${p.proposal}`, mode: 'create', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
 }
 plan.branch = `policy/${p.proposal}`;
 plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 Slack 에서 <@${p.user_id}> 가 승인해 올린 PR 입니다.\n\n`
@@ -1024,7 +1025,7 @@ const made = $('브랜치 만들기').item.json.statusCode;
 if (made === 422) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 가 이미 있습니다. 같은 제안의 PR 이 올라가 있는지 저장소(연결 \\`${p.plan.repo}\\`)에서 확인하세요.` } }];
 if (made !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치를 만들지 못했습니다 (${made}: ${String($('브랜치 만들기').item.json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}).` } }];
 const found = $json.statusCode === 200;
-if (!found && !($json.statusCode === 404 && p.plan.mode === 'append')) return [{ json: { ...p, ok: false, note: `:warning: 파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
+if (!found && !($json.statusCode === 404 && p.plan.mode === 'create')) return [{ json: { ...p, ok: false, note: `:warning: 파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
 const src = found ? Buffer.from($json.body.content, 'base64').toString('utf8') : '';
 let out;
 if (p.plan.mode === 'label') {
@@ -1032,9 +1033,10 @@ if (p.plan.mode === 'label') {
   if (hits.length !== 1) return [{ json: { ...p, ok: false, note: `파일 \\`${p.plan.path}\\` 에 \\`kube-chatops.io/runtime-guard: audit\\` 가 ${hits.length}번 있습니다 (정확히 한 번이어야 고칩니다).` } }];
   out = src.replace(/kube-chatops\\.io\\/runtime-guard: audit\\b/, 'kube-chatops.io/runtime-guard: enforce');
 } else {
-  if (src.includes(`name: ${p.plan.name}\\n`)) return [{ json: { ...p, ok: false, note: `정책 \\`${p.plan.name}\\` 이 이미 파일에 있습니다.` } }];
-  const head = '# 정책 제안 학습이 낸 제안 중 사람이 승인한 것 (n8n WF-06 이 PR 로 덧붙인다). 손으로 쓴 정책은 runtime-guard.yaml 에 둔다.\\n# 되돌리기: 해당 문서(--- 사이)를 지우는 PR.\\n';
-  out = found ? src.replace(/\\n*$/, '\\n') + '---\\n' + p.plan.doc : head + p.plan.doc;
+  // 같은 제안의 파일이 이미 있으면(머지된 뒤 다시 승인 등) 고치지 않는다
+  if (found) return [{ json: { ...p, ok: false, note: `정책 파일이 이미 있습니다 (제안 \\`${p.proposal}\\`). 같은 정책이 들어가 있습니다.` } }];
+  const head = '# 정책 제안 학습이 낸 제안 가운데 사람이 승인한 것 (n8n WF-06 이 제안마다 파일 하나로 올린다). 손으로 쓴 정책은 runtime-guard.yaml 에 둔다.\\n# 되돌리기: 이 파일을 지우는 PR.\\n';
+  out = head + p.plan.doc;
 }
 const put = { message: p.plan.title + `\\n\\nSlack 승인 ${p.user_id}, 제안 ${p.proposal}`, content: Buffer.from(out, 'utf8').toString('base64'), branch: p.plan.branch };
 if (found) put.sha = $json.body.sha;
