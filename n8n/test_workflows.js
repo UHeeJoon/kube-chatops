@@ -300,6 +300,14 @@ assert(pc.length === 3 && pc[0].json.blocks.at(-2).type === 'actions' && !pc[1].
 const btn = pc[0].json.blocks.at(-2).elements[0];
 assert(btn.action_id === 'policy_approve' && JSON.parse(btn.value).v.join() === 'shred,dd' && btn.value.length < 2000, '정책 카드: 버튼 값은 id·틀·값');
 assert(!/<!channel>|<@U1>/.test(JSON.stringify(pc[0].json.blocks)), '정책 카드: 기록의 글에서 Slack 표기 제거');
+assert(pc[0].json.kubescope?.labels?.alertname === 'PolicyProposal' && pc[0].json.kubescope.labels.namespace === 'demo' && pc[0].json.kubescope.thread === 'policy-abcdef012345' && !pc[1].json.kubescope,
+  '정책 카드: KubeScope 채널에도 (증거의 네임스페이스로), 버린 제안은 안 보냄');
+// 카드 여럿이 끝까지 간다: 사이의 '정리' 노드가 첫 항목만 넘기던 버그
+const twoCards = [{ text: 'a', audit: { result: 'proposal:card', proposal: 'p1' } }, { text: 'b', audit: { result: 'proposal:card', proposal: 'p2' } }];
+const passed = run(codeOf(pol, 'Slack 글 정리'), twoCards[0], {}, twoCards);
+assert(passed.length === 2 && passed[1].json.text === 'b', '정책 카드: 정리 노드는 항목을 모두 넘긴다');
+const audCards = run(codeOf(pol, '감사 기록'), { statusCode: 200 }, { 'Slack 글 정리': twoCards }, [{ statusCode: 200 }, { statusCode: 500 }]);
+assert(audCards.length === 2 && audCards[1].json.proposal === 'p2' && audCards[1].json.slack_status === 500, '정책 카드: 카드마다 감사 한 줄');
 assert(cards({ status: 'Failed', workflow: 'w', failures: 'boom' })[0].json.text.includes('실패'), '정책 카드: 학습 실패는 알림 한 줄');
 const preq = (id, value, role = 'operator') => run(codeOf(pol, '요청 정리'), { role, user_id: 'U1', action: { id, value } })[0].json;
 const val = (t, v, i = 'abcdef012345') => JSON.stringify({ i, t, v });

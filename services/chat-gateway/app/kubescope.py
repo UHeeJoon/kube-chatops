@@ -128,7 +128,8 @@ def _num(v: Any) -> float:
     return x if x == x and abs(x) < 1e9 else 0.0
 
 
-_ACTION = re.compile(r"^(act|sec|mlops)_[a-z_]{1,40}$")
+_ACTION = re.compile(r"^(act|sec|mlops|policy)_[a-z_]{1,40}$")
+VALUE_MAX = 500  # KubeScope 도 같은 한도. 정책 제안 버튼의 값(id·틀·값 JSON)이 들어가야 한다
 
 
 def _txt(x: Any) -> str:
@@ -136,15 +137,18 @@ def _txt(x: Any) -> str:
 
 
 def actions(blocks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Slack 카드의 버튼(actions 블록)을 KubeScope 버튼으로. 조치·보안·학습 버튼만, 확인 창 문구까지."""
+    """Slack 카드의 버튼(actions 블록)을 KubeScope 버튼으로. 조치·보안·학습·정책 제안 버튼만, 확인 창 문구까지.
+    주소로 가는 버튼(url, 예: MLflow)은 n8n 에 넘길 일이 없어 빼고, 값이 한도를 넘는 버튼도 뺀다 (잘린 값은 거절된다)."""
     out: list[dict[str, Any]] = []
     for b in blocks or []:
         if b.get("type") != "actions":
             continue
         for e in b.get("elements") or []:
-            if not isinstance(e, dict) or e.get("type") != "button" or not _ACTION.match(str(e.get("action_id", ""))):
+            if not isinstance(e, dict) or e.get("type") != "button" or not _ACTION.match(str(e.get("action_id", ""))) or e.get("url"):
                 continue
-            a: dict[str, Any] = {"id": e["action_id"], "value": str(e.get("value", ""))[:200], "label": plain(_txt(e.get("text")))[0][:75] or e["action_id"]}
+            if len(str(e.get("value", ""))) > VALUE_MAX:
+                continue
+            a: dict[str, Any] = {"id": e["action_id"], "value": str(e.get("value", "")), "label": plain(_txt(e.get("text")))[0][:75] or e["action_id"]}
             if e.get("style") in ("primary", "danger"):
                 a["style"] = e["style"]
             c = e.get("confirm")

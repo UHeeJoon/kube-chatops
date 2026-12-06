@@ -71,6 +71,19 @@ def test_actions_names_and_payload_key():
     assert names("<@U0B330BGTJA> 승인", {uid: "x"}) == "<@U0B330BGTJA> 승인"
 
 
+def test_policy_buttons_pass_but_links_and_long_values_do_not():
+    from app.kubescope import actions
+    value = '{"i":"e3d669c0ab85","t":"exec-deny","v":["base64"]}'
+    blocks = [{"type": "actions", "elements": [
+        {"type": "button", "style": "primary", "action_id": "policy_approve", "value": value, "text": {"type": "plain_text", "text": "차단으로 PR"}},
+        {"type": "button", "action_id": "policy_ignore", "value": value, "text": {"type": "plain_text", "text": "무시"}},
+        {"type": "button", "action_id": "policy_link", "url": "https://mlflow/#/experiments", "text": {"type": "plain_text", "text": "MLflow"}},
+        {"type": "button", "action_id": "policy_approve", "value": "x" * 501, "text": {"type": "plain_text", "text": "너무 김"}},
+    ]}]
+    a = actions(blocks)
+    assert [x["id"] for x in a] == ["policy_approve", "policy_ignore"] and a[0]["value"] == value and a[0]["style"] == "primary"
+
+
 def test_run_of_cleans_and_answer_carries_it():
     from app.kubescope import answer, run_of
 

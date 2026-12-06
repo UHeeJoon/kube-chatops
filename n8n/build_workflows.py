@@ -827,7 +827,8 @@ return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: `v${p.ver
 AUDIT_04 = """
 return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-04-mlops', result: 'reply' }), slack_status: $json.statusCode, execution_id: $execution.id } }];
 """
-PASS = "return [{ json: $json }];"
+# 모든 항목을 그대로 넘긴다. (예전 `[{ json: $json }]` 은 첫 항목만 넘겨, 정책 제안이 둘이면 카드가 하나만 갔다)
+PASS = "return $input.all();"
 # kubescope: 있으면 chat-gateway 가 KubeScope 채널에도 보낸다 (없으면 null)
 POST_SLACK = "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text, blocks: $json.blocks ?? null, kubescope: $json.kubescope ?? null }) }}"
 
@@ -964,7 +965,12 @@ for (const p of (r.proposals ?? []).slice(0, 5)) {
     { type: 'button', action_id: 'policy_link', url: `${MLFLOW_UI}/#/experiments`, text: { type: 'plain_text', text: 'MLflow' } },
   ] });
   blocks.push(ctx(`제안 \`${id}\` · 워크플로 \`${clean(r.workflow, 80)}\` · 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · 승인은 operator 만`));
-  out.push({ json: { channel, thread_ts: null, text: head.replace(/[*:`]/g, ''), blocks, audit: { flow: 'wf-06-policy', result: 'proposal:card', proposal: id, template: p.template } } });
+  // KubeScope 채널에도 올린다: 버튼(차단으로 PR·무시)은 KubeScope 에서 눌러도 같은 규칙(operator, 값 다시 검사)으로 처리된다.
+  // 증거가 한 네임스페이스면 그 네임스페이스 채널로, 아니면 KubeScope 의 기타 알림으로 간다.
+  const nss = [...new Set((p.evidence ?? []).map(e => clean(e.namespace, 63)).filter(n => /^[a-z0-9-]{1,63}$/.test(n)))];
+  const kubescope = { kind: 'bot', title: `정책 제안 · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`, thread: `policy-${id}`, severity: 'info',
+    labels: { alertname: 'PolicyProposal', category: 'security', proposal: id, template: p.template, ...(nss.length === 1 ? { namespace: nss[0] } : {}) } };
+  out.push({ json: { channel, thread_ts: null, text: head.replace(/[*:`]/g, ''), blocks, kubescope, audit: { flow: 'wf-06-policy', result: 'proposal:card', proposal: id, template: p.template } } });
 }
 return out;
 """
@@ -1093,7 +1099,9 @@ return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note ||
   audit: { flow: 'wf-06-policy', result: `${p.op}:stopped`, user_id: p.user_id, role: p.role, proposal: p.proposal ?? null } } }];
 """
 AUDIT_06 = """
-return [{ json: { ...($('Slack 글 정리').item.json.audit ?? { flow: 'wf-06-policy', result: 'reply' }), slack_status: $json.statusCode, execution_id: $execution.id } }];
+// 보낸 글마다 감사 한 줄 (정책 제안 카드는 여러 장일 수 있다). 'Slack 글' 의 n 번째 응답은 'Slack 글 정리' 의 n 번째 글이다.
+const sent = $('Slack 글 정리').all();
+return $input.all().map((it, i) => ({ json: { ...(sent[i]?.json.audit ?? { flow: 'wf-06-policy', result: 'reply' }), slack_status: it.json.statusCode, execution_id: $execution.id } }));
 """
 REPO_URL = lambda tail: "={{ '" + GITHUB_API + "/' + $('계획').item.json.plan.repo + '/github" + tail + "' }}"  # noqa: E731
 policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [

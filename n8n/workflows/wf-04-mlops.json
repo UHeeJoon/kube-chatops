@@ -797,7 +797,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "return [{ json: $json }];"
+        "jsCode": "return $input.all();"
       }
     },
     {
