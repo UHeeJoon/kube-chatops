@@ -375,7 +375,23 @@ REPORT = r"""
 const req = $json.req;
 const res = $json;
 const secs = Math.round((Date.now() - req.started_at) / 1000);
-const clip = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+// 줄이기: 주소(URL)는 자르면 열리지 않으므로 통째로 두고 Slack 링크(<주소|짧은 이름>)로 바꾼다. 글자 수는 보이는 이름으로 센다.
+// 줄일 필요가 없으면 그대로 둔다 (Slack 이 맨 주소를 링크로 보인다). 이미 Slack 링크가 있으면 그 안을 자르지 않도록 손대지 않는다.
+const URL_PART = /(https?:\/\/[^\s<>|`]+)/;
+const urlName = u => { try { const x = new URL(u); const seg = x.pathname.split('/').filter(Boolean)[0]; return x.hostname + (seg ? `/${seg}` : ''); } catch { return '링크'; } };
+const clip = (s, n) => {
+  s = String(s ?? '');
+  if (s.length <= n) return s;
+  if (!URL_PART.test(s) || s.includes('<http')) return s.slice(0, n - 1) + '…';
+  let out = '', used = 0, full = false;
+  for (const part of s.split(URL_PART)) {
+    if (/^https?:\/\//.test(part)) { const name = urlName(part); out += `${full ? ' ' : ''}<${part}|${name}>`; used += name.length; continue; }
+    if (full) continue;  // 글은 다 썼어도 뒤의 주소는 남긴다
+    if (used + part.length > n) { out += part.slice(0, Math.max(0, n - used - 1)) + '…'; full = true; continue; }
+    out += part; used += part.length;
+  }
+  return out;
+};
 const list = (xs, n, w) => (xs ?? []).slice(0, n).map(x => `• ${clip(x, w)}`).join('\n');
 // 모델이 일반 마크다운을 쓰면 Slack 형식으로 바꾼다 (**굵게** → *굵게*, - 목록 → •, # 제목 → 굵게)
 const toSlack = t => String(t ?? '')
