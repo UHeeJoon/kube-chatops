@@ -71,6 +71,12 @@ def test_actions_names_and_payload_key():
     assert names("<@U0B330BGTJA> 승인", {uid: "x"}) == "<@U0B330BGTJA> 승인"
 
 
+def test_slack_autolinks_stay_text():
+    from app.kubescope import plain
+    text, links = plain("보호 대상(`<http://kube-chatops.io/runtime-guard|kube-chatops.io/runtime-guard>: enforce`) · <https://scope.example/x|사건 보기>")
+    assert "kube-chatops.io/runtime-guard: enforce" in text and links == [{"label": "사건 보기", "url": "https://scope.example/x"}]
+
+
 def test_policy_buttons_pass_but_links_and_long_values_do_not():
     from app.kubescope import actions
     value = '{"i":"e3d669c0ab85","t":"exec-deny","v":["base64"]}'

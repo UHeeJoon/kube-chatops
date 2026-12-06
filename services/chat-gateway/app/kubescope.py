@@ -38,6 +38,9 @@ def plain(text: str) -> tuple[str, list[dict[str, str]]]:
 
     def link(m: re.Match[str]) -> str:
         url, label = m.group(1), (m.group(2) or "").strip()
+        # Slack 은 도메인처럼 보이는 글(kube-chatops.io/runtime-guard)을 스스로 링크로 바꾼다. 이름이 주소 그대로면 글로만 둔다.
+        if label and re.sub(r"^https?://", "", url) == label:
+            return label
         if len(links) < 10 and all(x["url"] != url for x in links):
             links.append({"label": label[:100] or "링크", "url": url})
         return label or url
