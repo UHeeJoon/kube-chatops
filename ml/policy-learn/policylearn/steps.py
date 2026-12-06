@@ -147,7 +147,9 @@ def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]
     if dry_run:
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return result
-    result["run_id"] = log_run(result)
+    result["run_id"], experiment_id = log_run(result)
+    # 카드·PR 이 학습 기록으로 바로 잇도록 (MLflow UI 의 #/experiments/<실험>/runs/<run>)
+    result["mlflow"] = {"experiment_id": experiment_id, "run_id": result["run_id"]}
     emit("proposals", str(len(result["proposals"])))
     emit("run_id", result["run_id"])
     print(json.dumps({k: result[k] for k in ("stats", "window", "run_id")}, ensure_ascii=False))
@@ -159,10 +161,11 @@ def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]
     return result
 
 
-def log_run(result: dict[str, Any]) -> str:
+def log_run(result: dict[str, Any]) -> tuple[str, str]:
+    """MLflow 에 남기고 (run id, 실험 id) 를 준다."""
     import mlflow
 
-    mlflow.set_experiment(EXPERIMENT)
+    experiment = mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name=os.environ.get("ARGO_WORKFLOW_NAME", "local")) as run:
         mlflow.log_params({"loki_days": result["window"]["loki_days"], "history_days": result["window"]["history_days"],
                            "window_minutes": int(an.WINDOW.total_seconds() // 60), "min_days": an.MIN_DAYS, "propose_weight": 0.7})
@@ -172,7 +175,7 @@ def log_run(result: dict[str, Any]) -> str:
             path = Path(tmp) / "proposals.json"
             path.write_text(json.dumps(result, ensure_ascii=False, indent=1))
             mlflow.log_artifact(str(path))
-        return run.info.run_id
+        return run.info.run_id, str(experiment.experiment_id)
 
 
 def send(payload: dict[str, Any]) -> None:

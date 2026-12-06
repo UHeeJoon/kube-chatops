@@ -943,6 +943,10 @@ if (r.status !== 'Succeeded') {
   return [{ json: { channel, thread_ts: null, text, audit: { flow: 'wf-06-policy', result: `learn:${clean(r.status, 20)}`, workflow: r.workflow ?? null } } }];
 }
 const out = [];
+// 이 학습의 MLflow 기록 (제안 근거·지난 기록에 걸어 본 결과가 proposals.json 으로 있다). 모르면 실험 목록.
+const mid = r.mlflow ?? {};
+const runUrl = /^\d{1,20}$/.test(String(mid.experiment_id ?? '')) && /^[a-f0-9]{32}$/.test(String(mid.run_id ?? ''))
+  ? `${MLFLOW_UI}/#/experiments/${mid.experiment_id}/runs/${mid.run_id}` : `${MLFLOW_UI}/#/experiments`;
 for (const p of (r.proposals ?? []).slice(0, 5)) {
   const id = String(p.id ?? '');
   const bad = /^[a-f0-9]{12}$/.test(id) ? invalid(p.template, p.values) : '제안 id 모양이 아닙니다';
@@ -962,7 +966,7 @@ for (const p of (r.proposals ?? []).slice(0, 5)) {
       confirm: { title: { type: 'plain_text', text: '정책 PR 올리기' }, confirm: { type: 'plain_text', text: 'PR 올리기' }, deny: { type: 'plain_text', text: '취소' },
         text: { type: 'mrkdwn', text: '저장소에 브랜치와 PR 을 만듭니다. 머지는 사람이 리뷰한 뒤에 합니다.' } } },
     { type: 'button', action_id: 'policy_ignore', value, text: { type: 'plain_text', text: '무시 (다시 제안하지 않음)' } },
-    { type: 'button', action_id: 'policy_link', url: `${MLFLOW_UI}/#/experiments`, text: { type: 'plain_text', text: 'MLflow' } },
+    { type: 'button', action_id: 'policy_link', url: runUrl, text: { type: 'plain_text', text: 'MLflow 학습 기록' } },
   ] });
   blocks.push(ctx(`제안 \`${id}\` · 워크플로 \`${clean(r.workflow, 80)}\` · 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · 승인은 operator 만`));
   // KubeScope 채널에도 올린다: 버튼(차단으로 PR·무시)은 KubeScope 에서 눌러도 같은 규칙(operator, 값 다시 검사)으로 처리된다.
@@ -997,6 +1001,16 @@ POLICY_PLAN = POLICY_LIB + r"""
 // 승인된 제안 → 어느 저장소의 어느 파일을 어떻게 고칠지. 내용은 틀에서 만든다.
 const p = $json;
 const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });
+const who = String(p.user_id ?? '').startsWith('kubescope:') ? 'KubeScope 사용자' : `Slack 사용자 ${clean(p.user_id, 20)}`;
+// 승인한 카드(Slack 또는 KubeScope 에서 누른 글)의 근거를 PR 에 그대로 옮긴다: PR 만 봐도 왜 이 정책인지 알 수 있게.
+// mrkdwn → GitHub 마크다운: *굵게* → **굵게**, <주소|이름> → [이름](주소). 글은 길이를 줄이고 HTML 은 넣지 않는다.
+const md = t => String(t ?? '').replace(/<(https?:\/\/[^|>\s]+)\|([^>]+)>/g, '[$2]($1)').replace(/<@([A-Z0-9:a-f-]+)>/g, '$1')
+  .replace(/(^|\s)\*([^*\n]+)\*/g, '$1**$2**').replace(/[<>]/g, ' ').slice(0, 1500);
+const blocks = Array.isArray(p.message?.blocks) ? p.message.blocks : [];
+const sectionStarting = head => md(blocks.find(b => b?.type === 'section' && String(b.text?.text ?? '').startsWith(head))?.text?.text ?? '');
+const link = blocks.flatMap(b => b?.type === 'actions' ? (b.elements ?? []) : []).find(e => e?.action_id === 'policy_link')?.url;
+const card = { seen: sectionStarting('*기록에서 본 것*'), plan: sectionStarting('*앞으로 이렇게 막자*'),
+  mlflow: typeof link === 'string' && link.startsWith(MLFLOW_UI) ? link : `${MLFLOW_UI}/#/experiments (실험 tetragon-policy)` };
 const selector = `  podSelector:\n    matchLabels: { ${GUARD}: enforce }\n`;
 let plan;
 if (p.template === 'label-enforce') {
@@ -1020,15 +1034,21 @@ if (p.template === 'label-enforce') {
       + `        - matchArgs:\n            - index: 0\n              operator: Prefix\n              values: ${under}\n${act}`;
     kprobes = hook('security_path_unlink') + hook('security_path_rmdir');
   }
-  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, Slack 승인 ${p.user_id}, ${kst}). 값: ${p.values.join(' ')}\n`
+  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, ${who} 승인, ${kst}). 값: ${p.values.join(' ')}\n`
+            + `# 제안 번호는 틀과 값의 지문이다. 근거(공격 기록·지난 기록에 걸어 본 결과)와 승인은 브랜치 policy/${p.proposal} 의 PR 본문에, 학습 기록은 ${card.mlflow}\n`
             + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: ${name}\nspec:\n${selector}  kprobes:\n${kprobes}`;
   // 제안마다 파일 하나 (연결의 file 이 learned-{name}.yaml 꼴): PR 이 여럿 열려도 서로 충돌하지 않고, 되돌리기는 파일 지우기다
   plan = { repo: POLICY, path: `@file:${p.proposal}`, mode: 'create', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
 }
 plan.branch = `policy/${p.proposal}`;
-plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 Slack 에서 <@${p.user_id}> 가 승인해 올린 PR 입니다.\n\n`
-  + `- 제안: \`${p.proposal}\` · 틀: ${TEMPLATE_KO[p.template]} · 값: \`${p.values.join('`, `')}\`\n`
-  + `- 근거와 지난 기록에 걸어 본 결과는 Slack 카드와 MLflow 실험 tetragon-policy 에 있습니다.\n`
+plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 ${who} 가 승인해 올린 PR 입니다.\n\n`
+  + `### 제안 \`${p.proposal}\` · ${TEMPLATE_KO[p.template]} · \`${p.values.join('`, `')}\`\n`
+  + `제안 번호는 틀과 값으로 만든 지문(sha1 앞 12자리)이라 같은 제안이면 늘 같습니다. 이 번호로 다음이 모두 이어집니다: `
+  + `브랜치 \`policy/${p.proposal}\`, 파일 \`learned-${p.proposal}.yaml\`, 정책 \`runtime-guard-learned-${p.proposal}-block\`, `
+  + `Slack·KubeScope 의 제안 카드(맨 아래 '제안 ${p.proposal}'), MLflow 모델 tetragon-policy 의 결정 태그 \`decision.${p.proposal}\`.\n\n`
+  + (card.seen ? `${card.seen}\n\n` : '')
+  + (card.plan ? `${card.plan}\n\n` : '')
+  + `- 학습 기록 (근거 전체, proposals.json): ${card.mlflow}\n`
   + `- 머지 전에: 값이 평소 실행을 막지 않는지 한 번 더 보고, 차단 정책은 시험용 Job(라벨 enforce)으로 동작을 확인합니다.\n`
   + (p.template === 'path-delete-deny' ? `- security_path_unlink 의 Override 는 이 커널에서 처음 쓰는 조합입니다. 머지 뒤 TetragonPolicyNotLoaded 알림을 확인합니다.\n` : '');
 return [{ json: { ...p, plan } }];

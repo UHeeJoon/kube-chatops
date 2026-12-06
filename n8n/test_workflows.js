@@ -318,6 +318,15 @@ assert(preq('policy_approve', val('exec-deny', ['python3.12'])).op === 'deny' &&
   && preq('policy_approve', val('exec-deny', ['shred'], '../x')).op === 'deny' && preq('policy_approve', 'not json').op === 'deny'
   && preq('policy_approve', val('label-enforce', ['demo/a', 'demo/b'])).op === 'deny', '정책 버튼: 값은 다시 검사한다 (런타임, 셸 문자, 루트 경로, 모르는 틀, 틀린 id)');
 const plan6 = (t, v) => run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1' })[0].json;
+// PR 만 봐도 근거를 알 수 있게: 승인한 카드의 근거·시뮬레이션과 MLflow 학습 기록 링크, 제안 번호가 이어지는 곳
+const withRun = cards({ status: 'Succeeded', workflow: 'w', mlflow: { experiment_id: '7', run_id: 'a'.repeat(32) }, stats: {}, proposals: [prop('exec-deny', ['shred'])] })[0].json;
+const runLink = withRun.blocks.at(-2).elements.find(e => e.action_id === 'policy_link').url;
+assert(/#\/experiments\/7\/runs\/a{32}$/.test(runLink), '정책 카드: MLflow 버튼은 그 학습 run 으로');
+const planned = run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: 'exec-deny', values: ['shred'], user_id: 'kubescope:00000000-0000-0000-0000-000000000001', message: { blocks: withRun.blocks } })[0].json.plan;
+assert(/\*\*기록에서 본 것\*\*/.test(planned.body) && /지난 기록에 걸어 보면/.test(planned.body) && planned.body.includes(runLink) && /decision\.abcdef012345/.test(planned.body) && /KubeScope 사용자/.test(planned.body),
+  'PR 본문: 카드의 근거·시뮬레이션, MLflow 링크, 번호가 이어지는 곳, 승인한 사람');
+assert(planned.doc.includes('policy/abcdef012345') && planned.doc.includes(runLink), '정책 파일 머리말: 근거가 있는 곳');
+assert(!/<@|<script/.test(planned.body), 'PR 본문: Slack 표기·HTML 없음');
 let pl = plan6('exec-deny', ['shred', 'dd']).plan;
 assert(pl.repo === 'policy' && pl.path === '@file:abcdef012345' && pl.mode === 'create' && pl.branch === 'policy/abcdef012345' && pl.doc.includes('values: [/shred, /dd]') && pl.doc.includes('kube-chatops.io/runtime-guard: enforce')
   && pl.doc.includes('name: runtime-guard-learned-abcdef012345-block') && (pl.doc.match(/action: Sigkill/g) ?? []).length === 2, '정책 계획: 실행 차단은 policy 연결의 파일에, 라벨 enforce 대상으로');
