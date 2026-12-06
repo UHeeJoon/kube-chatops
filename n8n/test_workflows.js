@@ -80,6 +80,13 @@ for (const bad of ['../other/deployment.yaml', 'a/../../b.yaml', '/etc/x.yaml', 
 for (const outside of ['security/policy.yaml', 'demo-other/x/deployment.yaml', 'mlops/x.yaml'])
   assert(judge('scale', dep({ 'kube-chatops.io/actions': 'scale', 'kube-chatops.io/manifest': outside })).ok === false, `네임스페이스 폴더 밖의 파일은 거절: ${outside}`);
 assert(JSON.stringify(act).includes('demo-app') === false, 'WF-03 에 앱 이름이 박혀 있지 않다');
+// 격리 파드 삭제: 지우기 직전에 지운 쪽 어노테이션 (실패해도 지우기는 진행), 삭제 주소는 확인한 파드
+{
+  const next = from => (act.connections[from]?.main ?? []).flat().map(c => c.node);
+  assert(next('지운 쪽 남기기').includes('삭제') && JSON.stringify(act.connections['격리된 파드?'].main[0]).includes('지운 쪽 남기기'), 'WF-03: 확인 → 지운 쪽 남기기 → 삭제');
+  const del = act.nodes.find(n => n.name === '삭제').parameters.url, mark = act.nodes.find(n => n.name === '지운 쪽 남기기').parameters;
+  assert(del.includes("$('확인').item.json.pod") && mark.options.response.response.neverError && mark.jsonBody.includes('security.kube-chatops/deleted-by'), 'WF-03: 삭제 주소·지운 쪽 기록');
+}
 
 const inv = load('wf-02-investigate.json');
 const prep = codeOf(inv, '알림 정리');

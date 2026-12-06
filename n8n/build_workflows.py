@@ -1234,6 +1234,10 @@ const evidence = ok ? {
 } : null;
 return [{ json: { ...req, ok, note, evidence, result: ok ? null : 'refused' } }];
 """.replace("__QL__", QUARANTINE_LABEL)
+# 지운 쪽 이름: Slack 이면 Slack 사용자 ID, KubeScope 채널이면 KubeScope 사용자 (이름은 KubeScope 감사 기록에 있다)
+ACT_DELETED_BY = ("={{ JSON.stringify({ metadata: { annotations: { 'security.kube-chatops/deleted-by': "
+                  "(String($json.user_id).startsWith('kubescope:') ? 'KubeScope 사용자' : 'Slack 사용자 ' + String($json.user_id).slice(0, 20))"
+                  " + ' (격리 파드 삭제 버튼, n8n)' } } }) }}")
 ACT_DONE = r"""
 const req = $('확인').item.json;
 const ok = $json.statusCode === 200 || $json.statusCode === 202;
@@ -1395,8 +1399,12 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
          f"={{{{ '{K8S}/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}}}", None, "k8s_actions"),
     code(W, "확인", (880, 200), ACT_CHECK),
     if_true(W, "격리된 파드?", (1100, 200), "={{ $json.ok }}"),
+    # 지우기 직전에 누가 지웠는지 남긴다 (KubeScope 격리 화면이 읽는다). 기록일 뿐이라 실패해도(정책 거절 등) 지우기는 그대로 한다.
+    http(W, "지운 쪽 남기기", (1210, 100), "PATCH",
+         f"={{{{ '{K8S}/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}}}", ACT_DELETED_BY, "k8s_actions",
+         headers={"Content-Type": "application/merge-patch+json"}),
     http(W, "삭제", (1320, 100), "DELETE",
-         f"={{{{ '{K8S}/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}}}", None, "k8s_actions"),
+         f"={{{{ '{K8S}/api/v1/namespaces/' + $('확인').item.json.namespace + '/pods/' + $('확인').item.json.pod }}}}", None, "k8s_actions"),
     code(W, "삭제 결과", (1540, 100), ACT_DONE),
     # 재시작
     if_true(W, "Deployment 조치?", (660, 500), "={{ ['restart', 'scale', 'rollback'].includes($json.op) }}"),
@@ -1439,7 +1447,7 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     ("Deployment 조치?", "제안 사용", 0), ("Deployment 조치?", "답장 정리", 1),
     ("제안 사용", "제안 확인"), ("제안 확인", "제안 유효?"), ("제안 유효?", "Deployment 확인", 0), ("제안 유효?", "답장 정리", 1),
     ("Deployment 확인", "대상 판단"), ("대상 판단", "허용된 대상?"), ("허용된 대상?", "재시작?", 0), ("허용된 대상?", "답장 정리", 1),
-    ("파드 확인", "확인"), ("확인", "격리된 파드?"), ("격리된 파드?", "삭제", 0), ("격리된 파드?", "답장 정리", 1),
+    ("파드 확인", "확인"), ("확인", "격리된 파드?"), ("격리된 파드?", "지운 쪽 남기기", 0), ("지운 쪽 남기기", "삭제"), ("격리된 파드?", "답장 정리", 1),
     ("삭제", "삭제 결과"), ("삭제 결과", "답장 정리"),
     ("재시작?", "재시작 판단", 0), ("재시작?", "현재 파일", 1),
     ("재시작 판단", "재시작 가능?"), ("재시작 가능?", "재시작", 0), ("재시작 가능?", "답장 정리", 1),

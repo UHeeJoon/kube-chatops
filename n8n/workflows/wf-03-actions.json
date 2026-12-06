@@ -142,6 +142,49 @@
       }
     },
     {
+      "id": "eb22545e-ed68-5bef-bef7-22aad7031ba2",
+      "name": "지운 쪽 남기기",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1210,
+        100
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/merge-patch+json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ metadata: { annotations: { 'security.kube-chatops/deleted-by': (String($json.user_id).startsWith('kubescope:') ? 'KubeScope 사용자' : 'Slack 사용자 ' + String($json.user_id).slice(0, 20)) + ' (격리 파드 삭제 버튼, n8n)' } } }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
       "id": "d5c67663-9b3a-5f8f-b4c1-dc22eee793d6",
       "name": "삭제",
       "type": "n8n-nodes-base.httpRequest",
@@ -152,7 +195,7 @@
       ],
       "parameters": {
         "method": "DELETE",
-        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $('확인').item.json.namespace + '/pods/' + $('확인').item.json.pod }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -1066,7 +1109,7 @@
       "main": [
         [
           {
-            "node": "삭제",
+            "node": "지운 쪽 남기기",
             "type": "main",
             "index": 0
           }
@@ -1074,6 +1117,17 @@
         [
           {
             "node": "답장 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "지운 쪽 남기기": {
+      "main": [
+        [
+          {
+            "node": "삭제",
             "type": "main",
             "index": 0
           }
