@@ -16,6 +16,12 @@ def test_namespace_args():
 def test_fixed_and_unknown_tools():
     assert check("loki__security_events", {}, DEMO) is None
     assert check("loki__security_events", {}, NOLOGS) is not None
+    # 보안 도구는 namespace 를 받는다: 묻는 사람이 로그를 볼 수 있는 곳만 (demo 고정이 아니다)
+    shop = AgentScope(namespaces=["shop"], logs=["shop"], metrics=[])
+    assert check("loki__security_events", {"namespace": "shop"}, shop) is None
+    assert check("loki__runtime_judgements", {"namespace": "shop"}, shop) is None
+    assert "권한이 없어" in check("loki__security_events", {"namespace": "kube-system"}, DEMO)
+    assert check("loki__runtime_judgements", {}, shop) is not None  # 생략하면 demo
     assert check("anomaly__detect_anomalies", {}, NOLOGS) is not None
     assert check("runbook__similar_incidents", {"query": "x"}, DEMO) is None  # 서버가 namespaces 로 거른다 (Toolbox 가 덮어씀)
     assert check("runbook__recent_incidents", {}, EMPTY) is not None
@@ -97,3 +103,35 @@ def test_toolbox_blocks_before_calling(monkeypatch):
     tb._clients["k8s"] = Boom()
     text, err = asyncio.run(tb.call("k8s__get_pod_status", {"namespace": "kube-system"}))
     assert err and "권한이 없어" in text and tb.denied == ["k8s__get_pod_status"]
+
+
+def test_snapshot_reads_alert_namespace():
+    """사건 타임라인의 보안 기록은 알림이 가리키는 네임스페이스로 읽는다."""
+    import asyncio
+
+    from app.incidents import snapshot
+
+    class FakeToolbox:
+        tools = [{"name": n} for n in ("loki__waf_blocks", "loki__security_events", "loki__runtime_judgements")]
+        calls: list = []
+
+        async def call(self, name, args):
+            self.calls.append((name, args))
+            return "{}", False
+
+    tb = FakeToolbox()
+    asyncio.run(snapshot(tb, {"alerts": [{"labels": {"alertname": "X", "namespace": "shop"}}]}))
+    got = {n: a.get("namespace") for n, a in tb.calls}
+    assert got == {"loki__waf_blocks": None, "loki__security_events": "shop", "loki__runtime_judgements": "shop"}
+
+
+def test_namespaced_matches_scope():
+    """prefetch 가 namespace 를 채우는 도구 목록은 scope 의 BY_ARG 와 같아야 한다."""
+    from app.prefetch import NAMESPACED, with_namespace
+    from app.scope import BY_ARG
+
+    assert NAMESPACED == set(BY_ARG)
+    assert with_namespace("loki__security_events", {"minutes": 30}, {"namespace": "shop"}) == {"minutes": 30, "namespace": "shop"}
+    assert with_namespace("loki__security_events", {"namespace": "demo"}, {"namespace": "shop"}) == {"namespace": "demo"}
+    assert with_namespace("loki__waf_blocks", {}, {"namespace": "shop"}) == {}
+    assert with_namespace("loki__security_events", {}, {}) == {}

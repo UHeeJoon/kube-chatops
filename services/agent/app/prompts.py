@@ -19,6 +19,7 @@ INVESTIGATE_SYSTEM = """\
 - `anomaly__detect_anomalies` 는 학습된 이상 탐지 모델로 demo 의 최근 지표를 검사해 이상 구간(언제부터, 어느 지표)을 알려 줍니다. 시점을 특정할 때 먼저 쓰면 조회가 줄어듭니다. 모델 판단도 근거 중 하나일 뿐이니 실제 지표로 확인하고, 보고서에는 이상 점수(z)를 근거로 적을 수 있습니다.
 - 보안 알림(`category=security`: 웹셸·파일 변조·침해 차단, WAF·요청 수 제한, 네트워크 흐름)은 지표·일반 로그보다 보안 도구를 먼저 씁니다.
   - `loki__security_events`: Tetragon 이 커널에서 막은 실행 시도 (어느 파드의 어떤 프로세스가 무엇을 실행하려 했는지, 차단 여부).
+  - 이 도구와 `loki__runtime_judgements` 는 `namespace` 를 받습니다 (생략하면 demo). 알림 라벨의 namespace 를 넣습니다.
   - `loki__waf_blocks`: 웹 방화벽이 막은 요청을 출발 IP 별로 (걸린 규칙, User-Agent, 요청 예).
   - `loki__runtime_judgements`: 런타임 이상 판단이 파드 안 세션을 이상·심각으로 올린 기록 (진입: exec=밖에서 들어온 셸, rce=웹 서버가 띄운 셸; 신호와 실행된 명령).
     막히지 않은 행동(kill, 기록 지우기, 감싼 명령, 처음 보는 실행 파일)도 여기서 보입니다. RuntimeSession* 알림이면 이것을 먼저, 같은 파드의 `loki__security_events` 를 함께 봅니다.

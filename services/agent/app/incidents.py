@@ -85,12 +85,13 @@ SCHEMA = (
 # 조사 중 표시가 이보다 오래되면 끝나지 못한 것(파드가 죽음)으로 보고 무시한다. 작업 제한(300초)보다 넉넉하게.
 INFLIGHT_MINUTES = 15
 SEVERITY_RANK = {"critical": 3, "warning": 2, "ok": 1}
-# 타임라인 스냅숏에 쓰는 도구 (있을 때만 부른다. demo 의 보안·요청 기록)
+# 타임라인 스냅숏에 쓰는 도구 (있을 때만 부른다. 보안·요청 기록)
 TIMELINE_TOOLS = (
     ("blocked_requests", "loki__waf_blocks", {"minutes": TIMELINE_MINUTES, "limit": 10}),
     ("kernel_events", "loki__security_events", {"minutes": TIMELINE_MINUTES, "limit": 30}),
     ("runtime_judgements", "loki__runtime_judgements", {"minutes": TIMELINE_MINUTES, "limit": 10}),
 )
+SCOPED_TIMELINE = {"loki__security_events", "loki__runtime_judgements"}
 
 
 def _unwrap(text: str) -> Any:
@@ -132,10 +133,13 @@ async def snapshot(toolbox: Toolbox, alert: dict[str, Any] | None) -> dict[str, 
         out["alerts"] = [{"alertname": (a.get("labels") or {}).get("alertname"), "started_at": a.get("startsAt"),
                           "labels": a.get("labels"), "summary": (a.get("annotations") or {}).get("summary")} for a in alert.get("alerts") or []]
     have = {t["name"] for t in toolbox.tools}
+    # 보안 도구는 알림이 가리키는 네임스페이스의 기록을 읽는다 (없으면 도구 기본값)
+    namespaces = {(a.get("labels") or {}).get("namespace") for a in (alert or {}).get("alerts") or []} - {None, ""}
+    ns = {"namespace": next(iter(namespaces))} if len(namespaces) == 1 else {}
     for key, name, args in TIMELINE_TOOLS:
         if name not in have:
             continue
-        text, is_error = await toolbox.call(name, args)
+        text, is_error = await toolbox.call(name, {**args, **ns} if name in SCOPED_TIMELINE else args)
         out[key] = {"error": _unwrap(text)} if is_error else _unwrap(text)
     return out
 

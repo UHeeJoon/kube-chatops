@@ -44,7 +44,7 @@ async def prefetch(toolbox: Any, alert: dict[str, Any]) -> list[str]:
                 title, checks = "가장 비슷한 런북 (이 알림을 맡은 런북은 없음. 맞지 않을 수 있으니 증상이 같은지 먼저 확인)", []
         parts.append(f"{title}:\n<{tag}>\n{body[:4000]}\n</{tag}>")
         if checks:
-            parts.append(await _run_checks(toolbox, checks))
+            parts.append(await _run_checks(toolbox, [(t, with_namespace(t, a, labels)) for t, a in checks]))
     return parts
 
 
@@ -103,6 +103,16 @@ def split_checks(body: str, names: set[str]) -> tuple[str, list[tuple[str, dict]
     checks = [(t, a) for t, a in parse_checks(found.group(1)) if t in names and not t.startswith("runbook__")][:MAX_CHECKS]
     doc["content"] = content[: found.start()] + "\n" + content[found.end():]
     return body[:start] + json.dumps(doc, ensure_ascii=False), checks
+
+
+# namespace 를 받는 도구 (scope.BY_ARG 와 같다). 런북의 확인 조회는 알림과 무관하게 적혀 있으니, 알림의 namespace 로 읽는다 (없으면 도구 기본값).
+NAMESPACED = {"k8s__get_pod_status", "k8s__get_events", "k8s__describe_deployment", "k8s__rollout_history",
+              "loki__search_logs", "loki__error_summary", "loki__security_events", "loki__runtime_judgements"}
+
+
+def with_namespace(tool: str, args: dict, labels: dict[str, Any]) -> dict:
+    ns = labels.get("namespace")
+    return {**args, "namespace": ns} if tool in NAMESPACED and ns and "namespace" not in args else args
 
 
 async def _run_checks(toolbox: Any, checks: list[tuple[str, dict]]) -> str:

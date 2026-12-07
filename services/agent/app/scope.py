@@ -31,11 +31,9 @@ class Delegation(BaseModel):
 
 # MCP 서버가 namespace 를 생략하면 쓰는 값 (mcp-k8s, mcp-loki 의 기본값과 같다)
 DEFAULT_NAMESPACE = "demo"
-# 네임스페이스를 받지 않고 이 네임스페이스만 읽는 도구 (mcp-loki 의 SECURITY_NAMESPACE·WAF, mcp-anomaly 의 대상 앱)
+# 네임스페이스를 받지 않고 이 네임스페이스만 읽는 도구 (mcp-loki 의 WAF, mcp-anomaly 의 대상 앱)
 FIXED = {
-    "loki__security_events": ("logs", "demo"),
     "loki__waf_blocks": ("logs", "demo"),
-    "loki__runtime_judgements": ("logs", "demo"),
     "anomaly__detect_anomalies": ("metrics", "demo"),
 }
 BY_ARG = {
@@ -45,6 +43,8 @@ BY_ARG = {
     "k8s__rollout_history": "namespaces",
     "loki__search_logs": "logs",
     "loki__error_summary": "logs",
+    "loki__security_events": "logs",
+    "loki__runtime_judgements": "logs",
 }
 # 범위와 관계없는 것: 일반 런북 문서.
 FREE = {"runbook__search_runbooks"}

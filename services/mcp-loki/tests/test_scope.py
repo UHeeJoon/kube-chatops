@@ -9,9 +9,7 @@ from mcp_common.testing import Blocked, assert_tools_scoped
 from app import main
 
 UNSCOPED = {
-    "security_events": "네임스페이스를 받지 않는다. SECURITY_NAMESPACE(demo) 고정이고 결과도 그 값으로 다시 거른다 (아래 시험)",
-    "waf_blocks": "네임스페이스를 받지 않는다. WAF_SELECTOR(demo 의 waf 컨테이너) 고정",
-    "runtime_judgements": "네임스페이스를 받지 않는다. 판단기 로그에서 세션 네임스페이스가 SECURITY_NAMESPACE(demo) 인 줄만 (아래 시험)",
+    "waf_blocks": "네임스페이스를 받지 않는다. WAF_SELECTOR(배포가 정하는 WAF 컨테이너 하나) 고정",
 }
 
 
@@ -22,11 +20,10 @@ def no_backend(monkeypatch):
 
 def test_every_tool_is_scoped_or_reviewed():
     checked = asyncio.run(assert_tools_scoped(main, UNSCOPED))
-    assert checked == ["error_summary", "search_logs"]
+    assert checked == ["error_summary", "runtime_judgements", "search_logs", "security_events"]
 
 
 def test_fixed_selectors_stay_in_demo():
-    assert main.SECURITY_NAMESPACE == "demo"
     assert main.WAF_SELECTOR.startswith('{namespace="demo"')
     assert main.TETRAGON_SELECTOR == '{namespace="kube-system", container="export-stdout"}'
 
@@ -50,8 +47,8 @@ def test_security_events_pod_is_validated(pod):
     assert out.startswith("입력 오류"), out[:200]
 
 
-def test_runtime_judgements_keeps_demo_only(monkeypatch):
-    """판단기 로그에는 모든 네임스페이스의 세션이 있다: demo 의 것만 돌려준다. pod 는 줄 필터를 벗어나지 못한다."""
+def test_runtime_judgements_keeps_asked_namespace_only(monkeypatch):
+    """판단기 로그에는 모든 네임스페이스의 세션이 있다: 물은 네임스페이스의 것만 돌려준다. pod 는 줄 필터를 벗어나지 못한다."""
     import json
 
     seen = {}
