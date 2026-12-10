@@ -821,7 +821,10 @@ const followup = lines.length ? { text: lines.join('\n').slice(0, 2900) } : null
 
 // 결과 카드는 항상 채널에 새 메시지로 올린다 (thread_ts 없음). 요청한 스레드에 달면, 그 카드의 버튼으로 시작한
 // 다음 재학습 결과도 같은 스레드에 달려 오래된 스레드 하나에 계속 쌓인다 (11-27). 승격 진행 상황은 이 카드의 스레드에 달린다.
-return [{ json: { channel: r.slack?.channel ?? null, thread_ts: null, text: title, blocks, followup,
+// KubeScope 채널에도 (mlops 네임스페이스 채널이 고른다). 교체·다시 학습 버튼은 KubeScope 에서 눌러도 같은 규칙(operator)으로 처리된다.
+const kubescope = { kind: 'bot', title: String(title).replace(/:[a-z_]+:\s*/g, '').replace(/[*`]/g, '').slice(0, 280), thread: `mlops-${r.workflow ?? r.version ?? ''}`,
+  severity: r.status === 'Succeeded' ? 'info' : 'warning', labels: { alertname: 'ModelTrained', category: 'mlops', namespace: 'mlops', model: String(r.model ?? 'demo-anomaly') } };
+return [{ json: { channel: r.slack?.channel ?? null, thread_ts: null, text: title, blocks, followup, kubescope,
   audit: { flow: 'wf-04-mlops', result: `training:${r.status}`, workflow: r.workflow, version: r.version ?? null, f1: r.f1 ?? null } } }];
 """
 

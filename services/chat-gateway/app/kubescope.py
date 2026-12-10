@@ -18,8 +18,11 @@ from pydantic import BaseModel, Field
 _LABEL = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _SLACK_LINK = re.compile(r"<(https?://[^|>\s]+)(?:\|([^>]*))?>")
 _MENTION = re.compile(r"<[@#!][^>]*>")
-_EMOJI = {":lock:": "🔒", ":warning:": "⚠️", ":red_circle:": "🔴", ":large_yellow_circle:": "🟡", ":large_green_circle:": "🟢",
-          ":white_circle:": "⚪", ":white_check_mark:": "✅", ":mag:": "🔍", ":hourglass_flowing_sand:": "⏳"}
+# 알림 글의 상태 표시(장애 🔴 · 경고 🟠 · 해소 🟢 · 알림 🔵 · 참고 ⚪)와 결과 표시. 없는 이름은 지워지므로 n8n 이 쓰는 것은 모두 둔다.
+_EMOJI = {":lock:": "🔒", ":warning:": "⚠️", ":red_circle:": "🔴", ":large_orange_circle:": "🟠", ":large_yellow_circle:": "🟡",
+          ":large_green_circle:": "🟢", ":large_blue_circle:": "🔵", ":white_circle:": "⚪", ":white_check_mark:": "✅", ":x:": "❌",
+          ":mag:": "🔍", ":hourglass_flowing_sand:": "⏳", ":no_entry:": "⛔", ":gear:": "⚙️", ":rocket:": "🚀", ":shield:": "🛡️",
+          ":arrows_counterclockwise:": "🔄", ":wastebasket:": "🗑️", ":no_bell:": "🔕"}
 
 
 class Meta(BaseModel):
@@ -56,11 +59,14 @@ def plain(text: str) -> tuple[str, list[dict[str, str]]]:
 
 
 def body_text(text: str, blocks: list[dict[str, Any]] | None) -> str:
-    """blocks 가 있으면 section·context 의 글을 이어 붙이고, 없으면 text."""
+    """blocks 가 있으면 section(글과 근거 칸)·context 의 글을 이어 붙이고, 없으면 text."""
     parts: list[str] = []
     for b in blocks or []:
         if b.get("type") == "section" and isinstance(b.get("text"), dict):
             parts.append(str(b["text"].get("text", "")))
+        if b.get("type") == "section" and isinstance(b.get("fields"), list):
+            # 근거 칸("*이름*\n값") → "이름: 값" 한 줄씩
+            parts.append("\n".join(str(f.get("text", "")).replace("\n", ": ", 1) for f in b["fields"] if isinstance(f, dict)))
         elif b.get("type") == "context":
             parts.extend(str(e.get("text", "")) for e in b.get("elements", []) if isinstance(e, dict))
     return "\n\n".join(p for p in parts if p) or text

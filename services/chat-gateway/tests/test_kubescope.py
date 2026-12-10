@@ -102,3 +102,12 @@ def test_run_of_cleans_and_answer_carries_it():
     assert "run" not in answer(5, "k", "답", None)
     big = run_of({"run": {"tools": [{"tool": "t", "args": {"q": "x" * 2000}} for _ in range(50)]}})
     assert all(t["args"] == {} for t in big["tools"])
+
+
+def test_status_emoji_and_fields_survive():
+    from app.kubescope import body_text, plain
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": ":large_orange_circle: *경고* · x"}},
+              {"type": "section", "fields": [{"type": "mrkdwn", "text": "*지금 값*\n2/3"}, {"type": "mrkdwn", "text": "*시작*\n12월 10일 21:10"}]},
+              {"type": "context", "elements": [{"type": "mrkdwn", "text": ":large_blue_circle: :x: :rocket: 끝"}]}]
+    out, _ = plain(body_text("", blocks))
+    assert out.startswith("🟠 경고 · x") and "지금 값: 2/3" in out and "시작: 12월 10일 21:10" in out and "🔵 ❌ 🚀 끝" in out
