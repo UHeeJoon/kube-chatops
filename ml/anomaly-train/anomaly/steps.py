@@ -272,25 +272,85 @@ def episodes(test: pd.DataFrame, pred: pd.Series, minute: np.ndarray | None) -> 
     평가 데이터는 장애 시작 뒤 애매 구간(AMBIGUOUS_MINUTES 분)이 빠져 있으므로, 지연은 "애매 구간이 끝난 뒤 몇 분 더" 다
     (0 이면 장애 시작 약 3분 안에 잡은 것). 같은 종류의 장애가 5분 넘게 끊기면 다른 건으로 본다.
     """
-    if minute is None or not len(test):
+    found = episode_list(test, pred, minute)
+    if not found:
         return {}
+    delays = [e["late"] for e in found if e["detected"]]
+    out = {"episodes": len(found), "episodes_detected": sum(e["detected"] for e in found),
+           "episodes_missed_kinds": ",".join(sorted({e["kind"] for e in found if not e["detected"]}))}
+    if delays:
+        out |= {"detect_late_minutes_median": float(np.median(delays)), "detect_late_minutes_max": float(max(delays))}
+    return out
+
+
+def episode_list(test: pd.DataFrame, pred: pd.Series, minute: np.ndarray | None) -> list[dict]:
+    """장애 건마다 {kind, start(UTC ISO), minutes, detected, late}. 두 모델을 같은 데이터로 재면 건이 똑같이 나뉘므로
+    (kind, start) 로 맞대어 "지금 모델이 놓쳤고 새 모델이 잡은 건" 을 찾을 수 있다."""
+    if minute is None or not len(test):
+        return []
     frame = pd.DataFrame({"minute": minute, "kind": test["kind"].astype(str).to_numpy(), "label": test["label"].to_numpy(),
                           "pred": pred.astype(bool).to_numpy()})
     frame = frame[frame["label"] == 1].sort_values("minute")
-    found: list[tuple[str, bool, float | None]] = []
+    found: list[dict] = []
     for kind, rows in frame.groupby("kind"):
         group = (rows["minute"].diff() > 5).cumsum()
         for _, ep in rows.groupby(group):
             hit = ep.loc[ep["pred"], "minute"]
-            found.append((kind, len(hit) > 0, float(hit.iloc[0] - ep["minute"].iloc[0]) if len(hit) else None))
-    if not found:
-        return {}
-    delays = [d for _, ok, d in found if ok]
-    out = {"episodes": len(found), "episodes_detected": sum(ok for _, ok, _ in found),
-           "episodes_missed_kinds": ",".join(sorted({k for k, ok, _ in found if not ok}))}
-    if delays:
-        out |= {"detect_late_minutes_median": float(np.median(delays)), "detect_late_minutes_max": float(max(delays))}
-    return out
+            start = int(ep["minute"].iloc[0])
+            found.append({"kind": kind, "start": pd.Timestamp(start * 60, unit="s", tz="UTC").isoformat(),
+                          "minutes": int(len(ep)), "detected": bool(len(hit)),
+                          "late": float(hit.iloc[0] - start) if len(hit) else None})
+    return sorted(found, key=lambda e: e["start"])
+
+
+def scorecard(test: pd.DataFrame, pred: pd.Series, minute: np.ndarray | None) -> dict:
+    """사람이 읽는 결과 카드용 숫자 한 벌. 새 모델과 지금 모델을 같은 데이터로 재서 나란히 놓는다."""
+    y = test["label"]
+    eps = episode_list(test, pred, minute)
+    kinds: dict[str, list[int]] = {}
+    for e in eps:
+        k = kinds.setdefault(e["kind"], [0, 0])
+        k[0] += int(e["detected"])
+        k[1] += 1
+    delays = [e["late"] for e in eps if e["detected"]]
+    fa = false_alarms(y, pred, minute)
+    return {
+        **_metrics(y, pred),
+        "false_alarm_minutes": fa["false_alarm_minutes"],
+        "false_alarms_per_day": fa["false_alarms_per_day"],
+        "episodes": len(eps),
+        "episodes_detected": sum(e["detected"] for e in eps),
+        "late_median": float(np.median(delays)) if delays else None,
+        "late_max": float(max(delays)) if delays else None,
+        "by_kind": kinds,
+        "episode_list": eps,
+    }
+
+
+def episode_changes(new: list[dict], old: list[dict], limit: int = 5) -> dict:
+    """같은 장애 건을 두 모델이 다르게 판정한 것: fixed = 지금 모델은 놓쳤고 새 모델은 잡음, regressed = 그 반대."""
+    old_by = {(e["kind"], e["start"]): e for e in old}
+    fixed, regressed = [], []
+    for e in new:
+        o = old_by.get((e["kind"], e["start"]))
+        if o is None:
+            continue
+        if e["detected"] and not o["detected"]:
+            fixed.append({"kind": e["kind"], "start": e["start"], "minutes": e["minutes"], "late": e["late"]})
+        elif o["detected"] and not e["detected"]:
+            regressed.append({"kind": e["kind"], "start": e["start"], "minutes": e["minutes"], "late": o["late"]})
+    return {"fixed": fixed[:limit], "regressed": regressed[:limit]}
+
+
+def minutes_by_kind(test: pd.DataFrame) -> dict[str, int]:
+    """평가 데이터에 든 장애 종류별 분 수 (학습 데이터 구성이 지난번과 어떻게 다른지 보여 줄 때 쓴다)."""
+    rows = test[test["label"] == 1]["kind"].dropna().astype(str)
+    out: dict[str, int] = {}
+    for ks in rows:
+        for k in ks.split(","):
+            if k:
+                out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items()))
 
 
 REPLAY_HOURS = 24
@@ -362,6 +422,8 @@ def evaluate(run_id: str, test_key: str, min_f1: float) -> bool:
         if e.error_code not in ("RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"):
             raise
         champ = None
+    new_card = scorecard(test, scored["is_anomaly"], minute)
+    champ_card = None
     if champ is None:
         print("champion 없음 (첫 모델)")
         champion_bundle = None
@@ -370,6 +432,7 @@ def evaluate(run_id: str, test_key: str, min_f1: float) -> bool:
         champ_scored = score_frame(champion_bundle, test.reindex(columns=RAW_COLUMNS), minute)
         champion_f1 = _metrics(y, champ_scored["is_anomaly"])["f1"]
         champion_fa = false_alarms(y, champ_scored["is_anomaly"], minute)["false_alarm_minutes"]
+        champ_card = scorecard(test, champ_scored["is_anomaly"], minute)
         print(f"champion v{champ.version} f1={champion_f1} false_alarm_minutes={champion_fa}")
     shadow: dict = {}
     if champion_bundle is not None:
@@ -391,15 +454,16 @@ def evaluate(run_id: str, test_key: str, min_f1: float) -> bool:
     # 평가할 장애가 없으면 F1 은 0 이라 어차피 떨어지지만, 이유가 "모델이 나쁘다" 가 아니라 "잴 것이 없다" 임을 남긴다
     if int(y.sum()) < MIN_EVAL_ANOMALY_MINUTES:
         print(f"평가 데이터의 장애 구간이 {int(y.sum())}분뿐이다 (최소 {MIN_EVAL_ANOMALY_MINUTES}분). 장애 주입 기록이 있는 기간을 포함해 다시 학습해야 한다")
-    passed = (
-        not lost_rules
-        and int(y.sum()) >= MIN_EVAL_ANOMALY_MINUTES
-        and final_recall >= model_m["recall"] - FINAL_RECALL_TOLERANCE
-        and model_m["f1"] >= min_f1
-        and model_m["f1"] >= base_m["f1"] - 0.02
-        and (champion_f1 is None or model_m["f1"] >= champion_f1 - 0.01)
-        and (champion_fa is None or fa["false_alarm_minutes"] <= champion_fa + 1)
-    )
+    checks = pass_checks(model_m, base_m, fa, int(y.sum()), final_recall, lost_rules, min_f1, champion_f1, champion_fa)
+    passed = all(c["ok"] for c in checks)
+    card = {
+        "new": new_card,
+        "champion": champ_card,
+        "champion_version": str(champ.version) if champ is not None else None,
+        **(episode_changes(new_card["episode_list"], champ_card["episode_list"]) if champ_card else {"fixed": [], "regressed": []}),
+        "checks": checks,
+        "eval_minutes_by_kind": minutes_by_kind(test),
+    }
     result = {
         "model": model_m,
         "baseline_zscore": base_m,
@@ -414,6 +478,7 @@ def evaluate(run_id: str, test_key: str, min_f1: float) -> bool:
         **eps,
         **shadow,
         "passed": passed,
+        "card": card,
     }
     with mlflow.start_run(run_id=run_id):
         mlflow.log_metrics({f"test_{k}": v for k, v in model_m.items()})
@@ -429,8 +494,37 @@ def evaluate(run_id: str, test_key: str, min_f1: float) -> bool:
         mlflow.log_dict(result, "evaluation.json")
     print(json.dumps(result, ensure_ascii=False))
     emit("passed", "true" if passed else "false")
-    emit("metrics", result)
+    emit("metrics", {k: v for k, v in result.items() if k != "card"})
     return passed
+
+
+def pass_checks(model_m: dict, base_m: dict, fa: dict, eval_minutes: int, final_recall: float, lost_rules: list,
+                min_f1: float, champion_f1: float | None, champion_fa: int | None) -> list[dict]:
+    """통과 조건 하나하나를 {key, label, ok, value, limit} 로. 결과 카드가 "어느 기준을 몇 대 몇으로 못 넘었나" 를 보여 준다.
+
+    조건: 최소 F1, 기준선보다 크게 나쁘지 않음(0.02 이내), champion 보다 나빠지지 않음(0.01 이내),
+    같은 평가 데이터에서 champion 보다 오탐이 늘지 않음 (1분까지는 표본 흔들림으로 봄), 평가할 장애가 충분함,
+    서빙할 모델의 탐지율이 평가용 모델보다 크게 낮지 않음, 지금 모델의 규칙이 사라지지 않음.
+    """
+    f1 = model_m["f1"]
+    out = [
+        {"key": "eval_minutes", "label": "평가할 장애 구간", "ok": eval_minutes >= MIN_EVAL_ANOMALY_MINUTES,
+         "value": f"{eval_minutes}분", "limit": f"{MIN_EVAL_ANOMALY_MINUTES}분 이상"},
+        {"key": "min_f1", "label": "장애 판정 정확도(F1)", "ok": f1 >= min_f1, "value": f"{f1:.2f}", "limit": f"{min_f1:.2f} 이상"},
+        {"key": "baseline", "label": "단순 기준선(z-score)보다 나쁘지 않음", "ok": f1 >= base_m["f1"] - 0.02,
+         "value": f"{f1:.2f}", "limit": f"{base_m['f1'] - 0.02:.2f} 이상"},
+        {"key": "final_recall", "label": "서빙할 모델의 장애 탐지율", "ok": final_recall >= model_m["recall"] - FINAL_RECALL_TOLERANCE,
+         "value": f"{final_recall:.0%}", "limit": f"{model_m['recall'] - FINAL_RECALL_TOLERANCE:.0%} 이상"},
+        {"key": "lost_rules", "label": "지금 모델의 규칙 유지", "ok": not lost_rules,
+         "value": ", ".join(lost_rules) or "모두 있음", "limit": "빠지는 규칙 없음"},
+    ]
+    if champion_f1 is not None:
+        out.append({"key": "champion_f1", "label": "지금 모델보다 정확도가 낮지 않음", "ok": f1 >= champion_f1 - 0.01,
+                    "value": f"{f1:.2f}", "limit": f"{champion_f1 - 0.01:.2f} 이상"})
+    if champion_fa is not None:
+        out.append({"key": "false_alarms", "label": "지금 모델보다 헛알림이 많지 않음", "ok": fa["false_alarm_minutes"] <= champion_fa + 1,
+                    "value": f"{fa['false_alarm_minutes']}분", "limit": f"{champion_fa + 1}분 이하"})
+    return out
 
 
 # ── register ──
@@ -497,6 +591,8 @@ def summary(workflow: str) -> dict:
             "recall_by_kind": {k.removeprefix("recall_"): v for k, v in m.items() if k.startswith("recall_")},
             "data": {k: p.get(k) for k in ("data_start", "data_end", "train_rows", "test_rows", "test_anomaly_rows")},
         }
+        out["data"]["final_train_rows"] = p.get("final_train_rows")
+        out["card"] = _evaluation_card(run.info.run_id)
         versions = client.search_model_versions(f"name = '{MODEL_NAME}' and run_id = '{run.info.run_id}'")
         if versions:
             mv = versions[0]
@@ -504,10 +600,26 @@ def summary(workflow: str) -> dict:
     try:
         champ = client.get_model_version_by_alias(MODEL_NAME, "champion")
         champ_run = client.get_run(champ.run_id)
-        out["champion"] = {"version": champ.version, "f1": champ_run.data.metrics.get("test_f1")}
+        cp = champ_run.data.params
+        # f1 은 champion 이 자기 학습 때 받은 점수(다른 데이터)다. 비교에는 이번 평가 데이터로 다시 잰 card.champion 을 쓴다
+        out["champion"] = {"version": champ.version, "f1": champ_run.data.metrics.get("test_f1"),
+                           "data": {k: cp.get(k) for k in ("data_start", "data_end", "final_train_rows")},
+                           "eval_minutes_by_kind": (_evaluation_card(champ.run_id) or {}).get("eval_minutes_by_kind")}
     except mlflow.exceptions.MlflowException:
         out["champion"] = None
     return out
+
+
+def _evaluation_card(run_id: str) -> dict | None:
+    """evaluate 가 남긴 evaluation.json 의 card (사람이 읽는 비교 숫자). 예전 run 에는 없다."""
+    try:
+        card = mlflow.artifacts.load_dict(f"runs:/{run_id}/evaluation.json").get("card")
+    except Exception:  # noqa: BLE001 — 카드가 없어도 예전 형식으로 알림은 간다
+        return None
+    for side in ("new", "champion"):  # 건별 목록은 MLflow 에만 둔다. 알림에는 fixed/regressed 로 충분하다
+        if isinstance(card, dict) and isinstance(card.get(side), dict):
+            card[side].pop("episode_list", None)
+    return card
 
 
 def parse_failures(raw: str) -> list[dict]:

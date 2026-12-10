@@ -353,3 +353,64 @@ assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().includes('runti
 assert(pedit(plan6('label-enforce', ['demo/x']), file(dep6 + dep6)).ok === false && pedit(plan6('label-enforce', ['demo/x']), file('labels: {}\n')).ok === false
   && pedit(plan6('label-enforce', ['demo/x']), { statusCode: 404 }).ok === false, '정책 파일: 라벨이 정확히 한 번 있을 때만');
 if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, pl.doc + '---\n' + pdel.doc);
+
+// ---- WF-04 학습 결과 카드: 판정 → 할 일 → 좋아진/나빠진 점 → 같은 데이터 비교 → 바뀐 것, 세부는 스레드 ----
+{
+  const ml = load('wf-04-mlops.json');
+  const card = codeOf(ml, '결과 카드');
+  const textOf = j => JSON.stringify(j.blocks);
+  const base = { status: 'Succeeded', evaluation: 'passed', workflow: 'anomaly-train-x', version: '9', f1: 0.91, precision: 0.87, recall: 0.95,
+    baseline_f1: 0.84, iforest_f1: 0.41, false_alarm_minutes: 3, false_alarm_events: 2, normal_days: 1.8, champion_false_alarm_minutes: 4,
+    replay: { minutes: 1440, new_anomaly_minutes: 22, champion_anomaly_minutes: 25, only_new_in_trouble: 0, only_new_in_quiet: 1, only_champion_in_trouble: 2, only_champion_in_quiet: 2 },
+    recall_by_kind: { leak: 0.88, latency: 0.93 },
+    data: { data_start: '2026-12-03T03:00:00+00:00', data_end: '2026-12-10T03:00:00+00:00', test_anomaly_rows: '142', final_train_rows: String(1440 * 6.1) },
+    champion: { version: '8', f1: 0.89, data: { final_train_rows: String(1440 * 4.2) }, eval_minutes_by_kind: { latency: 60 } },
+    card: {
+      new: { f1: 0.91, false_alarms_per_day: 1.7, episodes: 7, episodes_detected: 7, late_median: 0, late_max: 2, by_kind: { leak: [2, 2], latency: [5, 5] } },
+      champion: { f1: 0.85, false_alarms_per_day: 2.2, episodes: 7, episodes_detected: 6, late_median: 0, late_max: 1, by_kind: { leak: [1, 2], latency: [5, 5] } },
+      champion_version: '8', fixed: [{ kind: 'leak', start: '2026-12-08T05:20:00+00:00', minutes: 20, late: 2 }], regressed: [],
+      checks: [{ key: 'min_f1', label: '장애 판정 정확도(F1)', ok: true, value: '0.91', limit: '0.60 이상' }],
+      eval_minutes_by_kind: { leak: 38, latency: 60 },
+    },
+  };
+  let o = run(card, { body: base })[0].json;
+  let t = textOf(o);
+  assert(/지금 모델\(v8\)이 놓치던 메모리 누수 장애를 잡아서 교체를 권합니다/.test(o.text), '승격 카드: 머리에 판정과 이유');
+  assert(/12월 8일 14:20/.test(t) && /시작 후 5분 안에/.test(t), '승격 카드: 놓쳤던 장애의 시각(KST)과 잡은 시간');
+  assert(/헛알림이 줄어듦/.test(t) && /나빠진 점\* 없음/.test(t), '승격 카드: 좋아진 점과 나빠진 점');
+  assert(/6 \/ 7건/.test(t) && /메모리 누수 장애/.test(t) && /v8 1 \/ 2건/.test(t), '승격 카드: 같은 데이터로 잰 두 모델 비교');
+  assert(/메모리 누수 장애 구간이 처음 들어감 \(38분\)/.test(t) && /4\.2일 → 6\.1일/.test(t), '승격 카드: 바뀐 것 (학습 데이터 구성)');
+  assert(!/champion|challenger|F1 \*0/.test(t) && !/UTC/.test(t), '승격 카드 본문: 영어 별칭·F1 숫자 나열·UTC 없음');
+  assert(o.blocks.some(b => b.type === 'actions' && b.elements.some(e => e.action_id === 'mlops_promote' && /v9 로 교체/.test(e.text.text))), '승격 카드: 교체 버튼');
+  assert(o.followup && /F1 0\.91/.test(o.followup.text) && /교체 기준/.test(o.followup.text), '세부 지표는 스레드 댓글로');
+
+  const worse = { ...base, card: { ...base.card, fixed: [], regressed: [{ kind: 'latency', start: '2026-12-08T05:20:00+00:00', minutes: 5, late: 0 }] } };
+  o = run(card, { body: worse })[0].json;
+  assert(/좋아진 점과 나빠진 점이 함께/.test(o.text) && /지연 장애를 놓침\* \(12월 8일 14:20, 5분간\)/.test(textOf(o)), '나빠진 점이 있으면 권하지 않고 보여 준다');
+
+  const failed = { ...base, evaluation: 'failed', version: undefined, card: { ...base.card, checks: [
+    { key: 'false_alarms', label: '지금 모델보다 헛알림이 많지 않음', ok: false, value: '6분', limit: '5분 이하' },
+    { key: 'min_f1', label: '장애 판정 정확도(F1)', ok: true, value: '0.88', limit: '0.60 이상' }] } };
+  o = run(card, { body: failed })[0].json;
+  t = textOf(o);
+  assert(/새 모델을 쓰지 않기로 했습니다 · 지금 모델보다 헛알림이 많지 않음 기준 미달/.test(o.text) && /할 일 없음/.test(t), '미통과 카드: 이유와 할 일 없음');
+  assert(/6분/.test(t) && /기준 5분 이하/.test(t) && /1 \/ 2개/.test(t), '미통과 카드: 몇 대 몇으로 못 넘었는지');
+  assert(!o.blocks.some(b => b.type === 'actions' && b.elements.some(e => e.action_id === 'mlops_promote')), '미통과 카드에는 교체 버튼이 없다');
+
+  o = run(card, { body: { status: 'Failed', workflow: 'anomaly-train-y', failures: [{ step: 'train', message: 'OOMKilled' }], champion: { version: '8' } } })[0].json;
+  assert(/중간에 멈췄습니다/.test(o.text) && /v8 로 계속/.test(textOf(o)) && o.followup === null, '실패 카드');
+
+  // 예전 형식(card 없음)도 깨지지 않는다
+  o = run(card, { body: { ...base, card: undefined } })[0].json;
+  assert(/비교해 보고 교체하세요/.test(o.text), '예전 형식 결과도 카드가 나온다');
+
+  // 스레드 댓글: 올린 글의 ts 로 단다
+  const fu = run(codeOf(ml, '스레드 댓글'), {}, { 'Slack 글 정리': [{ followup: { text: '세부' } }, { text: 'x' }] },
+    [{ statusCode: 200, body: { channel: 'C1', ts: '111.1' } }, { statusCode: 200, body: { channel: 'C1', ts: '222.2' } }]);
+  assert(fu.length === 1 && fu[0].json.thread_ts === '111.1' && fu[0].json.text === '세부', '스레드 댓글은 followup 이 있는 글에만');
+
+  const st = run(codeOf(ml, '상태 카드'), { statusCode: 200, body: { model_versions: [
+    { version: '9', aliases: ['challenger'], creation_timestamp: Date.parse('2026-12-09T18:05:00Z'), tags: [{ key: 'test_f1', value: '0.91' }] },
+    { version: '8', aliases: ['champion'], creation_timestamp: Date.parse('2026-12-02T18:05:00Z'), tags: [] }] } }, { '요청 정리': { channel_id: 'C', thread_id: 'T', user_id: 'U' } })[0].json;
+  assert(/지금 쓰는 모델 v8 · 교체 대기 v9/.test(st.text) && /12월 10일 03:05/.test(textOf(st)) && !/champion|challenger/.test(textOf(st)), '상태 카드: 한국어 별칭과 KST');
+}
