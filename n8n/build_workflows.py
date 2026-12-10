@@ -313,12 +313,15 @@ const a = firing[0];
 const plain = v => String(v ?? '').replace(/<[^>]*>/g, ' ').slice(0, 300);
 const name = plain(a.labels?.alertname ?? 'alert');
 const summary = plain(a.annotations?.summary);
-// 머리: 심각도(한국어) + 요약(규칙이 쓴 한국어 문장). 알림 이름(영어)은 꼬리로. 여러 개면 대상별 목록
-const what = summary || name;
+// 머리: 심각도(한국어) + 무슨 일. 규칙에 title(사람 말 한 줄)이 있으면 그것, 없으면 summary. 알림 이름(영어)은 꼬리로.
+// 영향·할 일(impact·action)이 있으면 머리 아래 두 줄로 (플랫폼 알림과 같은 칸).
+const what = plain(a.annotations?.title) || summary || name;
+const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '']
+  .filter(Boolean).map(x => '\\n' + x).join('');
 const [icon, label] = sev(String(a.labels?.severity ?? 'warning'));
 const top = `${icon} *${label}* · ${what}${firing.length > 1 ? ` (외 ${firing.length - 1}건)` : ''}`;
 const more = firing.length > 1
-  ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)}: ${plain(x.annotations?.summary)}`.trim()).join('\\n')
+  ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)}: ${plain(x.annotations?.title || x.annotations?.summary)}`.trim()).join('\\n')
   : '';
 const ns = plain(a.labels?.namespace ?? '');
 const meta = `\\n_${ns ? ns + ' · ' : ''}${kst(a.startsAt)} 시작 · 30~60초 뒤 이 스레드에 조사 결과가 달립니다 · ${name}_`;
@@ -334,8 +337,8 @@ const targets = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[
 return [{ json: {
   quarantine: targets[0] ?? null,
   quarantines: targets,
-  title: top + more + meta,
-  parts: { what, more, meta },
+  title: top + body + more + meta,
+  parts: { what, more: body + more, meta },
   // 요약(summary)은 질문에 넣지 않는다 (12-03, 보안 검토 15). 공격자가 정한 글(실행 파일 경로, 요청 경로)이 들어올 수 있어서,
   // agent 가 검사하고 <alert> 데이터로 감싸 넘기는 alert 쪽에만 둔다.
   question: `알림 '${name}' 이(가) 발생했다. 알림 내용은 함께 넘기는 알림 데이터에 있다. 원인을 조사해줘.`,

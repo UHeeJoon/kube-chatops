@@ -478,3 +478,12 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const n = run(codeOf(aud9, '오류 알림 글'), { flow: 'WF-03 actions (승인 조치)', failed_node: '재시작', error: 'boom', execution_id: 5 })[0].json;
   assert(/^:red_circle: \*자동화 실패\* · 끝나지 못함: 조치 버튼/.test(n.text) && /\*할 일:\* KubeScope/.test(n.text) && /실행 5/.test(n.text), '오류 알림: 사람이 겪는 일과 할 일, 기술 정보는 꼬리');
 }
+
+// ---- WF-02 알림 머리: 규칙의 title·impact·action ----
+{
+  const inv3 = load('wf-02-investigate.json');
+  const o = run(codeOf(inv3, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-10T15:02:00Z',
+    labels: { alertname: 'DemoSinglePodAnomaly', namespace: 'demo', severity: 'warning', pod: 'demo-app-599d46d5ff-dsb9x' },
+    annotations: { title: 'demo-app 파드 하나(dsb9x)만 다른 파드와 다르게 움직임', impact: '서비스 전체는 정상 범위', action: '그 파드만 다른 이유 확인', summary: 'x (z = 6.0)' } }] } })[0].json;
+  assert(/^:large_orange_circle: \*경고\* · demo-app 파드 하나\(dsb9x\)만/.test(o.title) && /\n\*영향:\* 서비스 전체는 정상 범위\n\*할 일:\* 그 파드만/.test(o.title) && !/z = 6/.test(o.title), '알림 머리: title, 그 아래 영향·할 일');
+}
