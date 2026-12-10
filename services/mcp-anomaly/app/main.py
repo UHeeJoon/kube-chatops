@@ -24,7 +24,7 @@ from prometheus_client import Counter, Gauge
 from mcp_common import ToolInputError, instrumented, serve, to_json
 
 from .features import FEATURE_QUERIES
-from .pods import POD_QUERIES, pod_findings, pod_rows
+from .pods import DISPLAY, POD_QUERIES, pod_findings, pod_rows
 
 PROM_URL = os.environ.get("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090")
 MODEL_URL = os.environ.get(
@@ -184,6 +184,8 @@ M_ANOMALY = Gauge("anomaly_model_is_anomaly", "마지막 1분 이상 판정 (1=�
 M_SCORE = Gauge("anomaly_model_score", "마지막 1분 IsolationForest 이상 점수 (클수록 이상)")
 M_Z = Gauge("anomaly_model_feature_z", "마지막 1분 특성별 z-score (평소 대비 표준편차, 부호 있음)", ["feature"])
 M_POD_Z = Gauge("anomaly_model_pod_z", "따로 채점했을 때 이상인 파드의 가장 크게 벗어난 특성 z (이상인 파드만)", ["pod", "feature"])
+# 알림 제목에 쓰는 실제 값 (사람이 읽는 단위). kind=this 는 그 파드, others 는 다른 파드들의 중앙값. name·unit 은 특성마다 고정이라 시계열이 늘지 않는다.
+M_POD_VALUE = Gauge("anomaly_model_pod_value", "이상인 파드의 가장 크게 벗어난 값과 다른 파드 값 (사람이 읽는 단위)", ["pod", "feature", "kind", "name", "unit"])
 M_RPS_RATIO = Gauge("anomaly_model_rps_vs_prev_cycle", "마지막 1분 요청 수 / 한 주기(1시간) 전 같은 시점의 요청 수")
 M_INFO = Gauge("anomaly_model_info", "지금 서빙 중인 모델 (값은 항상 1)", ["model_version"])
 M_RUNS = Counter("anomaly_monitor_runs_total", "모니터 판정 횟수", ["status"])
@@ -206,12 +208,18 @@ def _monitor_pods(prom_sync: httpx2.Client, model_sync: httpx2.Client, at: int) 
         M_POD_Z.clear()  # 사라진 파드의 값이 남지 않게
         # "이 파드만 이상" 을 뜻하는 지표다. 모든 파드가 이상이면 서비스 전체 문제이므로 내지 않는다 (합계 판정이 맡는다)
         some = found["anomalous"] if found and len(found["anomalous"]) < found["checked"] else []
+        M_POD_VALUE.clear()
         for f in some:
             M_POD_Z.labels(f["pod"], f["main_signal"]).set(f["z"])
+            name, unit, scale = DISPLAY.get(f.get("raw", ""), (f["main_signal"], "", 1.0))
+            for kind in ("value", "others"):
+                if f.get(kind) is not None:
+                    M_POD_VALUE.labels(f["pod"], f["main_signal"], "this" if kind == "value" else "others", name, unit).set(round(f[kind] * scale, 2))
         M_ANOMALY.labels("pod").set(int(bool(some)))
     except Exception as e:  # noqa: BLE001 — 파드별 판정 실패가 서비스 판정을 막으면 안 된다
         # 실패하면 마지막 값을 지운다. 남겨 두면 "이 파드만 이상" 이 판정 없이 계속 울린다
         M_POD_Z.clear()
+        M_POD_VALUE.clear()
         _forget(M_ANOMALY, "pod")
         M_RUNS.labels("pod_error").inc()
         log.warning("pod monitor failed: %s: %s", type(e).__name__, e)
@@ -236,6 +244,7 @@ def clear_verdict() -> None:
     M_ANOMALY.clear()
     M_Z.clear()
     M_POD_Z.clear()
+    M_POD_VALUE.clear()
     M_SCORE.set(float("nan"))
     M_RPS_RATIO.set(float("nan"))
 

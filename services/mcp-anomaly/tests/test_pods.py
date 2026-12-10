@@ -24,7 +24,7 @@ def test_only_the_bad_pod_is_reported_with_its_raw_value():
     rows = pod_rows(SERIES)
     out = pod_findings(rows, [OK, {"is_anomaly": True, "zscore_anomaly": True, "top_feature": "error_ratio", "top_z": 16.0}])
     assert out["checked"] == 2
-    assert out["anomalous"] == [{"pod": "b", "main_signal": "error_ratio", "z": 16.0, "value": 0.16}]
+    assert out["anomalous"] == [{"pod": "b", "main_signal": "error_ratio", "z": 16.0, "raw": "error_ratio", "value": 0.16, "others": 0.0}]
     assert "일부 파드만" in out["note"]
 
 
@@ -66,3 +66,14 @@ def test_pod_queries_follow_the_service_queries():
         assert (PATH_FILTER in pod_q) == (PATH_FILTER in svc_q), name       # 같은 경로를 뺀다
         assert ("> 300" in pod_q) == ("> 300" in svc_q), name               # 재시작 직후 5분 제외
         assert "by (pod" in pod_q or "by (le, pod" in pod_q, name
+
+
+def test_finding_carries_value_and_other_pods_for_the_alert_title():
+    from app.pods import pod_findings
+    rows = [("a", {"rps": 10.0, "mem_ratio": 0.201}), ("b", {"rps": 10.0, "mem_ratio": 0.16}), ("c", {"rps": 10.0, "mem_ratio": 0.15})]
+    preds = [{"is_anomaly": True, "top_feature": "mem_ratio", "top_z": 6.0}, {"is_anomaly": False}, {"is_anomaly": False}]
+    f = pod_findings(rows, preds)["anomalous"][0]
+    assert f["raw"] == "mem_ratio" and f["value"] == 0.201 and f["others"] == 0.155
+    preds[0] = {"is_anomaly": True, "top_feature": "rps", "top_z": 5.0, "zscore_anomaly": True}
+    f = pod_findings(rows, preds)["anomalous"][0]
+    assert abs(f["value"] - 10.0 / 3) < 1e-3  # 요청 수는 파드 몫으로

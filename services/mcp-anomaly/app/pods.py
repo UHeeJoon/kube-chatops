@@ -47,6 +47,24 @@ def pod_rows(series: dict[str, dict[str, float | None]]) -> list[tuple[str, dict
     ]
 
 
+# 사람이 읽는 이름과 단위 (알림 제목이 "메모리 20.1% (다른 파드 16.0%)" 처럼 쓴다). 값에 곱할 수와 함께.
+DISPLAY = {
+    "rps": ("요청 수", "건/초", 1.0),
+    "error_ratio": ("실패한 요청 비율", "%", 100.0),
+    "p95_seconds": ("응답 시간(느린 쪽 5%)", "ms", 1000.0),
+    "mem_ratio": ("메모리(한도 대비)", "%", 100.0),
+    "mem_growth": ("메모리 증가 속도(한도 대비)", "%/분", 100.0),
+}
+
+
+def _median(xs: list[float]) -> float | None:
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
 def pod_findings(rows: list[tuple[str, dict]], preds: list[dict]) -> dict | None:
     """이상으로 판정된 파드만 추린다. 파드가 둘 미만이면 합계와 같은 말이라 None."""
     if len(rows) < 2:
@@ -61,8 +79,13 @@ def pod_findings(rows: list[tuple[str, dict]], preds: list[dict]) -> dict | None
             continue
         signal = p["top_feature"]
         raw_key = "p95_seconds" if signal == "p95_log_ms" else signal
-        value = row.get(raw_key)
-        bad.append({"pod": pod, "main_signal": signal, "z": p["top_z"], "value": round(value, 4) if value is not None else None})
+        n = len(rows)
+        per_pod = (lambda r: (r.get(raw_key) / n) if raw_key == "rps" and r.get(raw_key) is not None else r.get(raw_key))
+        value = per_pod(row)
+        # 비교 값: 같은 특성의 다른 파드들 중앙값 (요청 수는 파드 몫으로 되돌린다)
+        others = _median([v for (q, r) in rows if q != pod and (v := per_pod(r)) is not None])
+        bad.append({"pod": pod, "main_signal": signal, "z": p["top_z"], "raw": raw_key,
+                    "value": round(value, 4) if value is not None else None, "others": round(others, 4) if others is not None else None})
     bad.sort(key=lambda b: -b["z"])
     out = {"checked": len(rows), "anomalous": bad}
     if bad and len(bad) < len(rows):
