@@ -25,9 +25,9 @@ def text_of(msg):
 def test_default_rule_gets_korean_title_and_family_sentences():
     m = alerts.render(group(), grafana_url="https://grafana.example", now=NOW)
     head = m["blocks"][0]["text"]["text"]
-    assert head == ":large_orange_circle: *경고* · StatefulSet storage/redis-node: 원하는 수만큼 뜨지 않음"
+    assert head == ":large_orange_circle: *경고* · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음"
     t = text_of(m)
-    assert "*영향:* 원하는 수만큼 파드가" in t and "*할 일:* KubeScope 에서 워크로드" in t
+    assert "*영향:* DB·저장소면 복제가 줄어" in t and "*할 일:* 뜨지 못한 파드의 이벤트" in t
     assert "12월 10일 19:12 · 1시간 48분째" in t
     assert "`KubeStatefulSetReplicasMismatch` · 워크로드 · 원문과 확인 명령은 스레드에" in t
     assert "대응 문서" in t and "search=KubeStatefulSetReplicasMismatch" in t
@@ -36,7 +36,7 @@ def test_default_rule_gets_korean_title_and_family_sentences():
 
 def test_resolved_changes_head_and_drops_actions():
     m = alerts.render(group("resolved"), now=NOW)
-    assert m["blocks"][0]["text"]["text"].startswith(":large_green_circle: *해소* · StatefulSet storage/redis-node: 원하는 수만큼 뜨지 않음 · 20:10 해소 (58분)")
+    assert m["blocks"][0]["text"]["text"].startswith(":large_green_circle: *해소* · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음 · 20:10 해소 (58분)")
     assert not any(b["type"] == "actions" for b in m["blocks"]) and "할 일" not in text_of(m)
     assert "58분 동안 이어졌습니다" in alerts.thread_note(group("resolved"), NOW)
 
@@ -69,7 +69,7 @@ def test_many_targets_listed_up_to_three():
              "labels": {"alertname": "KubePodCrashLooping", "severity": "warning", "namespace": "demo", "pod": f"p{i}"},
              "annotations": {"summary": "Pod is crash looping."}} for i in range(5)]
     m = alerts.render(group(alerts_=pods), now=NOW)
-    assert "계속 재시작됨 · 파드 demo/p0, 파드 demo/p1, 파드 demo/p2 외 2개" in m["blocks"][0]["text"]["text"]
+    assert "계속 재시작됨 (CrashLoopBackOff) · 파드 demo/p0, 파드 demo/p1, 파드 demo/p2 외 2개" in m["blocks"][0]["text"]["text"]
 
 
 def test_labels_cannot_inject_slack_markup():

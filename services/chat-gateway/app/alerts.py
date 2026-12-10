@@ -4,7 +4,8 @@
   ① 우리가 쓴 규칙: 어노테이션 title(대상 포함 한 줄)·impact(영향)·action(할 일)·value(단위 붙은 지금 값) 를 그대로 쓴다.
      예전 규칙처럼 title 이 없으면 summary, impact·action 이 없으면 ② 의 묶음 문장.
   ② kube-prometheus-stack 기본 규칙(영어): 알림 이름으로 7묶음(파드·워크로드·노드·볼륨·자원 한도·컨트롤 플레인·모니터링)
-     중 하나를 고르고, 라벨로 대상을 만든다. 자주 오는 것은 TITLES 사전의 한국어 제목.
+     중 하나를 고르고, 라벨로 대상을 만든다. 제목·지금 값(기준)·영향·할 일은 alert_catalog.CATALOG (규칙 이름별).
+     표에 없으면 TITLES 의 제목과 묶음 문장.
   ③ 둘 다 아니면 같은 틀에 영어 요약을 그대로 넣고 할 일은 "대응 문서 확인".
 글: 머리(심각도 + 무슨 일) → 영향·할 일 → 근거 칸(대상, 지금 값, 시작) → 버튼(대응 문서, Grafana, KubeScope) → 꼬리(알림 이름·원문).
 해소되면 새 글 대신 원래 글의 머리를 "해소" 로 고친다 (main.py 가 groupKey → 글 위치를 기억한다).
@@ -16,6 +17,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
+
+from .alert_catalog import CATALOG, fill, value_of
 
 KST = timezone(timedelta(hours=9))
 
@@ -143,6 +146,10 @@ def family(name: str) -> tuple[str, str, str] | None:
 
 def target(labels: dict[str, str]) -> str:
     ns = labels.get("namespace")
+    if re.match(r"^Node", labels.get("alertname", "")):
+        # node-exporter 알림: pod·namespace 는 node-exporter 자신이다. 노드 이름(수집 때 붙인 node), 없으면 주소
+        node = labels.get("node") or re.sub(r":\d+$", "", labels.get("instance", ""))
+        return f"노드 {node}" if node else ""
     for kind, key in TARGET_LABELS:
         if labels.get(key):
             name = labels[key]
@@ -162,21 +169,27 @@ def describe(alert: dict[str, Any]) -> dict[str, str]:
     name = lab.get("alertname", "알림")
     fam = family(name)
     tgt = target(lab)
+    entry = CATALOG.get(name)
+    short = fill(entry.title, lab) if entry else TITLES.get(name, "")
     if ann.get("title"):
         title = ann["title"]
+    elif entry:
+        title = f"{tgt}: {short}" if tgt else short
+        now_value = value_of(entry, ann.get("description") or ann.get("summary") or "")
+        title += f" · {now_value}" if now_value else ""
     elif name in TITLES:
         title = f"{tgt}: {TITLES[name]}" if tgt else TITLES[name]
     elif re.search(r"[가-힣]", ann.get("summary", "")):
         title = ann["summary"]
     else:
         title = f"{name}" + (f" ({tgt})" if tgt else "")
-    known = bool(ann.get("title") or name in TITLES or re.search(r"[가-힣]", ann.get("summary", "")))
-    impact = ann.get("impact") or (fam[1] if fam else "")
-    action = ann.get("action") or (fam[2] if fam else "")
+    known = bool(ann.get("title") or entry or name in TITLES or re.search(r"[가-힣]", ann.get("summary", "")))
+    impact = ann.get("impact") or (entry.impact if entry else "") or (fam[1] if fam else "")
+    action = ann.get("action") or (entry.action if entry else "") or (fam[2] if fam else "")
     if not action:
         action = "대응 문서 확인"
     original = "" if re.search(r"[가-힣]", ann.get("description", "")) and ann.get("title") else one_line(ann.get("description") or ann.get("summary"), 240)
-    return {"name": name, "title": one_line(title, 150), "impact": one_line(impact, 200), "action": one_line(action, 200),
+    return {"name": name, "title": one_line(title, 200), "short": short, "impact": one_line(impact, 200), "action": one_line(action, 200),
             "value": one_line(ann.get("value"), 80), "target": tgt, "family": fam[0] if fam else "", "known": "1" if known else "",
             "runbook": ann.get("runbook_url", ""), "original": "" if re.search(r"[가-힣]", original) else original,
             "untranslated": "" if known else one_line(ann.get("summary") or ann.get("description"), 200)}
@@ -193,7 +206,7 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     d = describe(first)
     lab = first.get("labels") or {}
     icon, word = RESOLVED if resolved else SEV.get(lab.get("severity", ""), SEV["warning"])
-    ns = lab.get("namespace")
+    ns = None if re.match(r"^Node", d["name"]) else lab.get("namespace")  # node-exporter 알림의 namespace 는 exporter 자신
     targets = [describe(a)["target"] for a in firing]
     targets = [t for i, t in enumerate(targets) if t and t not in targets[:i]]
     starts = [s for s in (parse_time(a.get("startsAt")) for a in alerts) if s]
@@ -203,8 +216,8 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
 
     title = d["title"]
     if len(targets) > 1:
-        title = f"{TITLES.get(d['name'], d['title'] if d['known'] else d['name'])} · {', '.join(targets[:3])}" + (f" 외 {len(targets) - 3}개" if len(targets) > 3 else "")
-    title = esc(one_line(title, 150))
+        title = f"{d['short'] or (d['title'] if d['known'] else d['name'])} · {', '.join(targets[:3])}" + (f" 외 {len(targets) - 3}개" if len(targets) > 3 else "")
+    title = esc(one_line(title, 200))
     head = f"{icon} *{word}* · {title}" + (f" ({esc(ns)})" if ns and ns not in title else "")
     if resolved:
         head += f" · {kst(group_end(alerts, now), with_date=False)} 해소 ({duration(start, end)})"
