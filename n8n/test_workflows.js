@@ -498,3 +498,14 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
     null, () => ({ first: () => ({ json: prep4 }) }), { all: () => [{ json: { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-x6hv5', app: 'attack-lab-python', done: true } }] }, {}, Buffer, () => ({}))[0].json;
   assert(/\*무슨 일:\* attack-lab-python 파드\(x6hv5\)에서 권한 상승을 막고 격리/.test(q.title) && (q.title.match(/할 일:/g) ?? []).length === 1 && !/영향:/.test(q.title), '격리 글: 무슨 일은 title, 할 일은 한 번');
 }
+
+// 같은 제목의 알림 여러 건은 한 줄로, 파드 이름을 다시 붙이지 않는다
+{
+  const inv5 = load('wf-02-investigate.json');
+  const mk = bin => ({ status: 'firing', startsAt: '2026-12-10T18:17:30Z', labels: { alertname: 'DemoCompromiseBlocked', namespace: 'demo', severity: 'critical', pod: 'attack-lab-python-7cdb877f66-fdkkt', policy: 'privesc-block', binary: bin },
+    annotations: { title: `attack-lab-python 파드(fdkkt)에서 권한 상승(${bin})을 막고 격리`, summary: 's' } });
+  const same = run(codeOf(inv5, '알림 정리'), { body: { status: 'firing', alerts: [mk('sh'), { ...mk('sh') }] } })[0].json;
+  assert(!/외 1건/.test(same.title) && !/•/.test(same.title), '같은 제목 두 건은 목록 없이 한 줄');
+  const two = run(codeOf(inv5, '알림 정리'), { body: { status: 'firing', alerts: [mk('sh'), mk('chmod')] } })[0].json;
+  assert(/외 1건/.test(two.title) && /\n• attack-lab-python 파드\(fdkkt\)에서 권한 상승\(chmod\)/.test(two.title) && !/• attack-lab-python-7cdb877f66-fdkkt:/.test(two.title), '다른 제목은 목록, 파드 이름 중복 없음');
+}

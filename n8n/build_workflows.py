@@ -319,10 +319,15 @@ const what = plain(a.annotations?.title) || summary || name;
 const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '']
   .filter(Boolean).map(x => '\\n' + x).join('');
 const [icon, label] = sev(String(a.labels?.severity ?? 'warning'));
-const top = `${icon} *${label}* · ${what}${firing.length > 1 ? ` (외 ${firing.length - 1}건)` : ''}`;
-const more = firing.length > 1
-  ? '\\n' + firing.slice(0, 5).map(x => `• ${plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace)}: ${plain(x.annotations?.title || x.annotations?.summary)}`.trim()).join('\\n')
-  : '';
+// 같은 문장은 한 줄로. 제목에 이미 파드(이름 끝 조각)가 있으면 앞에 파드 이름을 다시 붙이지 않는다
+const lines = [...new Set(firing.slice(0, 5).map(x => {
+  const t = plain(x.annotations?.title || x.annotations?.summary);
+  const who = plain(x.labels?.pod ?? x.labels?.service ?? x.labels?.namespace);
+  const tail = who.split('-').pop();
+  return (who && !t.includes(who) && !(tail && t.includes(`(${tail})`)) ? `• ${who}: ${t}` : `• ${t}`).trim();
+}))];
+const more = lines.length > 1 ? '\\n' + lines.join('\\n') : '';
+const top = `${icon} *${label}* · ${what}${lines.length > 1 ? ` (외 ${lines.length - 1}건)` : ''}`;
 const ns = plain(a.labels?.namespace ?? '');
 const meta = `\\n_${ns ? ns + ' · ' : ''}${kst(a.startsAt)} 시작 · 30~60초 뒤 이 스레드에 조사 결과가 달립니다 · ${name}_`;
 // 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
