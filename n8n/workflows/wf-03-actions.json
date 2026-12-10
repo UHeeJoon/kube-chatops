@@ -225,7 +225,7 @@
         100
       ],
       "parameters": {
-        "jsCode": "const req = $('확인').item.json;\nconst ok = $json.statusCode === 200 || $json.statusCode === 202;\nreturn [{ json: { ...req, note: ok ? `:wastebasket: 격리 파드 \\`${req.pod}\\` 를 삭제했습니다 (<@${req.user_id}>).` : `삭제 실패 (${$json.statusCode}).`,\n  result: ok ? 'deleted' : 'delete_failed', done: ok ? `격리 파드 \\`${req.pod}\\` 삭제` : null } }];"
+        "jsCode": "const req = $('확인').item.json;\nconst ok = $json.statusCode === 200 || $json.statusCode === 202;\nreturn [{ json: { ...req, note: ok ? `격리 파드 \\`${req.pod}\\` 를 지웠습니다 (<@${req.user_id}>). 같은 Deployment 의 다른 파드는 그대로입니다.` : `격리 파드를 지우지 못했습니다 (쿠버네티스 ${$json.statusCode}). 잠시 뒤 다시 누르세요.`,\n  result: ok ? 'deleted' : 'delete_failed', done: ok ? `격리 파드 \\`${req.pod}\\` 삭제` : null } }];"
       }
     },
     {
@@ -558,7 +558,7 @@
         380
       ],
       "parameters": {
-        "jsCode": "const req = $('재시작 판단').item.json;\nconst ok = $json.statusCode === 200;\nreturn [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\\`restart\\` ${req.namespace}/${req.deploy}` : null,\n  note: ok ? `:arrows_counterclockwise: <@${req.user_id}> 승인으로 \\`${req.namespace}/${req.deploy}\\` 를 재시작합니다 (파드 ${req.replicas ?? '?'}개를 하나씩 교체, 1분쯤 걸림).`\n    : $json.statusCode === 409 ? `\\`${req.namespace}/${req.deploy}\\` 가 방금 바뀌어(다른 승인으로 재시작 중일 수 있음) 재시작하지 않았습니다. 상태를 본 뒤 필요하면 다시 조사하세요.`\n    : `재시작 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];"
+        "jsCode": "const req = $('재시작 판단').item.json;\nconst ok = $json.statusCode === 200;\nreturn [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\\`restart\\` ${req.namespace}/${req.deploy}` : null,\n  note: ok ? `${req.deploy} 재시작 (<@${req.user_id}> 승인) · 파드 ${req.replicas ?? '?'}개를 하나씩 새로 띄웁니다. 1분쯤 걸리고, 끝나면 이 스레드에 결과를 답니다.`\n    : $json.statusCode === 409 ? `\\`${req.namespace}/${req.deploy}\\` 가 방금 바뀌어(다른 승인으로 재시작 중일 수 있음) 재시작하지 않았습니다. 상태를 본 뒤 필요하면 다시 조사하세요.`\n    : `${req.deploy} 를 재시작하지 못했습니다 (쿠버네티스 ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 160)})` } }];"
       }
     },
     {
@@ -792,7 +792,7 @@
         640
       ],
       "parameters": {
-        "jsCode": "const req = $('파일 고치기').item.json;\nconst ok = [200, 201].includes($json.statusCode);\nconst sha = ok ? $json.body.commit.sha : '';\nreturn [{ json: { ...req, result: ok ? (req.op === 'scale' ? 'scale_committed' : 'rollback_committed') : 'commit_failed',\n  done: ok ? `\\`${req.op}\\` ${req.namespace}/${req.deploy} (${req.what})` : null,\n  note: ok ? `:rocket: <@${req.user_id}> 승인으로 \\`${req.namespace}/${req.deploy}\\` ${req.what} 커밋을 올렸습니다 (파일 \\`${req.manifest}\\`) (<${$json.body.commit.html_url}|${sha.slice(0, 7)}>). 배포 검사 → release → Argo CD 반영까지 3~5분 걸립니다.`\n    : `커밋 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];"
+        "jsCode": "const req = $('파일 고치기').item.json;\nconst ok = [200, 201].includes($json.statusCode);\nconst sha = ok ? $json.body.commit.sha : '';\nreturn [{ json: { ...req, result: ok ? (req.op === 'scale' ? 'scale_committed' : 'rollback_committed') : 'commit_failed',\n  done: ok ? `\\`${req.op}\\` ${req.namespace}/${req.deploy} (${req.what})` : null,\n  note: ok ? `${req.deploy} ${req.op === 'scale' ? '1대 늘리기' : '되돌리기'} (<@${req.user_id}> 승인) · ${req.what}. 배포 저장소에 커밋(<${$json.body.commit.html_url}|${sha.slice(0, 7)}>)했고, 검사 → Argo CD 반영까지 3~5분 걸립니다. 5분 뒤 이 스레드에 결과를 답니다.`\n    : `배포 저장소에 커밋하지 못했습니다 (GitHub ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 160)})` } }];"
       }
     },
     {
@@ -805,7 +805,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "// 스레드 답장 + 실행한 조치의 버튼을 카드에서 빼고 \"누가 언제 승인\" 한 줄로 바꾼다 (두 번 누르지 않게).\nconst it = $json;\nlet card = null;\nif (it.done && it.message_ts && (it.message?.blocks ?? []).length) {\n  const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });\n  const out = [];\n  for (const b of it.message.blocks) {\n    if (b.type !== 'actions') { out.push(b); continue; }\n    const rest = (b.elements ?? []).filter(e => !(e.action_id === it.action?.id && String(e.value) === String(it.action?.value)));\n    if (rest.length !== (b.elements ?? []).length) out.push({ type: 'context', elements: [{ type: 'mrkdwn', text: `:white_check_mark: ${it.done} · <@${it.user_id}> 승인 · ${kst}` }] });\n    if (rest.length) out.push({ ...b, elements: rest });\n  }\n  card = { channel: it.channel_id, ts: it.message_ts, text: it.message?.text || '조치 승인', blocks: out };\n}\n// 실제로 한 조치는 KubeScope 채널에도 (대상의 네임스페이스·이름을 라벨로, 채널 조건이 고른다)\nconst target = {};\nif (it.namespace) target.namespace = String(it.namespace);\nif (it.deploy) target.deployment = String(it.deploy);\nif (it.pod) target.pod = String(it.pod);\nconst kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;\nreturn [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text: it.note || '처리했습니다.', card, kubescope,\n  audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,\n    detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];"
+        "jsCode": "// 스레드 답장 + 실행한 조치의 버튼을 카드에서 빼고 \"누가 언제 승인\" 한 줄로 바꾼다 (두 번 누르지 않게).\nconst it = $json;\nlet card = null;\nif (it.done && it.message_ts && (it.message?.blocks ?? []).length) {\n  const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });\n  const out = [];\n  for (const b of it.message.blocks) {\n    if (b.type !== 'actions') { out.push(b); continue; }\n    const rest = (b.elements ?? []).filter(e => !(e.action_id === it.action?.id && String(e.value) === String(it.action?.value)));\n    if (rest.length !== (b.elements ?? []).length) out.push({ type: 'context', elements: [{ type: 'mrkdwn', text: `:white_check_mark: ${it.done} · <@${it.user_id}> 승인 · ${kst}` }] });\n    if (rest.length) out.push({ ...b, elements: rest });\n  }\n  card = { channel: it.channel_id, ts: it.message_ts, text: it.message?.text || '조치 승인', blocks: out };\n}\n// 실제로 한 조치는 KubeScope 채널에도 (대상의 네임스페이스·이름을 라벨로, 채널 조건이 고른다)\nconst target = {};\nif (it.namespace) target.namespace = String(it.namespace);\nif (it.deploy) target.deployment = String(it.deploy);\nif (it.pod) target.pod = String(it.pod);\nconst kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;\n// 결과 머리: 진행 중(효과는 뒤에 확인) · 완료 · 실행 안 함(거절, 이유와 다음에 할 것) · 실패\nconst r = String(it.result ?? it.op ?? '');\nconst [icon, word] = ['restarted', 'scale_committed', 'rollback_committed'].includes(r) ? [':large_blue_circle:', '진행 중']\n  : r === 'deleted' ? [':large_green_circle:', '완료']\n  : /failed$/.test(r) ? [':red_circle:', '실패']\n  : [':white_circle:', '실행하지 않았습니다'];\nconst text = it.note ? `${icon} *${word}* · ${it.note}` : '처리했습니다.';\n// 진행 중인 조치는 뒤에 결과를 본다: 재시작 90초, 커밋(증설·되돌리기)은 Argo CD 반영을 기다려 5분\nconst effect = word === '진행 중' && it.deploy ? { op: it.op, namespace: it.namespace, deploy: it.deploy, what: it.what ?? null,\n  replicas: it.replicas ?? null, channel: it.channel_id, thread_ts: it.thread_id, wait: it.op === 'restart' ? 90 : 300, at: Date.now() } : null;\nreturn [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text, card, kubescope, effect,\n  audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,\n    detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];"
       }
     },
     {
@@ -940,6 +940,133 @@
         },
         "options": {
           "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "f4751f9c-7cb9-5d31-877a-9f085ca14672",
+      "name": "결과 볼 것?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4180,
+        500
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5095901e-0867-57b0-9842-ac19e630352f",
+              "leftValue": "={{ !!$('답장 정리').item.json.effect }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "1097e924-b543-5a54-8251-ffd8381d9964",
+      "name": "결과 기다리기",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        4400,
+        500
+      ],
+      "parameters": {
+        "amount": "={{ $('답장 정리').item.json.effect.wait }}",
+        "unit": "seconds"
+      },
+      "webhookId": "4039bf59-eb3d-5fc4-b7b8-690f188ed1de"
+    },
+    {
+      "id": "b8cccf7a-ce68-5bdc-a98c-5e1b1d9c90c4",
+      "name": "Deployment 다시 확인",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4620,
+        500
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://kubernetes.default.svc/apis/apps/v1/namespaces/' + $('답장 정리').item.json.effect.namespace + '/deployments/' + $('답장 정리').item.json.effect.deploy }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
+      "id": "6caf3eab-0eab-5266-af89-d80536c83a5b",
+      "name": "결과 글",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4840,
+        500
+      ],
+      "parameters": {
+        "jsCode": "// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.\nconst ef = $('답장 정리').item.json.effect;\nconst res = $json;\nconst d = res.body ?? {};\nconst want = Number(d.spec?.replicas ?? 0);\nconst st = d.status ?? {};\nconst ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);\nconst rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;\nlet ok = res.statusCode === 200 && rolled, pending = '';\nif (res.statusCode === 200 && ef.op === 'scale') {\n  const to = Number((String(ef.what ?? '').match(/→ (\\d+)/) ?? [])[1] ?? 0);\n  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }\n}\nif (res.statusCode === 200 && ef.op === 'rollback') {\n  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];\n  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');\n  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }\n}\nconst mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));\nconst name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;\nconst text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`\n  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \\`@봇 다시 조사해줘\\` 로 물어보세요.`\n  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\nreturn [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];"
+      }
+    },
+    {
+      "id": "8d1f17e0-84ba-5673-91d4-1dc39975d7be",
+      "name": "결과 올리기",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5060,
+        500
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
         }
       }
     }
@@ -1394,6 +1521,55 @@
         [
           {
             "node": "감사 (WF-99)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "결과 볼 것?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "결과 볼 것?": {
+      "main": [
+        [
+          {
+            "node": "결과 기다리기",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "결과 기다리기": {
+      "main": [
+        [
+          {
+            "node": "Deployment 다시 확인",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deployment 다시 확인": {
+      "main": [
+        [
+          {
+            "node": "결과 글",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "결과 글": {
+      "main": [
+        [
+          {
+            "node": "결과 올리기",
             "type": "main",
             "index": 0
           }

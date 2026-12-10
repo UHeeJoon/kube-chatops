@@ -442,3 +442,39 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const err = run(rep, { req, ts: '1.1', statusCode: 502, body: {} })[0].json;
   assert(/조사를 끝내지 못했습니다/.test(err.text), '실패 안내: 다시 요청하는 방법');
 }
+
+// ---- WF-03 조치 결과: 진행 중 → (몇 분 뒤) 완료·아직, 거절·실패는 같은 머리 ----
+{
+  const act3 = load('wf-03-actions.json');
+  const rr = run(codeOf(act3, '재시작 결과'), { statusCode: 200 }, { '재시작 판단': { namespace: 'demo', deploy: 'demo-app', user_id: 'U1', replicas: 2, op: 'restart' } })[0].json;
+  const rep = run(codeOf(act3, '답장 정리'), { ...rr, channel_id: 'C', thread_id: 'T' })[0].json;
+  assert(/^:large_blue_circle: \*진행 중\* · demo-app 재시작 \(<@U1> 승인\) · 파드 2개를/.test(rep.text) && rep.effect?.wait === 90, '재시작: 진행 중 + 90초 뒤 결과 확인');
+  const refused = run(codeOf(act3, '답장 정리'), { channel_id: 'C', thread_id: 'T', note: '이미 실행한 승인입니다.', result: 'refused' })[0].json;
+  assert(/^:white_circle: \*실행하지 않았습니다\* · 이미 실행한/.test(refused.text) && refused.effect === null, '거절: 같은 머리, 결과 확인 없음');
+  const failed = run(codeOf(act3, '답장 정리'), { channel_id: 'C', thread_id: 'T', note: 'x', result: 'restart_failed' })[0].json;
+  assert(/^:red_circle: \*실패\*/.test(failed.text), '실패 머리');
+  const ef = { op: 'restart', namespace: 'demo', deploy: 'demo-app', channel: 'C', thread_ts: 'T', at: Date.now() - 95000 };
+  const dep = (ready, updated, extra = {}) => ({ statusCode: 200, body: { metadata: { generation: 3 }, spec: { replicas: 2, template: { spec: { containers: [{ image: 'x@sha256:aaaaaaaaaaaa1' }] } } }, status: { observedGeneration: 3, readyReplicas: ready, updatedReplicas: updated, ...extra } } });
+  let e = run(codeOf(act3, '결과 글'), dep(2, 2), { '답장 정리': { effect: ef } })[0].json;
+  assert(/^:large_green_circle: \*완료\* · demo-app 재시작이 끝났습니다\. 파드 2개가 모두 준비됐습니다 \(2분 뒤 확인\)/.test(e.text) && e.thread_ts === 'T', '효과 확인: 다 준비되면 완료');
+  e = run(codeOf(act3, '결과 글'), dep(1, 1, { unavailableReplicas: 1 }), { '답장 정리': { effect: ef } })[0].json;
+  assert(/아직 끝나지 않음.*준비된 파드 1\/2개/.test(e.text) && /\*할 일:\*/.test(e.text), '효과 확인: 덜 됐으면 할 일과 함께');
+  e = run(codeOf(act3, '결과 글'), dep(2, 2), { '답장 정리': { effect: { ...ef, op: 'scale', what: 'replicas 2 → 3' } } })[0].json;
+  assert(/아직 replicas 2 입니다/.test(e.text), '증설: Argo CD 반영 전이면 아직');
+}
+
+// ---- WF-06 정책 카드·WF-99 오류 알림: 같은 머리와 할 일 ----
+{
+  const pol6 = load('wf-06-policy.json');
+  const card = run(codeOf(pol6, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's', simulation: { days: 7, attack_hits: 3, normal_hits: 0 }, evidence: [] }] } })[0].json;
+  assert(/^:large_blue_circle: \*정책 제안\*/.test(card.blocks[0].text.text) && /\*할 일:\* 지난 7일 동안 평소 실행에는 한 번도/.test(card.blocks[1].text.text), '정책 카드: 머리 다음에 할 일');
+  const card2 = run(codeOf(pol6, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's', simulation: { days: 7, attack_hits: 3, normal_hits: 4 }, evidence: [] }] } })[0].json;
+  assert(/평소 실행 \*4건\*도 같이 막힙니다/.test(card2.blocks[1].text.text), '정책 카드: 평소 실행이 걸리면 먼저 경고');
+  const ign = card.blocks.at(-2).elements[1];
+  assert(ign.action_id === 'policy_ignore' && ign.confirm, '무시 버튼은 확인을 묻는다');
+  const note = run(codeOf(pol6, '못 한 것'), { channel_id: 'C', thread_id: 'T', op: 'approve', note: ':warning: x' })[0].json;
+  assert(note.text === ':white_circle: *처리하지 않았습니다* · x', '정책: 못 한 것은 같은 머리');
+  const aud9 = load('wf-99-audit.json');
+  const n = run(codeOf(aud9, '오류 알림 글'), { flow: 'WF-03 actions (승인 조치)', failed_node: '재시작', error: 'boom', execution_id: 5 })[0].json;
+  assert(/^:red_circle: \*자동화 실패\* · 끝나지 못함: 조치 버튼/.test(n.text) && /\*할 일:\* KubeScope/.test(n.text) && /실행 5/.test(n.text), '오류 알림: 사람이 겪는 일과 할 일, 기술 정보는 꼬리');
+}

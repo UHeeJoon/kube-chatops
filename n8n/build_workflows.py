@@ -1109,7 +1109,7 @@ POLICY_CARDS = POLICY_LIB + r"""
 const r = $json.body ?? {};
 const channel = r.slack?.channel ?? null;
 if (r.status !== 'Succeeded') {
-  const text = `:x: *정책 제안 학습 실패* · \`${clean(r.workflow, 80)}\`\n${clean(r.failures, 600)}`;
+  const text = `:red_circle: *실패* · 정책 제안 학습이 끝나지 못했습니다. 이번 주에는 새 제안이 없습니다.\n*할 일:* Argo Workflows 에서 \`${clean(r.workflow, 80)}\` 의 실패 단계 로그를 확인 (다음 주 학습은 그대로 돈다)\n_${clean(r.failures, 500)}_`;
   return [{ json: { channel, thread_ts: null, text, audit: { flow: 'wf-06-policy', result: `learn:${clean(r.status, 20)}`, workflow: r.workflow ?? null } } }];
 }
 const out = [];
@@ -1120,25 +1120,30 @@ const runUrl = /^\d{1,20}$/.test(String(mid.experiment_id ?? '')) && /^[a-f0-9]{
 for (const p of (r.proposals ?? []).slice(0, 5)) {
   const id = String(p.id ?? '');
   const bad = /^[a-f0-9]{12}$/.test(id) ? invalid(p.template, p.values) : '제안 id 모양이 아닙니다';
-  if (bad) { out.push({ json: { channel, thread_ts: null, text: `:warning: 정책 제안 하나를 버렸습니다 (${clean(bad, 200)})`, audit: { flow: 'wf-06-policy', result: 'proposal:invalid' } } }); continue; }
+  if (bad) { out.push({ json: { channel, thread_ts: null, text: `:white_circle: *참고* · 정책 제안 하나는 안전 검사에 걸려 카드로 만들지 않았습니다 (${clean(bad, 200)}). 할 일은 없습니다.`, audit: { flow: 'wf-06-policy', result: 'proposal:invalid' } } }); continue; }
   const sim = p.simulation ?? {};
   const ev = (p.evidence ?? []).slice(0, 4).map(e => `• ${clean(e.time, 20)} \`${clean(e.namespace, 40)}/${clean(e.pod, 60)}\` \`${clean(e.process, 110)}\`` + (e.parent ? ` ← \`${clean(e.parent, 40)}\`` : ''));
   const what = p.template === 'exec-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 실행을 종료합니다.`
     : p.template === 'path-delete-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 아래를 지우려 하면 거부하고 그 프로세스를 종료합니다.`
     : `\`${p.values[0]}\` 의 라벨을 \`audit\` → \`enforce\` 로 올립니다 (내려받기·정찰 도구와 패키지 관리자 실행이 종료됩니다).`;
-  const head = `:shield: *정책 제안* · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`;
-  const blocks = [sec(head)];
+  const head = `:large_blue_circle: *정책 제안* · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`;
+  const normal = Number(sim.normal_hits ?? 0);
+  const todo = normal === 0 ? `*할 일:* 지난 ${Number(sim.days ?? 0)}일 동안 평소 실행에는 한 번도 걸리지 않았습니다. 내용이 맞으면 [차단으로 PR], 아니면 [무시]`
+    : `*할 일:* 평소 실행 *${normal}건*도 같이 막힙니다. 아래 기록에서 그 실행이 필요한지 본 뒤 정하세요`;
+  const blocks = [sec(head), sec(todo)];
   blocks.push(sec(`*기록에서 본 것*\n${clean(p.summary, 400)}` + (ev.length ? `\n${ev.join('\n')}` : '')));
-  blocks.push(sec(`*앞으로 이렇게 막자*\n${what}\n*지난 기록에 걸어 보면* (${Number(sim.days ?? 0)}일): 공격 쪽 ${Number(sim.attack_hits ?? 0)}건 · 평소 실행 *${Number(sim.normal_hits ?? 0)}건*`));
+  blocks.push(sec(`*앞으로 이렇게 막자*\n${what}\n*지난 기록에 걸어 보면* (${Number(sim.days ?? 0)}일): 공격 쪽 ${Number(sim.attack_hits ?? 0)}건을 막고, 평소 실행은 *${normal}건* 막습니다`));
   const value = JSON.stringify({ i: id, t: p.template, v: p.values });
   blocks.push({ type: 'actions', elements: [
     { type: 'button', style: 'primary', action_id: 'policy_approve', value, text: { type: 'plain_text', text: '차단으로 PR' },
       confirm: { title: { type: 'plain_text', text: '정책 PR 올리기' }, confirm: { type: 'plain_text', text: 'PR 올리기' }, deny: { type: 'plain_text', text: '취소' },
         text: { type: 'mrkdwn', text: '저장소에 브랜치와 PR 을 만듭니다. 머지는 사람이 리뷰한 뒤에 합니다.' } } },
-    { type: 'button', action_id: 'policy_ignore', value, text: { type: 'plain_text', text: '무시 (다시 제안하지 않음)' } },
+    { type: 'button', action_id: 'policy_ignore', value, text: { type: 'plain_text', text: '무시' },
+      confirm: { title: { type: 'plain_text', text: '제안 무시' }, confirm: { type: 'plain_text', text: '무시' }, deny: { type: 'plain_text', text: '취소' },
+        text: { type: 'mrkdwn', text: '같은 제안을 다시 내지 않습니다.' } } },
     { type: 'button', action_id: 'policy_link', url: runUrl, text: { type: 'plain_text', text: 'MLflow 학습 기록' } },
   ] });
-  blocks.push(ctx(`제안 \`${id}\` · 워크플로 \`${clean(r.workflow, 80)}\` · 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · 승인은 operator 만`));
+  blocks.push(ctx(`제안 ${id} · 승인은 operator 만, 머지는 PR 리뷰 뒤 · 학습 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · \`${clean(r.workflow, 80)}\``));
   // KubeScope 채널에도 올린다: 버튼(차단으로 PR·무시)은 KubeScope 에서 눌러도 같은 규칙(operator, 값 다시 검사)으로 처리된다.
   // 증거가 한 네임스페이스면 그 네임스페이스 채널로, 아니면 KubeScope 의 기타 알림으로 간다.
   const nss = [...new Set((p.evidence ?? []).map(e => clean(e.namespace, 63)).filter(n => /^[a-z0-9-]{1,63}$/.test(n)))];
@@ -1158,11 +1163,11 @@ let op = id === 'policy_approve' ? 'approve' : id === 'policy_ignore' ? 'ignore'
 let v = null, note = '';
 try { v = JSON.parse(String(ev.action?.value ?? '')); } catch (e) { v = null; }
 const pid = String(v?.i ?? '');
-if (op !== 'unknown' && ev.role !== 'operator') { op = 'deny'; note = `:no_entry: 정책 제안의 승인과 무시는 operator 만 할 수 있습니다 (<@${ev.user_id}> 는 ${ev.role}).`; }
+if (op !== 'unknown' && ev.role !== 'operator') { op = 'deny'; note = `정책 제안의 승인과 무시는 operator 만 할 수 있습니다 (<@${ev.user_id}> 는 ${ev.role}).`; }
 else if (op === 'unknown') note = '알 수 없는 버튼입니다.';
 else {
   const bad = /^[a-f0-9]{12}$/.test(pid) ? invalid(v?.t, v?.v) : '제안 id 모양이 아닙니다';
-  if (bad) { op = 'deny'; note = `:warning: 이 제안은 처리할 수 없습니다 (${clean(bad, 200)}).`; }
+  if (bad) { op = 'deny'; note = `이 제안은 안전 검사에 걸려 처리하지 않습니다 (${clean(bad, 200)}).`; }
 }
 return [{ json: { ...ev, op, note, proposal: pid, template: v?.t ?? null, values: Array.isArray(v?.v) ? v.v : [] } }];
 """
@@ -1227,7 +1232,7 @@ return [{ json: { ...p, plan } }];
 POLICY_BRANCH = """
 // main 의 커밋 → 새 브랜치 요청 본문
 const p = $('계획').item.json;
-if ($json.statusCode !== 200) return [{ json: { ...p, ok: false, note: `:warning: 저장소 연결 \\`${p.plan.repo}\\` 로 읽지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). chat-gateway 의 저장소 연결과 GitHub App 설치를 확인하세요.` } }];
+if ($json.statusCode !== 200) return [{ json: { ...p, ok: false, note: `저장소 연결 \\`${p.plan.repo}\\` 로 읽지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). chat-gateway 의 저장소 연결과 GitHub App 설치를 확인하세요.` } }];
 return [{ json: { ...p, ok: true, base_sha: $json.body.object.sha } }];
 """
 POLICY_EDIT = """
@@ -1235,9 +1240,9 @@ POLICY_EDIT = """
 const p = $('브랜치 준비').item.json;
 const made = $('브랜치 만들기').item.json.statusCode;
 if (made === 422) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 가 이미 있습니다. 같은 제안의 PR 이 올라가 있는지 저장소(연결 \\`${p.plan.repo}\\`)에서 확인하세요.` } }];
-if (made !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치를 만들지 못했습니다 (${made}: ${String($('브랜치 만들기').item.json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}).` } }];
+if (made !== 201) return [{ json: { ...p, ok: false, note: `브랜치를 만들지 못했습니다 (${made}: ${String($('브랜치 만들기').item.json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}).` } }];
 const found = $json.statusCode === 200;
-if (!found && !($json.statusCode === 404 && p.plan.mode === 'create')) return [{ json: { ...p, ok: false, note: `:warning: 파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
+if (!found && !($json.statusCode === 404 && p.plan.mode === 'create')) return [{ json: { ...p, ok: false, note: `파일 \\`${p.plan.path}\\` 을 읽지 못했습니다 (GitHub ${$json.statusCode}).` } }];
 const src = found ? Buffer.from($json.body.content, 'base64').toString('utf8') : '';
 let out;
 if (p.plan.mode === 'label') {
@@ -1259,14 +1264,14 @@ POLICY_PR = """
 const p = $('파일 고치기').item.json;
 const committed = $('커밋').item.json.statusCode;
 if (![200, 201].includes(committed)) throw new Error(`GitHub 커밋 실패 ${committed}: ${JSON.stringify($('커밋').item.json.body).slice(0, 300)}`);
-if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `:warning: 브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). 저장소에서 직접 PR 을 열어 주세요.` } }];
+if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). 저장소에서 직접 PR 을 열어 주세요.` } }];
 const n = $json.body.number, url = $json.body.html_url;
 return [{ json: { ...p, ok: true, pr_number: n, pr_url: url, decision: `pr:${n}|${p.template}|${p.values.join(',')}`,
-  note: `:rocket: <@${p.user_id}> 승인으로 PR 을 올렸습니다: <${url}|${String($json.body.base?.repo?.name ?? 'PR').replace(/[`<>*_~|]/g, ' ')}#${n}> · 리뷰 후 머지하면 CI → release → Argo CD 로 반영됩니다.` } }];
+  note: `:large_green_circle: *PR 올림* · <@${p.user_id}> 승인으로 <${url}|${String($json.body.base?.repo?.name ?? 'PR').replace(/[`<>*_~|]/g, ' ')}#${n}> 을 올렸습니다.\n*할 일:* PR 을 리뷰하고 머지 (머지하면 CI → Argo CD 로 반영, 그 전에는 아무것도 바뀌지 않습니다)` } }];
 """
 POLICY_IGNORE = """
 const p = $json;
-return [{ json: { ...p, ok: true, decision: `ignored|${p.template}|${p.values.join(',')}`, note: `:no_bell: <@${p.user_id}> 가 제안 \\`${p.proposal}\\` 을 무시했습니다. 다시 제안하지 않습니다.` } }];
+return [{ json: { ...p, ok: true, decision: `ignored|${p.template}|${p.values.join(',')}`, note: `:white_circle: *무시함* · <@${p.user_id}> 가 제안 ${p.proposal} 을 무시했습니다. 같은 제안은 다시 내지 않습니다.` } }];
 """
 POLICY_TAG_BODY = "={{ JSON.stringify({ name: 'tetragon-policy', key: 'decision.' + $json.proposal, value: $json.decision }) }}"
 POLICY_DONE = r"""
@@ -1274,18 +1279,19 @@ POLICY_DONE = r"""
 const p = $('결정 정리').item.json;
 const saved = $json.statusCode === 200;
 const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-const status = p.op === 'approve' ? `:rocket: *PR #${p.pr_number} 올림* · <@${p.user_id}> 승인 · ${kst}` : `:no_bell: *무시함* · <@${p.user_id}> · ${kst}`;
+const status = p.op === 'approve' ? `:large_green_circle: PR #${p.pr_number} 올림 · <@${p.user_id}> 승인 · ${kst}` : `:white_circle: 무시함 · <@${p.user_id}> · ${kst}`;
 const src = p.message?.blocks ?? [];
 const blocks = src.map(b => b.type === 'actions' && (b.elements ?? []).some(e => String(e.action_id).startsWith('policy_'))
   ? { type: 'context', elements: [{ type: 'mrkdwn', text: status }] } : b);
-return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note + (saved ? '' : `\n:warning: 결정을 MLflow 에 남기지 못했습니다 (${$json.statusCode}). 다음 학습이 같은 제안을 다시 낼 수 있습니다.`),
+return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note + (saved ? '' : `\n:large_orange_circle: 결정을 MLflow 에 남기지 못했습니다 (${$json.statusCode}). 다음 학습이 같은 제안을 다시 낼 수 있습니다.`),
   card: { channel: p.channel_id, ts: src.length ? (p.message_ts ?? null) : null, text: p.message?.text || `정책 제안 ${p.proposal}`, blocks },
   audit: { flow: 'wf-06-policy', result: p.op === 'approve' ? 'approve:pr' : 'ignore', user_id: p.user_id, proposal: p.proposal, template: p.template, values: p.values, pr: p.pr_number ?? null, repo: p.plan?.repo ?? null } } }];
 """
 POLICY_NOTE = """
 // 처리하지 못한 것(권한 없음, 값 거절, 브랜치 있음, 연결이 허용하지 않음)을 그대로 알린다
 const p = $json;
-return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: p.note || '처리하지 못했습니다.',
+const why = String(p.note || '처리하지 못했습니다.').replace(/^:[a-z_]+: /, '');
+return [{ json: { channel: p.channel_id, thread_ts: p.thread_id, text: `:white_circle: *처리하지 않았습니다* · ${why}`,
   audit: { flow: 'wf-06-policy', result: `${p.op}:stopped`, user_id: p.user_id, role: p.role, proposal: p.proposal ?? null } } }];
 """
 AUDIT_06 = """
@@ -1411,7 +1417,7 @@ ACT_DELETED_BY = ("={{ JSON.stringify({ metadata: { annotations: { 'security.kub
 ACT_DONE = r"""
 const req = $('확인').item.json;
 const ok = $json.statusCode === 200 || $json.statusCode === 202;
-return [{ json: { ...req, note: ok ? `:wastebasket: 격리 파드 \`${req.pod}\` 를 삭제했습니다 (<@${req.user_id}>).` : `삭제 실패 (${$json.statusCode}).`,
+return [{ json: { ...req, note: ok ? `격리 파드 \`${req.pod}\` 를 지웠습니다 (<@${req.user_id}>). 같은 Deployment 의 다른 파드는 그대로입니다.` : `격리 파드를 지우지 못했습니다 (쿠버네티스 ${$json.statusCode}). 잠시 뒤 다시 누르세요.`,
   result: ok ? 'deleted' : 'delete_failed', done: ok ? `격리 파드 \`${req.pod}\` 삭제` : null } }];
 """
 ACT_TARGET = r"""
@@ -1455,9 +1461,9 @@ RESTART_DONE = r"""
 const req = $('재시작 판단').item.json;
 const ok = $json.statusCode === 200;
 return [{ json: { ...req, result: ok ? 'restarted' : 'restart_failed', done: ok ? `\`restart\` ${req.namespace}/${req.deploy}` : null,
-  note: ok ? `:arrows_counterclockwise: <@${req.user_id}> 승인으로 \`${req.namespace}/${req.deploy}\` 를 재시작합니다 (파드 ${req.replicas ?? '?'}개를 하나씩 교체, 1분쯤 걸림).`
+  note: ok ? `${req.deploy} 재시작 (<@${req.user_id}> 승인) · 파드 ${req.replicas ?? '?'}개를 하나씩 새로 띄웁니다. 1분쯤 걸리고, 끝나면 이 스레드에 결과를 답니다.`
     : $json.statusCode === 409 ? `\`${req.namespace}/${req.deploy}\` 가 방금 바뀌어(다른 승인으로 재시작 중일 수 있음) 재시작하지 않았습니다. 상태를 본 뒤 필요하면 다시 조사하세요.`
-    : `재시작 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];
+    : `${req.deploy} 를 재시작하지 못했습니다 (쿠버네티스 ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 160)})` } }];
 """
 GIT_EDIT = r"""
 // 배포 저장소의 deployment.yaml 에서 한 줄만 바꾼다. 증설: replicas +1 (최대 4). 롤백: 이미지 digest 를 직전 커밋의 것으로.
@@ -1527,8 +1533,8 @@ const ok = [200, 201].includes($json.statusCode);
 const sha = ok ? $json.body.commit.sha : '';
 return [{ json: { ...req, result: ok ? (req.op === 'scale' ? 'scale_committed' : 'rollback_committed') : 'commit_failed',
   done: ok ? `\`${req.op}\` ${req.namespace}/${req.deploy} (${req.what})` : null,
-  note: ok ? `:rocket: <@${req.user_id}> 승인으로 \`${req.namespace}/${req.deploy}\` ${req.what} 커밋을 올렸습니다 (파일 \`${req.manifest}\`) (<${$json.body.commit.html_url}|${sha.slice(0, 7)}>). 배포 검사 → release → Argo CD 반영까지 3~5분 걸립니다.`
-    : `커밋 실패 (${$json.statusCode}): ${JSON.stringify($json.body?.message ?? '').slice(0, 200)}` } }];
+  note: ok ? `${req.deploy} ${req.op === 'scale' ? '1대 늘리기' : '되돌리기'} (<@${req.user_id}> 승인) · ${req.what}. 배포 저장소에 커밋(<${$json.body.commit.html_url}|${sha.slice(0, 7)}>)했고, 검사 → Argo CD 반영까지 3~5분 걸립니다. 5분 뒤 이 스레드에 결과를 답니다.`
+    : `배포 저장소에 커밋하지 못했습니다 (GitHub ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 160)})` } }];
 """
 ACT_REPLY = r"""
 // 스레드 답장 + 실행한 조치의 버튼을 카드에서 빼고 "누가 언제 승인" 한 줄로 바꾼다 (두 번 누르지 않게).
@@ -1551,9 +1557,45 @@ if (it.namespace) target.namespace = String(it.namespace);
 if (it.deploy) target.deployment = String(it.deploy);
 if (it.pod) target.pod = String(it.pod);
 const kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;
-return [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text: it.note || '처리했습니다.', card, kubescope,
+// 결과 머리: 진행 중(효과는 뒤에 확인) · 완료 · 실행 안 함(거절, 이유와 다음에 할 것) · 실패
+const r = String(it.result ?? it.op ?? '');
+const [icon, word] = ['restarted', 'scale_committed', 'rollback_committed'].includes(r) ? [':large_blue_circle:', '진행 중']
+  : r === 'deleted' ? [':large_green_circle:', '완료']
+  : /failed$/.test(r) ? [':red_circle:', '실패']
+  : [':white_circle:', '실행하지 않았습니다'];
+const text = it.note ? `${icon} *${word}* · ${it.note}` : '처리했습니다.';
+// 진행 중인 조치는 뒤에 결과를 본다: 재시작 90초, 커밋(증설·되돌리기)은 Argo CD 반영을 기다려 5분
+const effect = word === '진행 중' && it.deploy ? { op: it.op, namespace: it.namespace, deploy: it.deploy, what: it.what ?? null,
+  replicas: it.replicas ?? null, channel: it.channel_id, thread_ts: it.thread_id, wait: it.op === 'restart' ? 90 : 300, at: Date.now() } : null;
+return [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text, card, kubescope, effect,
   audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,
     detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];
+"""
+EFFECT = r"""
+// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.
+const ef = $('답장 정리').item.json.effect;
+const res = $json;
+const d = res.body ?? {};
+const want = Number(d.spec?.replicas ?? 0);
+const st = d.status ?? {};
+const ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);
+const rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;
+let ok = res.statusCode === 200 && rolled, pending = '';
+if (res.statusCode === 200 && ef.op === 'scale') {
+  const to = Number((String(ef.what ?? '').match(/→ (\d+)/) ?? [])[1] ?? 0);
+  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }
+}
+if (res.statusCode === 200 && ef.op === 'rollback') {
+  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];
+  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');
+  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }
+}
+const mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));
+const name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;
+const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`
+  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \`@봇 다시 조사해줘\` 로 물어보세요.`
+  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;
+return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];
 """
 AUDIT_03 = """
 return [{ json: { ...$('답장 정리').item.json.audit, slack_status: $('답장').item.json.statusCode, execution_id: $execution.id } }];
@@ -1611,6 +1653,14 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     http(W, "카드 고치기", (3740, 220), "POST", f"{GATEWAY}/slack/update", "={{ JSON.stringify($('답장 정리').item.json.card) }}", "gateway"),
     code(W, "감사 기록", (3960, 300), AUDIT_03),
     call_audit(W, "감사 (WF-99)", (4180, 300)),
+    # 진행 중인 조치의 결과 확인 (재시작 90초, 증설·되돌리기 5분 뒤)
+    if_true(W, "결과 볼 것?", (4180, 500), "={{ !!$('답장 정리').item.json.effect }}"),
+    node(W, "결과 기다리기", "n8n-nodes-base.wait", 1.1, (4400, 500), {"amount": "={{ $('답장 정리').item.json.effect.wait }}", "unit": "seconds"},
+         webhookId=nid(W, "effect-wait/hook")),
+    http(W, "Deployment 다시 확인", (4620, 500), "GET",
+         f"={{{{ '{K8S}/apis/apps/v1/namespaces/' + $('답장 정리').item.json.effect.namespace + '/deployments/' + $('답장 정리').item.json.effect.deploy }}}}", None, "k8s_actions"),
+    code(W, "결과 글", (4840, 500), EFFECT),
+    http(W, "결과 올리기", (5060, 500), "POST", f"{GATEWAY}/slack/post", "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text }) }}", "gateway"),
 ], links(
     ("WF-01 에서 호출", "요청 정리"), ("요청 정리", "격리 파드 삭제?"),
     ("격리 파드 삭제?", "파드 확인", 0), ("격리 파드 삭제?", "Deployment 조치?", 1),
@@ -1627,7 +1677,8 @@ actions = workflow(W, "WF-03 actions (승인 조치)", [
     ("파일 고치기", "커밋할 것?"), ("커밋할 것?", "커밋", 0), ("커밋할 것?", "답장 정리", 1),
     ("커밋", "커밋 결과"), ("커밋 결과", "답장 정리"),
     ("답장 정리", "답장"), ("답장", "카드 고칠 것?"), ("카드 고칠 것?", "카드 고치기", 0), ("카드 고칠 것?", "감사 기록", 1),
-    ("카드 고치기", "감사 기록"), ("감사 기록", "감사 (WF-99)"),
+    ("카드 고치기", "감사 기록"), ("감사 기록", "감사 (WF-99)"), ("감사 기록", "결과 볼 것?"),
+    ("결과 볼 것?", "결과 기다리기", 0), ("결과 기다리기", "Deployment 다시 확인"), ("Deployment 다시 확인", "결과 글"), ("결과 글", "결과 올리기"),
 ))
 
 # ---------------- WF-05 quarantine ----------------
@@ -1668,7 +1719,18 @@ for (const k of Object.keys(seen)) if (now - seen[k] > 30 * 60e3) delete seen[k]
 if (seen[key]) return [];
 seen[key] = now;
 const msg = String(e.error ?? '').replace(/[<>`*_~|]/g, ' ').slice(0, 200);
-return [{ json: { text: `:x: 자동화 흐름 *${String(e.flow).replace(/[<>`*_~|]/g, ' ')}* 가 \`${String(e.failed_node ?? '?').replace(/[<>`*_~|]/g, ' ')}\` 단계에서 실패했습니다. 진행 중이던 조사나 버튼 처리가 끝나지 않았을 수 있습니다.\n_${msg} · 실행 ${e.execution_id ?? '?'}_` } }];
+const flow = String(e.flow).replace(/[<>`*_~|]/g, ' ');
+// 흐름마다 사람이 겪는 일과 할 일 (기술 정보는 꼬리로)
+const KO = [
+  [/WF-01/, '봇에게 한 질문이나 누른 버튼', '답이 없으면 같은 질문을 다시 하거나 버튼을 다시 누르세요'],
+  [/WF-02/, '장애 알림의 조사나 보고서', '알림 스레드에 조사 결과가 없으면 `@봇 다시 조사해줘` 로 요청하세요'],
+  [/WF-03/, '조치 버튼(재시작·되돌리기·늘리기·격리 파드 지우기)', 'KubeScope 에서 대상의 상태를 보고, 되지 않았으면 버튼을 다시 누르세요'],
+  [/WF-04/, '모델 학습 결과나 교체·재학습 버튼', '버튼을 다시 누르거나 MLflow 에서 모델 상태를 확인하세요'],
+  [/WF-05/, '공격 의심 파드 격리', 'KubeScope 에서 그 파드가 격리됐는지 보고, 아니면 직접 격리하세요'],
+  [/WF-06/, '정책 제안 카드나 PR 버튼', '버튼을 다시 누르거나 저장소에 PR 이 생겼는지 확인하세요'],
+];
+const [, what, todo] = KO.find(([re]) => re.test(flow)) ?? [null, '자동화 처리', 'n8n 실행 기록에서 실패 단계를 확인하세요'];
+return [{ json: { text: `:red_circle: *자동화 실패* · 끝나지 못함: ${what}\n*할 일:* ${todo}\n_${flow} · \`${String(e.failed_node ?? '?').replace(/[<>`*_~|]/g, ' ')}\` 단계 · ${msg} · 실행 ${e.execution_id ?? '?'} · 같은 실패는 30분에 한 번만 알립니다_` } }];
 """
 audit = workflow(W, "WF-99 audit (감사 로그)", [
     node(W, "다른 흐름에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 100), {"inputSource": "passthrough"}),
