@@ -266,6 +266,8 @@ def monitor_once(prom_sync: httpx2.Client, model_sync: httpx2.Client) -> dict:
     M_ANOMALY.labels("zscore").set(int(p["zscore_anomaly"]))
     if "traffic_drop" in p:  # v6 부터: 요청 급감 규칙
         M_ANOMALY.labels("traffic_drop").set(int(p["traffic_drop"]))
+    if "mem_high" in p:  # v17 부터: 메모리가 한도의 85% 이상 (메모리 수준은 z 로 판정하지 않는다)
+        M_ANOMALY.labels("mem_high").set(int(p["mem_high"]))
     if p.get("rps_vs_prev_cycle") is not None:  # v10 부터: 한 주기(1시간) 전 같은 시점 대비 요청 수
         M_RPS_RATIO.set(p["rps_vs_prev_cycle"])
     M_SCORE.set(p["score"])

@@ -42,6 +42,10 @@ DROP_RATIO_MIN_STABLE = 0.6
 DROP_RATIO_MIN_ROWS = 300
 MIN_EVAL_ANOMALY_MINUTES = 20  # 평가 데이터에 장애 구간이 이보다 적으면 F1 을 믿을 수 없어 통과시키지 않는다
 FINAL_RECALL_TOLERANCE = 0.05  # 서빙할 모델(정상 구간 전체로 학습)의 장애 탐지율이 평가용 모델보다 이만큼 넘게 낮으면 통과시키지 않는다
+# 메모리 수준은 z 로 판정하지 않고(재시작마다 자리 잡는 수준이 달라 오탐) 한도의 85% 이상일 때만 이상으로 본다 (v17~).
+# 누수는 mem_growth(증가 속도)가 잡는다. 85% 는 컨테이너가 OOM 으로 죽기 전에 알릴 여유.
+Z_EXCLUDE = ["mem_ratio"]
+MEM_HIGH = 0.85
 IFOREST_MIN_Z = 2.0  # IsolationForest 판정은 어느 특성이든 |z| 가 이 값 이상일 때만 인정 (z 한계 4 의 절반)
 CV_BLOCKS = 5
 
@@ -119,11 +123,13 @@ def fit_bundle(train: pd.DataFrame, quantile: float, z_limit: float, seed: int =
     # 특성별 하한(오류율 1%p, 지연 log 0.1, 메모리 1%p, rps 0.5)을 둔다.
     scaler.scale_ = np.maximum(np.sqrt(scaler.var_), SCALE_FLOOR)
     z = standardize(scaler, x)
-    forest = IsolationForest(n_estimators=200, random_state=seed).fit(z)
-    threshold = float(np.quantile(-forest.score_samples(z), quantile))
+    judged = [i for i, f in enumerate(FEATURES) if f not in Z_EXCLUDE]  # 판정에서 뺀 특성은 IsolationForest 에도 넣지 않는다
+    forest = IsolationForest(n_estimators=200, random_state=seed).fit(z[:, judged])
+    threshold = float(np.quantile(-forest.score_samples(z[:, judged]), quantile))
     rps_low = float(np.quantile(x["rps"].dropna(), RPS_LOW_QUANTILE) * RPS_LOW_FACTOR)
     return {"scaler": scaler, "forest": forest, "threshold": threshold, "z_limit": z_limit, "rps_low": rps_low,
-            "features": list(FEATURES), "iforest_min_z": IFOREST_MIN_Z, "rps_drop_ratio": drop_ratio(train, rps_low)}
+            "features": list(FEATURES), "iforest_min_z": IFOREST_MIN_Z, "rps_drop_ratio": drop_ratio(train, rps_low),
+            "z_exclude": list(Z_EXCLUDE), "mem_high": MEM_HIGH}
 
 
 def drop_ratio(train: pd.DataFrame, rps_low: float) -> float | None:

@@ -73,11 +73,25 @@ def score_frame(bundle: dict, raw: pd.DataFrame, minute: np.ndarray | None = Non
     names = bundle.get("features") or FEATURES[: bundle["scaler"].n_features_in_]
     feats = to_features(raw)
     z = standardize(bundle["scaler"], feats[names])
-    score = -bundle["forest"].score_samples(z)  # IsolationForest: 낮을수록 이상 → 부호를 뒤집는다
     abs_z = np.abs(z)
-    top = abs_z.argmax(axis=1)
+    # 수준(level) 특성 중 판정에서 빼는 것 (v17~, 키 없으면 전부 판정). mem_ratio 는 평소에 거의 움직이지 않아 표준편차가
+    # 하한(1%p)에 붙는다. 그래서 재시작 뒤 자리 잡는 수준이 14.7% → 20.1% 로만 바뀌어도 z = 6 이 되어 매 분 이상이 됐다
+    # (12-10 재부팅: 24시간 중 279분 오탐, 재학습해도 새 수준이 학습 데이터의 2% 뿐이라 그대로). 메모리는 누수(증가 속도,
+    # mem_growth)와 한도에 가까움(mem_high) 으로 본다. 판정에서 뺀 특성도 z 는 그대로 내보낸다 (대시보드·설명용).
+    excluded = set(bundle.get("z_exclude") or [])
+    judged = np.array([n not in excluded for n in names])
+    judged_z = abs_z[:, judged] if judged.any() else abs_z
+    judged_names = [n for n, j in zip(names, judged) if j] if judged.any() else list(names)
+    # IsolationForest 도 판정하는 특성만 본다 (v17~ 은 그 특성들로만 학습). 뺀 특성의 수준 이동이 "드문 조합" 으로 잡히지 않게.
+    # 어느 쪽으로 학습했는지는 forest 가 아는 특성 수로 고른다 (예전 모델은 전부).
+    forest_in = z[:, judged] if getattr(bundle["forest"], "n_features_in_", None) == int(judged.sum()) and judged.sum() < len(names) else z
+    score = -bundle["forest"].score_samples(forest_in)  # 낮을수록 이상 → 부호를 뒤집는다
+    top = judged_z.argmax(axis=1)
     iforest = score >= bundle["threshold"]
-    zscore = (abs_z >= bundle["z_limit"]).any(axis=1)
+    zscore = (judged_z >= bundle["z_limit"]).any(axis=1)
+    # 메모리가 한도에 가까움 (v17~): 수준 자체는 한도 대비 고정 경계로 본다. 학습 데이터의 평소 값과 무관하다.
+    mem_high_at = bundle.get("mem_high")
+    mem_high = (feats["mem_ratio"].fillna(0.0).to_numpy() >= mem_high_at) if mem_high_at is not None and "mem_ratio" in feats else np.zeros(len(feats), dtype=bool)
     # 요청 급감: 요청 수는 평소에도 시간대에 따라 크게 오르내려(표준편차가 큼) z-score 의 아래 경계가 음수다.
     # 그래서 0 으로 떨어져도 z 로는 못 잡는다. 학습 기간의 낮은 쪽(1% 지점)의 절반 아래면 이상으로 본다.
     rps_low = bundle.get("rps_low")  # v5 이전 모델에는 없다
@@ -102,22 +116,24 @@ def score_frame(bundle: dict, raw: pd.DataFrame, minute: np.ndarray | None = Non
     # - v6 이전(키 없음): 전부 즉시.
     iforest_ok = iforest
     if bundle.get("iforest_min_z") is not None:
-        iforest_ok = iforest_ok & (abs_z.max(axis=1) >= bundle["iforest_min_z"])
+        iforest_ok = iforest_ok & (judged_z.max(axis=1) >= bundle["iforest_min_z"])
     if bundle.get("iforest_needs_neighbor"):
         iforest_ok = confirm_with_neighbor(iforest_ok, iforest | zscore | drop, minute)
-    top_names = [names[i] for i in top]
+    top_names = [judged_names[i] for i in top]
     top_names = ["rps" if d and not zz else n for n, d, zz in zip(top_names, drop, zscore)]
+    top_names = ["mem_ratio" if h and not zz and not d else n for n, h, zz, d in zip(top_names, mem_high, zscore, drop)]
     return pd.DataFrame(
         {
             "score": score.round(4),
             # 혼합 규칙. IsolationForest 는 학습 기간에 한 번도 변하지 않은 특성(예: 장애 없던 기간의 오류율)으로는
             # 나무를 나누지 못해 그 특성의 급등을 못 본다. 그 빈틈을 특성별 z-score 가 메운다.
-            "is_anomaly": iforest_ok | zscore | drop,
+            "is_anomaly": iforest_ok | zscore | drop | mem_high,
             "iforest_anomaly": iforest,
             "zscore_anomaly": zscore,
             "traffic_drop": drop,
+            "mem_high": mem_high,
             "top_feature": top_names,
-            "top_z": abs_z.max(axis=1).round(2),
+            "top_z": judged_z.max(axis=1).round(2),
             "rps_vs_prev_cycle": ratio.round(2),
             # 특성별 z (부호: + 평소보다 큼, - 작음). 대시보드에서 "왜 이상인지" 를 보여 주는 데 쓴다
             **{f"z_{f}": z[:, i].round(2) for i, f in enumerate(names)},

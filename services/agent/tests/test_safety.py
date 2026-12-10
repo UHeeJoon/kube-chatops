@@ -183,3 +183,14 @@ def test_entities_sent_to_the_search_server_pass_its_format_check():
         assert values, kind
         for v in values:
             assert valid.match(v), (kind, v)
+
+
+def test_ongoing_alert_resent_by_alertmanager_is_the_same_firing():
+    from app.incidents import repeat_answer, same_firing
+    a = lambda *starts: {"alerts": [{"status": "firing", "startsAt": s, "labels": {"alertname": "AnomalyBaselineDrift"}} for s in starts]}  # noqa: E731
+    assert same_firing(a("2026-12-10T10:30:00Z"), a("2026-12-10T10:30:00Z"))      # 4시간 뒤 다시 보낸 같은 알림
+    assert not same_firing(a("2026-12-10T15:00:00Z"), a("2026-12-10T10:30:00Z"))  # 해소됐다 다시 울림 → 다시 조사
+    assert not same_firing(a(), a())                                               # 시작 시각을 모르면 묶지 않는다
+    assert not same_firing({"alerts": [{"startsAt": "0001-01-01T00:00:00Z"}]}, {"alerts": [{"startsAt": "0001-01-01T00:00:00Z"}]})
+    text = repeat_answer("AnomalyBaselineDrift", {"incident_id": 54, "age_seconds": 4 * 3600 + 60, "report": {"headline": "기준 이동"}, "ongoing": True}, 20)
+    assert "이어지고 있어" in text and "4시간 1분 전" in text and "기준 이동" in text

@@ -365,3 +365,30 @@ def test_model_fit_on_all_normal_data_learns_a_recent_baseline_shift():
     z_new = abs(score_frame(new, row)["z_mem_ratio"]).max()
     assert new["scaler"].mean_[i] > old["scaler"].mean_[i] + 0.02
     assert z_old >= 4 and z_new < z_old / 2
+
+
+def test_memory_level_shift_after_restart_is_not_an_anomaly():
+    """12-10 재부팅: 재시작 뒤 메모리가 14.7% → 20.1% 에 평탄하게 자리 잡았다. 수준 이동은 이상이 아니다."""
+    df = synthetic()
+    train, _ = steps.split(df, 0.7)
+    bundle = steps.fit_bundle(train, 0.995, 4.0)
+    shifted = df.iloc[400:460].copy()
+    shifted["mem_ratio"] = 0.201 + np.random.default_rng(1).normal(0, 0.0005, len(shifted))
+    out = score_frame(bundle, shifted.reindex(columns=RAW_COLUMNS))
+    assert out["z_mem_ratio"].abs().min() > 4  # z 는 그대로 보여 준다 (설명·대시보드용)
+    assert out["is_anomaly"].sum() == 0 and (out["top_feature"] != "mem_ratio").all()
+    # 예전 모델(키 없음)은 매 분 이상으로 봤다
+    full = to_features(train.reindex(columns=RAW_COLUMNS))
+    old = {k: v for k, v in bundle.items() if k not in ("z_exclude", "mem_high")}
+    old["forest"] = IsolationForest(n_estimators=200, random_state=42).fit(np.nan_to_num(bundle["scaler"].transform(full.to_numpy())))
+    assert score_frame(old, shifted.reindex(columns=RAW_COLUMNS))["is_anomaly"].all()
+
+
+def test_memory_near_limit_is_an_anomaly():
+    df = synthetic()
+    train, _ = steps.split(df, 0.7)
+    bundle = steps.fit_bundle(train, 0.995, 4.0)
+    high = df.iloc[400:410].copy()
+    high["mem_ratio"] = 0.9
+    out = score_frame(bundle, high.reindex(columns=RAW_COLUMNS))
+    assert out["is_anomaly"].all() and out["mem_high"].all() and (out["top_feature"] == "mem_ratio").all()

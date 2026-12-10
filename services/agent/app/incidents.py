@@ -148,6 +148,9 @@ async def snapshot(toolbox: Toolbox, alert: dict[str, Any] | None) -> dict[str, 
 TARGET_LABELS = ("pod", "deployment", "statefulset", "daemonset", "job_name", "service", "node", "instance", "persistentvolumeclaim")
 
 
+ONGOING_MINUTES = 24 * 60  # 해소 없이 이어지는 같은 알림은 첫 조사 뒤 하루 동안 다시 조사하지 않는다
+
+
 def alert_pods(alert: dict[str, Any] | None) -> set[str]:
     """알림의 대상들 ("라벨=값"). 이름은 예전 그대로 둔다."""
     out: set[str] = set()
@@ -165,9 +168,26 @@ def same_target(new: set[str], old: set[str]) -> bool:
     return new <= old
 
 
+def alert_starts(alert: dict[str, Any] | None) -> set[str]:
+    """울리고 있는 알림들의 시작 시각. Alertmanager 가 해소되지 않은 알림을 다시 보낼 때(repeat_interval)는 처음과 같다."""
+    return {str(a.get("startsAt")) for a in (alert or {}).get("alerts") or []
+            if a.get("startsAt") and not str(a.get("startsAt")).startswith("0001-") and (a.get("status") or "firing") == "firing"}
+
+
+def same_firing(new: dict[str, Any] | None, old: dict[str, Any] | None) -> bool:
+    """해소된 적 없이 이어지는 같은 알림인가: 지금 울리는 것이 모두 앞의 조사 때도 같은 시각부터 울리고 있었다."""
+    starts = alert_starts(new)
+    return bool(starts) and starts <= alert_starts(old)
+
+
 def repeat_answer(alertname: str, prior: dict[str, Any], minutes: int) -> str:
     report = prior.get("report") or {}
     ago = max(1, round(prior["age_seconds"] / 60))
+    if prior.get("ongoing"):
+        since = f"{ago // 60}시간 {ago % 60}분" if ago >= 60 else f"{ago}분"
+        return (f"같은 상황이 이어지고 있어 다시 조사하지 않았습니다 (`{alertname}`, 사건 #{prior['incident_id']}, 첫 조사 {since} 전).\n"
+                f"그때의 결론: {str(report.get('headline') or '')[:300]}\n"
+                "알림이 해소되면 이어서 알리지 않습니다. 상황이 달라졌으면 이 스레드에서 봇을 불러 다시 조사를 요청하세요.")
     return (f"{ago}분 전에 같은 알림(`{alertname}`)을 같은 대상에 대해 조사했습니다 (사건 #{prior['incident_id']}).\n"
             f"그때의 결론: {str(report.get('headline') or '')[:300]}\n"
             f"{minutes}분 안에 다시 온 알림이라 새로 조사하지 않았습니다. 상황이 달라졌으면 이 스레드에서 봇을 불러 다시 조사를 요청하세요.")
@@ -249,6 +269,16 @@ class Incidents:
             for row in await cur.fetchall():
                 if same_target(alert_pods(alert), alert_pods(row["alert"])):
                     return {"incident_id": row["incident_id"], "age_seconds": row["age_seconds"], "report": row["report"]}
+            # 해소되지 않고 이어지는 같은 알림(Alertmanager 가 repeat_interval 마다 다시 보냄)은 더 오래 묶는다.
+            # 12-10: 기준 이동 알림이 4시간마다 다시 와 같은 결론의 조사를 되풀이했다 (조사마다 약 $0.24).
+            cur = await conn.execute(
+                "select r.incident_id, r.alert, r.report, extract(epoch from now() - r.at)::int as age_seconds "
+                "from incident_reports r join incidents i on i.id = r.incident_id "
+                "where r.alertname = %s and i.namespace = %s and r.report is not null and r.at > now() - make_interval(mins => %s) "
+                "order by r.at asc limit 20", (alertname, namespace, ONGOING_MINUTES))
+            for row in await cur.fetchall():
+                if same_target(alert_pods(alert), alert_pods(row["alert"])) and same_firing(alert, row["alert"]):
+                    return {"incident_id": row["incident_id"], "age_seconds": row["age_seconds"], "report": row["report"], "ongoing": True}
         return None
 
     async def claim(self, alert: dict[str, Any], thread_id: str) -> tuple[int | None, dict[str, Any] | None]:
