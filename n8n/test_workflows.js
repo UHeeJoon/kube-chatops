@@ -120,7 +120,7 @@ const qPod = app => ({ metadata: { annotations: { 'security.kube-chatops/origina
 const listOf = (n, app = 'demo-app') => ({ statusCode: 200, body: { items: Array(n).fill(qPod(app)) } });
 assert(run(plan, listOf(1), { ...q, '파드 조회': podRes })[0].json.do === true, '격리 1개: 격리한다');
 const capped = run(plan, listOf(3), { ...q, '파드 조회': podRes })[0].json;
-assert(capped.do === false && /상한/.test(capped.note), '격리 3개: 상한으로 멈춘다');
+assert(capped.do === false && /이미 3개를 격리해서 더 하지 않았습니다 \(자동 격리는 앱마다 3개까지\)/.test(capped.note), '격리 3개: 상한으로 멈춘다');
 assert(run(plan, { statusCode: 403 }, { ...q, '파드 조회': podRes })[0].json.do === true, '목록 조회 실패: 상한 없이 격리한다');
 assert(run(plan, listOf(5, 'attack-lab'), { ...q, '파드 조회': podRes })[0].json.do === true, '다른 앱의 격리 파드는 상한에 세지 않는다');
 const mixed = { statusCode: 200, body: { items: [...listOf(2).body.items, ...listOf(4, 'attack-lab').body.items, { metadata: {} }] } };
@@ -138,7 +138,10 @@ assert(wf05.parameters.mode === 'each' && wf05.parameters.options.waitForSubWork
 const merged = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [
   { namespace: 'demo', pod: 'demo-app-abc-2', done: true, note: '격리함' },
   { namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '격리된 파드가 이미 3개라 자동 격리를 멈춤' }])[0].json;
-assert(/선 조치: 파드 격리\* `demo-app-abc-2`/.test(merged.title) && /격리하지 못함: `demo-app-abc-1` · 격리된 파드가 이미 3개/.test(merged.title), '격리 반영: 된 것과 못 한 것을 모두 글에');
+assert(/공격 의심\* · demo 파드 1개를 격리했습니다/.test(merged.title) && /격리한 파드: `demo-app-abc-2`/.test(merged.title) && /격리 못 함 `demo-app-abc-1`: 격리된 파드가 이미 3개/.test(merged.title), '격리 반영: 된 것과 못 한 것을 모두 글에');
+assert(/\*할 일:\*/.test(merged.title) && /서비스에서 빠지고 새 파드가 대신/.test(merged.title), '격리 글: 할 일과 서비스 영향');
+const onlyBad = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [{ namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '파드가 이미 없어졌습니다' }])[0].json;
+assert(/자동으로 격리하지 못했습니다/.test(onlyBad.title) && /직접 격리할지/.test(onlyBad.title), '격리를 하나도 못 하면 그렇게 머리에');
 assert(/demo-app-abc-2 를 이미 격리/.test(merged.question) && /실패한 파드: demo-app-abc-1/.test(merged.question), '격리 반영: 조사 질문에도');
 const res05 = codeOf(qwf, '결과');
 assert(run(res05, { statusCode: 200 }, { ...q, '격리 계획': { do: true, app: 'demo-app' } })[0].json.done === true, 'WF-05 결과: 라벨 바꾸기 성공');
@@ -413,4 +416,29 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
     { version: '9', aliases: ['challenger'], creation_timestamp: Date.parse('2026-12-09T18:05:00Z'), tags: [{ key: 'test_f1', value: '0.91' }] },
     { version: '8', aliases: ['champion'], creation_timestamp: Date.parse('2026-12-02T18:05:00Z'), tags: [] }] } }, { '요청 정리': { channel_id: 'C', thread_id: 'T', user_id: 'U' } })[0].json;
   assert(/지금 쓰는 모델 v8 · 교체 대기 v9/.test(st.text) && /12월 10일 03:05/.test(textOf(st)) && !/champion|challenger/.test(textOf(st)), '상태 카드: 한국어 별칭과 KST');
+}
+
+// ---- WF-02 조사 보고서: 판정 → 할 일 → 영향 → 원인 한 줄 → 버튼, 세부는 스레드 ----
+{
+  const inv2 = load('wf-02-investigate.json');
+  const rep = codeOf(inv2, '보고서 만들기');
+  const req = { channel_id: 'C1', thread_id: 'T1', started_at: Date.now() - 38000, source: 'alert', route_cost: 0,
+    alert: { commonLabels: { namespace: 'demo' }, alerts: [{ labels: { alertname: 'DemoHighLatency', namespace: 'demo', severity: 'warning' } }] } };
+  const body = { tool_calls: 6, usage: { cost_usd: 0.041, llm_calls: 3 }, stopped_by: 'done', incident: { incident_id: 12, report_no: 1 },
+    report: { status: 'warning', headline: 'demo-app 응답이 평소보다 45배 느림, 원인은 지연 장애 주입', impact: ['느린 응답 1.8초 (평소 0.04초)'],
+      timeline: [{ time: '14:01', event: '지연 주입 시작' }], causes: [{ title: '지연 주입 기능이 켜짐', confidence: 0.9, evidence: ['demo_chaos_active{kind="latency"}=1'] }],
+      actions: [{ type: 'restart', target: 'demo/deployment/demo-app', reason: '주입 상태 초기화 (임시 조치)', risk: 'low' }], data_gaps: ['배포 이력 미확인'], references: [] } };
+  const o = run(rep, { req, ts: '1.1', statusCode: 200, body })[0].json;
+  const t = JSON.stringify(o.blocks);
+  assert(/:large_orange_circle: \*경고\* · demo-app 응답이/.test(o.blocks[0].text.text), '보고서 머리: 한국어 심각도');
+  assert(/\*할 일:\* 재시작 제안 · `demo\/demo-app` \(위험 낮음\)/.test(o.blocks[1].text.text), '보고서: 할 일이 두 번째 줄');
+  assert(/\(확신 높음\) 지연 주입 기능이 켜짐/.test(t) && !/demo_chaos_active/.test(t) && !/\$0\.041/.test(t), '보고서 본문: 원인 한 줄, 근거·비용은 빼고');
+  assert(o.blocks.some(b => b.type === 'actions' && b.elements.some(e => e.text.text === 'demo-app 재시작')), '버튼에 대상 이름');
+  assert(/경과/.test(o.followup.text) && /demo_chaos_active/.test(o.followup.text) && /\$0\.041/.test(o.followup.text) && /배포 이력 미확인/.test(o.followup.text), '세부는 스레드 댓글로');
+  const again = run(rep, { req, ts: '1.1', statusCode: 200, body, attempts: 2 })[0].json;
+  assert(again.followup === null, '전달 재시도로 다시 그릴 때는 댓글을 또 달지 않는다');
+  const fu = run(codeOf(inv2, '세부 댓글'), { statusCode: 200 }, { '보고서 만들기': o });
+  assert(fu.length === 1 && fu[0].json.thread_ts === 'T1', '세부 댓글은 같은 스레드에');
+  const err = run(rep, { req, ts: '1.1', statusCode: 502, body: {} })[0].json;
+  assert(/조사를 끝내지 못했습니다/.test(err.text), '실패 안내: 다시 요청하는 방법');
 }
