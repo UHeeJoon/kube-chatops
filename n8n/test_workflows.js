@@ -487,3 +487,14 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
     annotations: { title: 'demo-app 파드 하나(dsb9x)만 다른 파드와 다르게 움직임', impact: '서비스 전체는 정상 범위', action: '그 파드만 다른 이유 확인', summary: 'x (z = 6.0)' } }] } })[0].json;
   assert(/^:large_orange_circle: \*경고\* · demo-app 파드 하나\(dsb9x\)만/.test(o.title) && /\n\*영향:\* 서비스 전체는 정상 범위\n\*할 일:\* 그 파드만/.test(o.title) && !/z = 6/.test(o.title), '알림 머리: title, 그 아래 영향·할 일');
 }
+
+// 격리 알림 글은 규칙의 영향·할 일을 두 번 넣지 않는다
+{
+  const inv4 = load('wf-02-investigate.json');
+  const prep4 = run(codeOf(inv4, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-10T15:17:00Z',
+    labels: { alertname: 'DemoCompromiseBlocked', namespace: 'demo', severity: 'critical', pod: 'attack-lab-python-7cdb877f66-x6hv5', auto_action: 'quarantine', policy: 'privesc-block' },
+    annotations: { title: 'attack-lab-python 파드(x6hv5)에서 권한 상승을 막고 격리', impact: '실행은 막혔고 파드는 격리했습니다.', action: '조사 결과 확인 뒤 [격리 파드 지우기]', summary: 's' } }] } })[0].json;
+  const q = new Function('$json', '$', '$input', '$execution', 'Buffer', '$getWorkflowStaticData', codeOf(inv4, '격리 반영'))(
+    null, () => ({ first: () => ({ json: prep4 }) }), { all: () => [{ json: { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-x6hv5', app: 'attack-lab-python', done: true } }] }, {}, Buffer, () => ({}))[0].json;
+  assert(/\*무슨 일:\* attack-lab-python 파드\(x6hv5\)에서 권한 상승을 막고 격리/.test(q.title) && (q.title.match(/할 일:/g) ?? []).length === 1 && !/영향:/.test(q.title), '격리 글: 무슨 일은 title, 할 일은 한 번');
+}

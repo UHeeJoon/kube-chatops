@@ -338,7 +338,7 @@ return [{ json: {
   quarantine: targets[0] ?? null,
   quarantines: targets,
   title: top + body + more + meta,
-  parts: { what, more: body + more, meta },
+  parts: { what, body, more, meta },  // 격리 글은 자기 서비스·할 일 줄을 쓰므로 body 를 쓰지 않는다
   // 요약(summary)은 질문에 넣지 않는다 (12-03, 보안 검토 15). 공격자가 정한 글(실행 파일 경로, 요청 경로)이 들어올 수 있어서,
   // agent 가 검사하고 <alert> 데이터로 감싸 넘기는 alert 쪽에만 둔다.
   question: `알림 '${name}' 이(가) 발생했다. 알림 내용은 함께 넘기는 알림 데이터에 있다. 원인을 조사해줘.`,
