@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     github_app_private_key: SecretStr | None = None
     github_token: SecretStr | None = None
     github_api_url: str = "https://api.github.com"
+    # 플랫폼 알림 (Alertmanager webhook → /alerts/platform). 채널이 비면 alert_channel.
+    # 토큰이 있으면 Bearer 로 확인한다. 없으면 네트워크 정책(Alertmanager 파드만 들어옴)에만 기댄다.
+    platform_alert_channel: str = ""
+    alertmanager_token: SecretStr | None = None
+    grafana_url: str = ""
+    kubescope_url: str = ""
     metrics_port: int = 9090
     forward_timeout_seconds: float = 5.0
 

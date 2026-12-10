@@ -1,0 +1,80 @@
+"""플랫폼 알림 → Slack 글. 틀은 하나, 칸은 ① 어노테이션 ② 묶음·사전 ③ 영어 요약 순서로 채운다."""
+
+import json
+from datetime import datetime, timezone
+
+from app import alerts
+
+NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+
+def group(status="firing", alerts_=None, **labels):
+    base = {"alertname": "KubeStatefulSetReplicasMismatch", "severity": "warning", "namespace": "storage", "statefulset": "redis-node"} | labels
+    return {"status": status, "groupKey": "{}:{alertname=\"x\"}", "alerts": alerts_ or [
+        {"status": status, "labels": base, "fingerprint": "f1",
+         "annotations": {"summary": "StatefulSet has not matched the expected number of replicas.",
+                         "description": "StatefulSet storage/redis-node has not matched the expected number of replicas for longer than 15 minutes.",
+                         "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubestatefulsetreplicasmismatch"},
+         "startsAt": "2026-12-10T10:12:00Z", "endsAt": "2026-12-10T11:10:00Z" if status == "resolved" else "0001-01-01T00:00:00Z"}]}
+
+
+def text_of(msg):
+    return json.dumps(msg["blocks"], ensure_ascii=False)
+
+
+def test_default_rule_gets_korean_title_and_family_sentences():
+    m = alerts.render(group(), grafana_url="https://grafana.example", now=NOW)
+    head = m["blocks"][0]["text"]["text"]
+    assert head == ":large_orange_circle: *경고* · StatefulSet storage/redis-node: 원하는 수만큼 뜨지 않음"
+    t = text_of(m)
+    assert "*영향:* 원하는 수만큼 파드가" in t and "*할 일:* KubeScope 에서 워크로드" in t
+    assert "12월 10일 19:12 · 1시간 48분째" in t
+    assert "`KubeStatefulSetReplicasMismatch` · 워크로드 · 원문: StatefulSet storage/redis-node has not" in t
+    assert "대응 문서" in t and "search=KubeStatefulSetReplicasMismatch" in t
+    assert "warning" not in head
+
+
+def test_resolved_changes_head_and_drops_actions():
+    m = alerts.render(group("resolved"), now=NOW)
+    assert m["blocks"][0]["text"]["text"].startswith(":large_green_circle: *해소* · StatefulSet storage/redis-node: 원하는 수만큼 뜨지 않음 · 20:10 해소 (58분)")
+    assert not any(b["type"] == "actions" for b in m["blocks"]) and "할 일" not in text_of(m)
+    assert "58분 동안 이어졌습니다" in alerts.thread_note(group("resolved"), NOW)
+
+
+def test_our_rule_annotations_fill_the_slots():
+    g = group(alerts_=[{"status": "firing", "fingerprint": "a", "startsAt": "2026-12-10T05:03:00Z",
+                        "labels": {"alertname": "AiopsBudgetNearLimit", "severity": "warning", "namespace": "aiops"},
+                        "annotations": {"title": "오늘 LLM 예산의 84% 를 썼습니다", "impact": "다 쓰면 자정까지 AI 조사가 멈춥니다.",
+                                        "action": "같은 알림이 반복되는지 사건 목록에서 확인", "value": "$4.21 / 하루 $5",
+                                        "description": "예산을 다 쓰면 자정까지 조사가 멈춘다."}}])
+    m = alerts.render(g, now=NOW)
+    t = text_of(m)
+    assert m["blocks"][0]["text"]["text"] == ":large_orange_circle: *경고* · 오늘 LLM 예산의 84% 를 썼습니다 (aiops)"
+    assert "*영향:* 다 쓰면 자정까지" in t and "*할 일:* 같은 알림이" in t and "*지금 값*\\n$4.21 / 하루 $5" in t
+    assert "원문" not in t  # 한국어 설명은 꼬리에 다시 붙이지 않는다
+
+
+def test_unknown_rule_keeps_frame_with_english_summary():
+    g = group(alerts_=[{"status": "firing", "fingerprint": "a", "startsAt": "2026-12-10T11:00:00Z",
+                        "labels": {"alertname": "SomethingNew", "severity": "critical", "namespace": "x"},
+                        "annotations": {"summary": "Something is broken."}}])
+    m = alerts.render(g, now=NOW)
+    t = text_of(m)
+    assert m["blocks"][0]["text"]["text"].startswith(":red_circle: *장애* · SomethingNew")
+    assert "*할 일:* 대응 문서 확인" in t and "Something is broken." in t and "아직 한국어 설명이 없는 알림" in t
+
+
+def test_many_targets_listed_up_to_three():
+    pods = [{"status": "firing", "fingerprint": str(i), "startsAt": "2026-12-10T11:00:00Z",
+             "labels": {"alertname": "KubePodCrashLooping", "severity": "warning", "namespace": "demo", "pod": f"p{i}"},
+             "annotations": {"summary": "Pod is crash looping."}} for i in range(5)]
+    m = alerts.render(group(alerts_=pods), now=NOW)
+    assert "계속 재시작됨 · 파드 demo/p0, 파드 demo/p1, 파드 demo/p2 외 2개" in m["blocks"][0]["text"]["text"]
+
+
+def test_labels_cannot_inject_slack_markup():
+    g = group(alerts_=[{"status": "firing", "fingerprint": "a", "startsAt": "2026-12-10T11:00:00Z",
+                        "labels": {"alertname": "KubePodNotReady", "severity": "warning", "namespace": "demo", "pod": "<!channel>*x*"},
+                        "annotations": {}}])
+    t = text_of(alerts.render(g, now=NOW))
+    assert "<!channel>" not in t and "&lt;!channel&gt;" in t

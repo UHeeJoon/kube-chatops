@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
-from . import kubescope, repos
+from . import alerts, kubescope, repos
 from .config import settings
 
 
@@ -55,6 +55,7 @@ MIRRORS = Counter("gateway_kubescope_posts_total", "KubeScope 채널로 함께 �
 QUESTIONS = Counter("gateway_kubescope_questions_total", "KubeScope 채널에서 온 질문", ["status"])
 ACTIONS = Counter("gateway_kubescope_actions_total", "KubeScope 채널에서 누른 버튼", ["status"])
 REPO_CALLS = Counter("gateway_repo_calls_total", "저장소 연결로 들어온 GitHub 호출", ["connection", "method", "result"])
+PLATFORM = Counter("gateway_platform_alerts_total", "Alertmanager 에서 받은 플랫폼 알림 묶음", ["status", "result"])
 ANSWERS = Counter("gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", ["method", "status"])
 
 bolt = AsyncApp(token=settings.slack_bot_token.get_secret_value())
@@ -460,6 +461,77 @@ async def slack_update(body: UpdateIn):
     else:
         _later(_mirror_update(resp["channel"], body.ts, body.text, body.blocks))
     return {"ok": True, "channel": resp["channel"], "ts": resp["ts"]}
+
+
+# ---- 플랫폼 알림 (Alertmanager webhook) ----
+# 묶음(groupKey)마다 Slack 글 하나. 처음 울리면 새 글, 다시 오면 같은 글을 고치고, 해소되면 머리를 "해소" 로 고친다.
+# 글 위치는 메모리에 두고, gateway 가 재시작해 잊었으면 채널의 최근 글에서 메타데이터(묶음 해시)로 찾는다.
+# 그래도 못 찾으면 새 글을 올린다 (해소 알림이 사라지는 것보다 낫다).
+_alert_posts: OrderedDict[str, dict[str, str]] = OrderedDict()
+
+
+def _group_id(group: dict[str, Any]) -> str:
+    import hashlib
+    return hashlib.sha256(str(group.get("groupKey") or json.dumps(group.get("groupLabels") or {}, sort_keys=True)).encode()).hexdigest()[:24]
+
+
+def require_alertmanager(authorization: str = Header(default="")) -> None:
+    token = settings.alertmanager_token
+    if token is None:
+        return  # 네트워크 정책이 Alertmanager 만 들여보낸다
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {token.get_secret_value()}".encode()):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+async def _find_alert_post(channel: str, gid: str) -> dict[str, str] | None:
+    try:
+        resp = await bolt.client.conversations_history(channel=channel, limit=200, include_all_metadata=True)
+    except Exception as e:  # noqa: BLE001 — 권한(channels:history)이 없으면 새 글로
+        log.warning("alert post lookup failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
+        return None
+    for msg in resp.get("messages", []):
+        md = msg.get("metadata") or {}
+        if md.get("event_type") == "platform_alert" and (md.get("event_payload") or {}).get("group") == gid:
+            return {"channel": channel, "ts": msg["ts"]}
+    return None
+
+
+@api.post("/alerts/platform", dependencies=[Depends(require_alertmanager)])
+async def platform_alert(request: Request):
+    group = await request.json()
+    status = "resolved" if group.get("status") == "resolved" else "firing"
+    channel = settings.platform_alert_channel or settings.alert_channel
+    if not channel:
+        raise HTTPException(status_code=400, detail="PLATFORM_ALERT_CHANNEL/ALERT_CHANNEL 이 없습니다")
+    msg = alerts.render(group, grafana_url=settings.grafana_url, kubescope_url=settings.kubescope_url)
+    gid = _group_id(group)
+    where = _alert_posts.get(gid) or await _find_alert_post(channel, gid)
+    metadata = {"event_type": "platform_alert", "event_payload": {"group": gid, "status": status}}
+    try:
+        if where:
+            await bolt.client.chat_update(channel=where["channel"], ts=where["ts"], text=msg["text"], blocks=msg["blocks"], metadata=metadata)
+            fired = [a.get("fingerprint") for a in group.get("alerts") or [] if a.get("status") == "firing"]
+            if status == "resolved" or where.get("fired") != ",".join(sorted(map(str, fired))):
+                await bolt.client.chat_postMessage(channel=where["channel"], thread_ts=where["ts"], text=alerts.thread_note(group))
+            where = {**where, "fired": ",".join(sorted(map(str, fired)))}
+            result = "updated"
+        else:
+            resp = await bolt.client.chat_postMessage(channel=channel, text=msg["text"], blocks=msg["blocks"], metadata=metadata,
+                                                      unfurl_links=False, unfurl_media=False)
+            fired = [a.get("fingerprint") for a in group.get("alerts") or [] if a.get("status") == "firing"]
+            where = {"channel": resp["channel"], "ts": resp["ts"], "fired": ",".join(sorted(map(str, fired)))}
+            result = "posted"
+    except Exception as e:  # noqa: BLE001
+        PLATFORM.labels(status, "error").inc()
+        raise HTTPException(status_code=502, detail=f"slack: {e}") from e
+    if status == "resolved":
+        _alert_posts.pop(gid, None)
+    else:
+        _alert_posts[gid] = where
+        while len(_alert_posts) > 500:
+            _alert_posts.popitem(last=False)
+    PLATFORM.labels(status, result).inc()
+    return {"ok": True, "result": result, "ts": where["ts"]}
 
 
 # ---- 저장소 연결 ----
