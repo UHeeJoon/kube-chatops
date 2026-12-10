@@ -29,7 +29,7 @@ def test_default_rule_gets_korean_title_and_family_sentences():
     t = text_of(m)
     assert "*영향:* 원하는 수만큼 파드가" in t and "*할 일:* KubeScope 에서 워크로드" in t
     assert "12월 10일 19:12 · 1시간 48분째" in t
-    assert "`KubeStatefulSetReplicasMismatch` · 워크로드 · 원문: StatefulSet storage/redis-node has not" in t
+    assert "`KubeStatefulSetReplicasMismatch` · 워크로드 · 원문과 확인 명령은 스레드에" in t
     assert "대응 문서" in t and "search=KubeStatefulSetReplicasMismatch" in t
     assert "warning" not in head
 
@@ -51,7 +51,7 @@ def test_our_rule_annotations_fill_the_slots():
     t = text_of(m)
     assert m["blocks"][0]["text"]["text"] == ":large_orange_circle: *경고* · 오늘 LLM 예산의 84% 를 썼습니다 (aiops)"
     assert "*영향:* 다 쓰면 자정까지" in t and "*할 일:* 같은 알림이" in t and "*지금 값*\\n$4.21 / 하루 $5" in t
-    assert "원문" not in t  # 한국어 설명은 꼬리에 다시 붙이지 않는다
+    assert "시시점" not in t and "예산을 다 쓰면 자정까지 조사가 멈춘다" not in t  # 설명은 스레드로
 
 
 def test_unknown_rule_keeps_frame_with_english_summary():
@@ -78,3 +78,10 @@ def test_labels_cannot_inject_slack_markup():
                         "annotations": {}}])
     t = text_of(alerts.render(g, now=NOW))
     assert "<!channel>" not in t and "&lt;!channel&gt;" in t
+
+
+def test_details_go_to_thread_with_labels():
+    d = alerts.details(group())
+    assert d.startswith("*자세히*") and "has not matched" in d and "statefulset" not in d.split("\n")[0]
+    assert "namespace=`storage`" in d
+    assert alerts.details({"alerts": [{"labels": {}, "annotations": {}}]}) == ""

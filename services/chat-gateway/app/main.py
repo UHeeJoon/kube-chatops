@@ -521,6 +521,12 @@ async def platform_alert(request: Request):
             fired = [a.get("fingerprint") for a in group.get("alerts") or [] if a.get("status") == "firing"]
             where = {"channel": resp["channel"], "ts": resp["ts"], "fired": ",".join(sorted(map(str, fired)))}
             result = "posted"
+            more = alerts.details(group)
+            if more:
+                try:
+                    await bolt.client.chat_postMessage(channel=resp["channel"], thread_ts=resp["ts"], text=more, unfurl_links=False)
+                except Exception as e:  # noqa: BLE001 — 본 글은 이미 올라갔다
+                    log.warning("alert details failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
     except Exception as e:  # noqa: BLE001
         PLATFORM.labels(status, "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e

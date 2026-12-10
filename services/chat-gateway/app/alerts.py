@@ -239,8 +239,7 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     if buttons and not resolved:
         blocks.append({"type": "actions", "elements": buttons})
     tail = f"`{esc(d['name'])}`" + (f" · {esc(d['family'])}" if d["family"] else "")
-    if d["original"] and d["known"]:
-        tail += f" · 원문: {esc(d['original'])}"
+    tail += " · 원문과 확인 명령은 스레드에" if d["known"] else ""
     if not d["known"]:
         tail += " · 아직 한국어 설명이 없는 알림입니다"
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": tail[:2900]}]})
@@ -262,3 +261,21 @@ def thread_note(group: dict[str, Any], now: datetime | None = None) -> str:
         return f":large_green_circle: {kst(group_end(alerts, now))} 해소 · {duration(min(starts) if starts else None, parse_time(group_end(alerts, now)))} 동안 이어졌습니다"
     firing = [a for a in alerts if a.get("status") == "firing"]
     return f":large_orange_circle: 아직 계속됨 · 대상 {len(firing)}개 · {kst(now.isoformat(), with_date=False)} 기준"
+
+
+def details(group: dict[str, Any]) -> str:
+    """처음 올린 글의 스레드 댓글: 규칙의 설명(확인 명령 등)과 대상별 라벨. 본문에는 사람 말만 남기고 기술 정보는 여기로."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for a in (group.get("alerts") or [])[:10]:
+        ann, lab = a.get("annotations") or {}, a.get("labels") or {}
+        desc = one_line(ann.get("description"), 600)
+        if desc and desc not in seen:
+            seen.add(desc)
+            out.append(f"• {esc(desc)}")
+        keys = [k for k in ("namespace", "pod", "container", "node", "job", "instance", "service") if lab.get(k)]
+        if keys:
+            out.append("    " + " · ".join(f"{k}=`{esc(lab[k])}`" for k in keys))
+    if not out:
+        return ""
+    return "*자세히*\n" + "\n".join(out)[:3500]
