@@ -301,3 +301,55 @@ pub mod tests {
         assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"b":2,"a":2}"#);
     }
 }
+
+/// 정수 인자를 Python(pydantic lax) 처럼 받는다: 60, 60.0, "60" 은 60. 60.5 나 "abc" 는 거절한다.
+/// 모델이 숫자를 문자열로 보내는 일이 있어, 엄격하게 받으면 "입력 오류" 안내 없이 JSON-RPC 오류가 된다.
+pub fn lax_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lax {
+        Int(i64),
+        Float(f64),
+        Str(String),
+    }
+    let bad = || serde::de::Error::custom("정수여야 합니다");
+    match Lax::deserialize(d)? {
+        Lax::Int(n) => Ok(n),
+        Lax::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => Ok(f as i64),
+        Lax::Float(_) => Err(bad()),
+        Lax::Str(s) => s.trim().parse().map_err(|_| bad()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lax_tests {
+    #[derive(serde::Deserialize)]
+    struct A {
+        #[serde(deserialize_with = "super::lax_i64")]
+        n: i64,
+    }
+
+    fn n(json: &str) -> Result<i64, serde_json::Error> {
+        serde_json::from_str::<A>(json).map(|a| a.n)
+    }
+
+    #[test]
+    fn integers_like_pydantic_lax() {
+        assert_eq!(n(r#"{"n": 60}"#).unwrap(), 60);
+        assert_eq!(n(r#"{"n": 60.0}"#).unwrap(), 60);
+        assert_eq!(n(r#"{"n": "60"}"#).unwrap(), 60);
+        assert_eq!(n(r#"{"n": " -5 "}"#).unwrap(), -5);
+        for bad in [r#"{"n": 60.5}"#, r#"{"n": "abc"}"#, r#"{"n": null}"#, r#"{"n": true}"#, r#"{"n": 1e300}"#] {
+            assert!(n(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tool_args_take_string_numbers() {
+        let a: crate::loki::WafArgs = serde_json::from_str(r#"{"minutes": "1440", "limit": 5.0}"#).unwrap();
+        assert_eq!((a.minutes, a.limit), (1440, 5));
+        let a: crate::loki::WafArgs = serde_json::from_str("{}").unwrap();
+        assert_eq!((a.minutes, a.limit), (60, 10));
+    }
+}

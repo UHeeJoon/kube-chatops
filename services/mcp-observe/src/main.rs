@@ -105,6 +105,8 @@ where
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .with_allowed_hosts(hosts.to_vec())
+            // 허용 Origin 은 없다: Origin 헤더가 붙은 요청(브라우저)은 모두 거절한다 (Python SDK 와 같다)
+            .enforce_origin_validation()
             .with_max_request_body_bytes(MAX_REQUEST_BYTES),
     )
 }
@@ -151,6 +153,9 @@ async fn serve() -> Result<()> {
             base_url: env_or("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090"),
             alert_namespaces: split_list(&env_or("ALERT_NAMESPACES", "mlops")),
             metric_prefixes: split_list(&env_or("ALLOWED_METRIC_PREFIXES", "node_,kube_node_,anomaly_,demo_")),
+            max_range_minutes: env_num("MCP_MAX_RANGE_MINUTES", 1440)?,
+            max_series: usize::try_from(env_num("MCP_MAX_SERIES", 20)?).context("MCP_MAX_SERIES")?,
+            max_points: env_num("MCP_MAX_POINTS", 60)?,
         },
         scope.clone(),
         metrics.clone(),
@@ -163,6 +168,7 @@ async fn serve() -> Result<()> {
             security_max_range_minutes: env_num("MCP_SECURITY_MAX_RANGE_MINUTES", 10080)?,
             max_lines: env_num("MCP_MAX_LINES", 100)?,
             waf_selector: env_or("WAF_LOKI_SELECTOR", loki::WAF_SELECTOR_DEFAULT),
+            max_concurrent: u32::try_from(env_num("LOKI_MAX_CONCURRENT", 4)?).context("LOKI_MAX_CONCURRENT")?,
         },
         scope,
         metrics.clone(),
@@ -174,13 +180,12 @@ async fn serve() -> Result<()> {
         .nest_service("/k8s/mcp", mcp_service(k8s, &hosts))
         .nest_service("/prometheus/mcp", mcp_service(prom, &hosts))
         .nest_service("/loki/mcp", mcp_service(loki, &hosts))
-        .layer(middleware::from_fn_with_state(auth, require_token));
-    let api = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .merge(protected)
+        .layer(middleware::from_fn_with_state(auth, require_token))
         .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES));
+    // /healthz 는 한도 밖에 둔다: 느린 Loki 호출로 칸이 차도 liveness 가 실패해 처리 중인 요청까지 끊기지 않게
+    let api = Router::new().route("/healthz", get(|| async { "ok" })).merge(protected);
     let metrics_app = Router::new().route("/metrics", get(metrics_handler)).with_state(metrics);
 
     let port: u16 = env_or("PORT", "8080").parse().context("PORT")?;

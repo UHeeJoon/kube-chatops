@@ -20,9 +20,6 @@ use crate::common::{
 use crate::promql::check_query;
 
 pub const TOOLS: [&str; 3] = ["query_instant", "query_range", "list_firing_alerts"];
-const MAX_RANGE_MINUTES: i64 = 1440;
-const MAX_SERIES: usize = 20;
-const MAX_POINTS: i64 = 60;
 const MAX_ALERTS: usize = 50;
 
 pub struct PromConfig {
@@ -31,6 +28,10 @@ pub struct PromConfig {
     pub alert_namespaces: Vec<String>,
     /// 네임스페이스와 무관하게 볼 수 있는 지표 이름 접두사
     pub metric_prefixes: Vec<String>,
+    /// 조회 기간 상한 (분), 시계열 수, 범위 조회의 점 개수 (MCP_MAX_RANGE_MINUTES, MCP_MAX_SERIES, MCP_MAX_POINTS)
+    pub max_range_minutes: i64,
+    pub max_series: usize,
+    pub max_points: i64,
 }
 
 struct Inner {
@@ -57,7 +58,8 @@ pub struct RangeArgs {
     /// PromQL. 지표 선택마다 namespace 를 `=` 로
     pub query: String,
     /// 최근 몇 분 (1~1440)
-    #[serde(default = "sixty")]
+    #[serde(default = "sixty", deserialize_with = "crate::common::lax_i64")]
+    #[schemars(with = "i64")]
     pub minutes: i64,
 }
 
@@ -199,7 +201,7 @@ fn data(body: &[u8]) -> Result<&RawValue, ToolError> {
     env.data.ok_or_else(|| ToolError::backend("Prometheus 응답에 data 가 없음"))
 }
 
-fn instant_json(body: &[u8]) -> ToolResult {
+fn instant_json(body: &[u8], max_series: usize) -> ToolResult {
     let d: Result_ = parse_str(data(body)?.get(), "Prometheus")?;
     match d.result_type {
         "scalar" | "string" => {
@@ -210,7 +212,7 @@ fn instant_json(body: &[u8]) -> ToolResult {
             let all: Vec<&RawValue> = parse_str(d.result.get(), "Prometheus")?;
             let series = all
                 .iter()
-                .take(MAX_SERIES)
+                .take(max_series)
                 .map(|r| parse_str::<Sample>(r.get(), "Prometheus").map(|s| SampleOut { labels: s.metric, value: num(s.value.1) }))
                 .collect::<Result<Vec<_>, _>>()?;
             to_json(&serde_json::json!({ "type": "vector", "total_series": all.len(), "shown": series.len(), "series": series }))
@@ -222,11 +224,11 @@ fn instant_json(body: &[u8]) -> ToolResult {
     }
 }
 
-fn range_json(body: &[u8], step: i64, minutes: i64) -> ToolResult {
+fn range_json(body: &[u8], step: i64, minutes: i64, max_series: usize) -> ToolResult {
     let d: Result_ = parse_str(data(body)?.get(), "Prometheus")?;
     let all: Vec<&RawValue> = parse_str(d.result.get(), "Prometheus")?;
-    let mut series = Vec::with_capacity(all.len().min(MAX_SERIES));
-    for raw in all.iter().take(MAX_SERIES) {
+    let mut series = Vec::with_capacity(all.len().min(max_series));
+    for raw in all.iter().take(max_series) {
         let s: Series = parse_str(raw.get(), "Prometheus")?;
         let values: Vec<Option<f64>> = s.values.iter().map(|(_, v)| num(v)).collect();
         let nums: Vec<f64> = values.iter().flatten().copied().collect();
@@ -299,23 +301,24 @@ impl Prom {
     async fn instant(&self, a: &InstantArgs) -> ToolResult {
         self.check(&a.query)?;
         let body = self.api("query", &[("query", &a.query), ("timeout", "15s")]).await?;
-        instant_json(&body)
+        instant_json(&body, self.inner.config.max_series)
     }
 
     async fn range(&self, a: &RangeArgs) -> ToolResult {
-        if !(1..=MAX_RANGE_MINUTES).contains(&a.minutes) {
-            return Err(ToolError::input(format!("minutes 는 1~{MAX_RANGE_MINUTES} 사이여야 합니다")));
+        let (max_minutes, max_points) = (self.inner.config.max_range_minutes, self.inner.config.max_points.max(1));
+        if !(1..=max_minutes).contains(&a.minutes) {
+            return Err(ToolError::input(format!("minutes 는 1~{max_minutes} 사이여야 합니다")));
         }
         self.check(&a.query)?;
         // 점 개수는 그대로(최대 60개)라 기간이 길수록 간격이 넓어진다
-        let step = ((a.minutes * 60 + MAX_POINTS - 1) / MAX_POINTS).max(15);
+        let step = ((a.minutes * 60 + max_points - 1) / max_points).max(15);
         let end = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         let start = end - (a.minutes * 60) as f64;
         let (start, end, step_s) = (format!("{start:.3}"), format!("{end:.3}"), step.to_string());
         let body = self
             .api("query_range", &[("query", &a.query), ("start", &start), ("end", &end), ("step", &step_s), ("timeout", "20s")])
             .await?;
-        range_json(&body, step, a.minutes)
+        range_json(&body, step, a.minutes, self.inner.config.max_series)
     }
 
     async fn alerts(&self, a: &AlertsArgs) -> ToolResult {
@@ -378,6 +381,9 @@ mod tests {
             base_url: "http://127.0.0.1:9".into(),
             alert_namespaces: split_list("mlops"),
             metric_prefixes: split_list("node_,kube_node_,anomaly_,demo_"),
+            max_range_minutes: 1440,
+            max_series: 20,
+            max_points: 60,
         };
         Prom::new(crate::common::http_client().unwrap(), config, Scope::new("demo"), Arc::new(Metrics::new().unwrap()))
     }
@@ -440,7 +446,7 @@ mod tests {
         }
         result.push(']');
         let body = format!(r#"{{"status":"success","data":{{"resultType":"vector","result":{result}}}}}"#);
-        let out: serde_json::Value = serde_json::from_str(&instant_json(body.as_bytes()).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&instant_json(body.as_bytes(), 20).unwrap()).unwrap();
         assert_eq!(out["total_series"], 25);
         assert_eq!(out["shown"], 20);
         assert_eq!(out["series"][0]["labels"]["path"], "/a\"b");
@@ -451,12 +457,12 @@ mod tests {
     fn nan_and_error_envelope() {
         let body =
             br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1,"NaN"],[2,"2"],[3,"+Inf"]]}]}}"#;
-        let out: serde_json::Value = serde_json::from_str(&range_json(body, 15, 1).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&range_json(body, 15, 1, 20).unwrap()).unwrap();
         assert_eq!(out["series"][0]["values"], serde_json::json!([null, 2.0, null]));
         assert_eq!(out["series"][0]["first_ts"], 1);
         assert_eq!(out["series"][0]["last"], serde_json::Value::Null);
         let err = br#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
-        assert!(matches!(instant_json(err), Err(ToolError::Input(m)) if m.contains("bad_data")));
+        assert!(matches!(instant_json(err, 20), Err(ToolError::Input(m)) if m.contains("bad_data")));
     }
 
     #[test]

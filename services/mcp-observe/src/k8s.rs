@@ -58,7 +58,8 @@ pub struct EventArgs {
     #[serde(default = "default_namespace")]
     pub namespace: String,
     /// 최근 몇 분 (1~1440, 기본 60)
-    #[serde(default = "sixty")]
+    #[serde(default = "sixty", deserialize_with = "crate::common::lax_i64")]
+    #[schemars(with = "i64")]
     pub minutes: i64,
     /// 이 리소스의 이벤트만 (예: 파드 이름)
     #[serde(default)]
