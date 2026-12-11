@@ -98,6 +98,8 @@ jobs:
         with:
           manifest-path: services/mcp-observe/Cargo.toml
           command: check advisories licenses bans sources
+          # 기본값 --all-features 는 쓰지 않는 기능(kube 의 openssl-tls 등)까지 검사한다. 실제로 빌드하는 기능만 본다
+          arguments: --locked
 
   # 런북 검색 서버 단위 테스트 (DB 없이: 청크 나누기, 사건 응답 줄이기, 알림 → 런북 표가 실제 런북과 맞는지)
   mcp-runbook:
