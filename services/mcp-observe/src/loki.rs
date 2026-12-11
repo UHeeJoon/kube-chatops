@@ -248,7 +248,7 @@ fn rows<'a>(s: &'a Streams<'a>, limit: usize) -> Vec<Row<'a>> {
             })
         })
         .collect();
-    out.sort_by(|a, b| b.ts.cmp(&a.ts));
+    out.sort_by_key(|a| std::cmp::Reverse(a.ts));
     out.truncate(limit);
     out
 }
@@ -496,7 +496,7 @@ fn attempts_by_pod<'a>(events: &[Attempt<'a>]) -> Vec<PodAttempts<'a>> {
         s.targets.insert(e.target.clone());
         s.actions.insert(e.action.clone());
     }
-    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.sort_by_key(|a| std::cmp::Reverse(a.count));
     out
 }
 
@@ -658,7 +658,7 @@ fn waf_json(coraza_rule: &Regex, blocked: &Streams<'_>, limited: &Streams<'_>, m
         widen(s, &t);
     }
     let distinct = by_ip.len();
-    by_ip.sort_by(|a, b| (b.count + b.rate_limited.unwrap_or(0)).cmp(&(a.count + a.rate_limited.unwrap_or(0))));
+    by_ip.sort_by_key(|a| std::cmp::Reverse(a.count + a.rate_limited.unwrap_or(0)));
     by_ip.truncate(limit);
     for v in &mut by_ip {
         v.rules.top(12);
@@ -938,13 +938,13 @@ impl Loki {
                 None => per_service.push((name, n)),
             }
         }
-        per_service.sort_by(|a, b| b.1.cmp(&a.1));
+        per_service.sort_by_key(|a| std::cmp::Reverse(a.1));
         per_service.truncate(10);
         // 서비스별 예시는 동시에 묻는다 (최대 10개)
         let (start, end) = (&start, &end);
         let bodies = futures_util::future::try_join_all(per_service.iter().map(|(svc, _)| async move {
             match self.selector(&a.namespace, Some(svc.as_str())) {
-                Ok(sel) => self.range(&format!("{sel} |~ {}", quote(ERROR_PATTERN)), &start, &end, 3).await.map(Some),
+                Ok(sel) => self.range(&format!("{sel} |~ {}", quote(ERROR_PATTERN)), start, end, 3).await.map(Some),
                 // 파드 이름으로 서비스 이름을 못 만들면 그 예시만 비운다
                 Err(_) => Ok(None),
             }

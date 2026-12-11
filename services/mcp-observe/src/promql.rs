@@ -20,9 +20,7 @@ pub const SCOPE_LABELS: [&str; 6] =
 pub const MAX_QUERY_CHARS: usize = 2000;
 
 fn scoped(matchers: &[&Matcher], allowed: &[String]) -> bool {
-    matchers
-        .iter()
-        .any(|m| SCOPE_LABELS.contains(&m.name.as_str()) && matches!(m.op, MatchOp::Equal) && allowed.iter().any(|a| *a == m.value))
+    matchers.iter().any(|m| SCOPE_LABELS.contains(&m.name.as_str()) && matches!(m.op, MatchOp::Equal) && allowed.contains(&m.value))
 }
 
 fn metric_name<'a>(selector: &'a VectorSelector, matchers: &[&'a Matcher]) -> Option<&'a str> {

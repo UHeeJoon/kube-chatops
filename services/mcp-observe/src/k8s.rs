@@ -26,7 +26,6 @@ use crate::common::{
 };
 
 pub const TOOLS: [&str; 4] = ["get_pod_status", "get_events", "describe_deployment", "rollout_history"];
-const QUARANTINE_LABEL: &str = "security.kube-chatops/quarantine";
 
 struct Inner {
     client: kube::Client,
@@ -545,7 +544,7 @@ fn events_json(body: &[u8], namespace: &str, minutes: i64, warnings_only: bool, 
             at,
         });
     }
-    rows.sort_by(|a, b| b.at.cmp(&a.at));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.at));
     let count = rows.len();
     rows.truncate(50);
     to_json(&serde_json::json!({ "namespace": namespace, "minutes": minutes, "count": count, "events": rows }))
@@ -622,7 +621,7 @@ fn history_json<'a>(d: &'a Deployment<'a>, rss: &'a List<ReplicaSet<'a>>, name: 
             }
         })
         .collect();
-    rows.sort_by(|a, b| b.revision.cmp(&a.revision));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.revision));
     let mut out = History {
         deployment: name,
         current_revision: d.metadata.annotations.as_ref().and_then(|a| opt_str(&a.revision)),

@@ -100,7 +100,7 @@ impl Counts {
 
     /// 많은 것부터 n 개 (같으면 먼저 본 것이 앞).
     pub fn top(&mut self, n: usize) {
-        self.0.sort_by(|a, b| b.1.cmp(&a.1));
+        self.0.sort_by_key(|a| std::cmp::Reverse(a.1));
         self.0.truncate(n);
     }
 }
