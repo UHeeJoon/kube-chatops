@@ -1,0 +1,237 @@
+//! mcp-observe: 쿠버네티스·Prometheus·Loki 를 읽기 전용으로 조회하는 MCP 서버.
+//!
+//! Python 서버 셋(mcp-k8s, mcp-prometheus, mcp-loki)을 하나로 합쳤다. 엔드포인트는 셋 그대로 나눠 둔다:
+//!   /k8s/mcp, /prometheus/mcp, /loki/mcp   — 에이전트의 도구 이름(`k8s__get_pod_status` 등)이 바뀌지 않게
+//!   /healthz                                — 인증 없음
+//!   :9090/metrics                           — 메트릭 (별도 포트)
+//!
+//! 보안: 토큰은 SHA-256 뒤 상수 시간 비교, Host 허용 목록(DNS rebinding 방지), 요청 본문·시간·동시 처리 상한.
+//! 도구 결과의 로그·이벤트 내용은 신뢰할 수 없는 데이터다. 이 서버는 그 안의 지시를 따르지 않는다.
+
+#![forbid(unsafe_code)]
+
+mod common;
+mod k8s;
+mod loki;
+mod prom;
+mod promql;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use prometheus::{Encoder, TextEncoder};
+use rmcp::ServerHandler;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tower::limit::GlobalConcurrencyLimitLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+
+use common::{Metrics, Scope, split_list};
+
+/// MCP 요청 본문 상한. 도구 인자는 몇백 바이트다
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT: usize = 64;
+const MIN_TOKEN_CHARS: usize = 32;
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_owned())
+}
+
+fn env_num(name: &str, default: i64) -> Result<i64> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v.trim().parse().with_context(|| format!("{name} 는 정수여야 한다")),
+        _ => Ok(default),
+    }
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// `Authorization: Bearer <토큰>` 이 맞는지. 길이가 달라도 같은 시간이 걸리게 해시를 비교한다.
+fn token_ok(header_value: &[u8], expected: &[u8; 32]) -> bool {
+    digest(header_value).ct_eq(expected).into()
+}
+
+#[derive(Clone)]
+struct Auth {
+    expected: [u8; 32],
+    metrics: Arc<Metrics>,
+}
+
+async fn require_token(State(auth): State<Auth>, request: Request, next: Next) -> Response {
+    let got = request.headers().get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
+    if token_ok(got, &auth.expected) {
+        next.run(request).await
+    } else {
+        auth.metrics.auth_failures.inc();
+        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized").into_response()
+    }
+}
+
+/// 클러스터 DNS 이름만 받는다. 포트를 적지 않은 이름은 어느 포트든 맞는다 (rmcp 규칙).
+fn allowed_hosts(service: &str, namespace: &str) -> Vec<String> {
+    vec![
+        service.to_owned(),
+        format!("{service}.{namespace}"),
+        format!("{service}.{namespace}.svc"),
+        format!("{service}.{namespace}.svc.cluster.local"),
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+    ]
+}
+
+fn mcp_service<S>(server: S, hosts: &[String]) -> StreamableHttpService<S, LocalSessionManager>
+where
+    S: ServerHandler + Clone + Send + Sync + 'static,
+{
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Default::default(),
+        // 요청마다 독립 (세션 없음): 재시작이나 복제본 증가에 영향이 없다
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts(hosts.to_vec())
+            .with_max_request_body_bytes(MAX_REQUEST_BYTES),
+    )
+}
+
+async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> Response {
+    let mut buf = Vec::new();
+    if TextEncoder::new().encode(&metrics.registry.gather(), &mut buf).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], buf).into_response()
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+async fn serve() -> Result<()> {
+    let token = std::env::var("MCP_TOKEN").unwrap_or_default();
+    if token.chars().count() < MIN_TOKEN_CHARS {
+        bail!("MCP_TOKEN 이 없거나 너무 짧습니다 ({MIN_TOKEN_CHARS}자 이상). 인증 없이 시작하지 않습니다.");
+    }
+    let metrics = Arc::new(Metrics::new().context("메트릭 등록")?);
+    let auth = Auth { expected: digest(format!("Bearer {token}").as_bytes()), metrics: metrics.clone() };
+    drop(token);
+
+    let scope = Scope::new(&env_or("ALLOWED_NAMESPACES", "demo"));
+    if scope.list().is_empty() {
+        bail!("ALLOWED_NAMESPACES 가 비었습니다");
+    }
+    let http = common::http_client().context("HTTP 클라이언트")?;
+
+    let kube_client = kube::Client::try_default().await.context("쿠버네티스 클라이언트 (in-cluster 설정)")?;
+    let k8s = k8s::K8s::new(kube_client, scope.clone(), metrics.clone()).context("k8s 도구")?;
+    let prom = prom::Prom::new(
+        http.clone(),
+        prom::PromConfig {
+            base_url: env_or("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090"),
+            alert_namespaces: split_list(&env_or("ALERT_NAMESPACES", "mlops")),
+            metric_prefixes: split_list(&env_or("ALLOWED_METRIC_PREFIXES", "node_,kube_node_,anomaly_,demo_")),
+        },
+        scope.clone(),
+        metrics.clone(),
+    );
+    let loki = loki::Loki::new(
+        http,
+        loki::LokiConfig {
+            base_url: env_or("LOKI_URL", "http://loki.monitoring.svc:3100"),
+            max_range_minutes: env_num("MCP_MAX_RANGE_MINUTES", 1440)?,
+            security_max_range_minutes: env_num("MCP_SECURITY_MAX_RANGE_MINUTES", 10080)?,
+            max_lines: env_num("MCP_MAX_LINES", 100)?,
+            waf_selector: env_or("WAF_LOKI_SELECTOR", loki::WAF_SELECTOR_DEFAULT),
+        },
+        scope,
+        metrics.clone(),
+    )
+    .context("loki 도구")?;
+
+    let hosts = allowed_hosts(&env_or("SERVICE_NAME", "mcp-observe"), &env_or("POD_NAMESPACE", "mcp"));
+    let protected = Router::new()
+        .nest_service("/k8s/mcp", mcp_service(k8s, &hosts))
+        .nest_service("/prometheus/mcp", mcp_service(prom, &hosts))
+        .nest_service("/loki/mcp", mcp_service(loki, &hosts))
+        .layer(middleware::from_fn_with_state(auth, require_token));
+    let api = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(protected)
+        .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES));
+    let metrics_app = Router::new().route("/metrics", get(metrics_handler)).with_state(metrics);
+
+    let port: u16 = env_or("PORT", "8080").parse().context("PORT")?;
+    let metrics_port: u16 = env_or("METRICS_PORT", "9090").parse().context("METRICS_PORT")?;
+    let api_listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
+    let metrics_listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], metrics_port))).await?;
+    tracing::info!(port, metrics_port, "mcp-observe ready");
+    tokio::select! {
+        r = axum::serve(api_listener, api).with_graceful_shutdown(shutdown_signal()) => r?,
+        r = axum::serve(metrics_listener, metrics_app) => r?,
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt().json().with_target(false).init();
+    // 일이 가벼워 작업 스레드 둘이면 충분하다 (스레드마다 스택 메모리)
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio 런타임")?;
+    runtime.block_on(serve())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_compare() {
+        let expected = digest(b"Bearer 0123456789abcdef0123456789abcdef");
+        assert!(token_ok(b"Bearer 0123456789abcdef0123456789abcdef", &expected));
+        for bad in [
+            &b""[..],
+            b"Bearer",
+            b"Bearer 0123456789abcdef0123456789abcdee",
+            b"bearer 0123456789abcdef0123456789abcdef",
+            b"0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!token_ok(bad, &expected), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn hosts_are_cluster_names_only() {
+        let hosts = allowed_hosts("mcp-observe", "mcp");
+        assert!(hosts.contains(&"mcp-observe.mcp.svc".to_owned()));
+        assert!(!hosts.is_empty(), "빈 목록은 rmcp 가 모든 Host 를 받는다");
+        assert!(hosts.iter().all(|h| !h.contains('*')));
+    }
+
+    #[test]
+    fn env_numbers_are_strict() {
+        assert_eq!(env_num("MCP_OBSERVE_TEST_UNSET", 7).unwrap(), 7);
+    }
+}

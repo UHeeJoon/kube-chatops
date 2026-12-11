@@ -74,6 +74,31 @@ jobs:
           PYTHONPATH: ../mcp-common:.
         run: python -m pytest -q tests
 
+  # 조회 서버(Rust) 검사: 서식, clippy(unwrap·panic·인덱싱 금지는 Cargo.toml [lints]), 시험(범위·주입·묶기), 의존성(취약점·라이선스·출처)
+  mcp-observe:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/mcp-observe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: services/mcp-observe
+      - name: 서식
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: 시험
+        run: cargo test --locked
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: services/mcp-observe/Cargo.toml
+          command: check advisories licenses bans sources
+
   # 런북 검색 서버 단위 테스트 (DB 없이: 청크 나누기, 사건 응답 줄이기, 알림 → 런북 표가 실제 런북과 맞는지)
   mcp-runbook:
     runs-on: ubuntu-latest
