@@ -15,10 +15,7 @@ pub struct Chunk {
 
 /// 문서의 첫 `# 제목`. 없으면 None.
 pub fn title_of(markdown: &str) -> Option<String> {
-    markdown
-        .lines()
-        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()))
-        .filter(|t| !t.is_empty())
+    markdown.lines().find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string())).filter(|t| !t.is_empty())
 }
 
 pub fn split(markdown: &str) -> Vec<Chunk> {
