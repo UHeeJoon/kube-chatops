@@ -1,0 +1,31 @@
+# cargo-deny: 알려진 취약점, 라이선스, 의존성 출처를 CI 에서 확인한다 (services/mcp-observe, services/mcp-runbook 공통 규칙)
+[graph]
+all-features = false
+
+[advisories]
+# RustSec 에 올라온 취약점·유지보수 중단 경고는 실패로 본다. 예외는 이유와 함께 ignore 에 적는다
+ignore = []
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -3,7 +3,7 @@
 //! 에이전트가 장애를 조사할 때 "이런 증상에는 무엇을 확인하나", "전에 비슷한 일이 있었나" 를 근거로 인용하게 한다.
 //!
 //!   mcp-runbook serve            MCP 서버 (:8080 /mcp, /ingest, /healthz, :9090 /metrics). 시작할 때 런북 폴더를 수집한다
-//!   mcp-runbook download-model   임베딩 모델을 캐시 폴더에 받는다 (이미지 빌드 때 한 번)
+//!   mcp-runbook check-model      모델 폴더의 파일로 한 번 임베딩해 본다 (이미지 빌드 때)
 //!
 //! MCP 도구: search_runbooks, similar_incidents, recent_incidents, incident_lookup, get_document
 //! 내부 API: POST /ingest {kind, source, title, content, meta} (에이전트가 사건 보고를 넣는다)
@@ -14,9 +14,9 @@ mod chunk;
 mod db;
 mod embed;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
@@ -46,19 +46,21 @@ const MAX_K: i64 = 10;
 /// 도구 결과에서 청크 본문을 자르는 길이. 전문은 get_document 로 본다.
 const SNIPPET_CHARS: usize = 700;
 /// 색인 방식의 판. 청크 나누기·임베딩 글·모델을 바꾸면 올린다
-const INDEX_VERSION: &str = "v2";
+const INDEX_VERSION: &str = "v3";
 /// 알림의 주인 런북을 찾을 때 넉넉히 가져오는 개수. 런북 전체보다 커야 주인이 빠지지 않는다 (런북 19개)
 const OWNER_SEARCH_K: i64 = 50;
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SEARCHES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    let c = IntCounterVec::new(Opts::new("runbook_searches_total", "검색 수. result: hit(1건 이상), empty, error"), &["tool", "result"]).unwrap();
+    let c = IntCounterVec::new(Opts::new("runbook_searches_total", "검색 수. result: hit(1건 이상), empty, error"), &["tool", "result"])
+        .unwrap();
     REGISTRY.register(Box::new(c.clone())).unwrap();
     c
 });
 static SEARCH_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     let h = HistogramVec::new(
-        HistogramOpts::new("runbook_search_duration_seconds", "검색 시간 (임베딩 + DB)").buckets(vec![0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]),
+        HistogramOpts::new("runbook_search_duration_seconds", "검색 시간 (임베딩 + DB)")
+            .buckets(vec![0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]),
         &["tool"],
     )
     .unwrap();
@@ -66,7 +68,11 @@ static SEARCH_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     h
 });
 static INGESTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    let c = IntCounterVec::new(Opts::new("runbook_ingest_total", "수집한 문서 수. result: stored, unchanged, rejected, error"), &["kind", "result"]).unwrap();
+    let c = IntCounterVec::new(
+        Opts::new("runbook_ingest_total", "수집한 문서 수. result: stored, unchanged, rejected, error"),
+        &["kind", "result"],
+    )
+    .unwrap();
     REGISTRY.register(Box::new(c.clone())).unwrap();
     c
 });
@@ -220,7 +226,8 @@ impl App {
         let owner = if kind == "runbook" { self.owners.read().ok().and_then(|o| owner_of(&o, query).cloned()) } else { None };
         let found = async {
             let embedding = self.embedder.query(query).await?;
-            let hits = db::search(&self.pool, kind, query, &embedding, if owner.is_some() { k.max(OWNER_SEARCH_K) } else { k }, namespaces).await?;
+            let hits = db::search(&self.pool, kind, query, &embedding, if owner.is_some() { k.max(OWNER_SEARCH_K) } else { k }, namespaces)
+                .await?;
             Ok::<_, anyhow::Error>(promote(hits, owner.as_ref(), k as usize))
         }
         .await;
@@ -319,17 +326,23 @@ impl RunbookServer {
         Self { app, tool_router: Self::tool_router() }
     }
 
-    #[tool(description = "운영 런북에서 관련 구역을 찾는다. 알림이나 증상을 조사할 때 '무엇을 확인하고 어떻게 조치하나' 의 근거로 쓴다. 뜻이 비슷한 글과 같은 낱말이 든 글을 함께 찾는다. 결과의 title·source 를 보고서 근거에 인용한다.")]
+    #[tool(
+        description = "운영 런북에서 관련 구역을 찾는다. 알림이나 증상을 조사할 때 '무엇을 확인하고 어떻게 조치하나' 의 근거로 쓴다. 뜻이 비슷한 글과 같은 낱말이 든 글을 함께 찾는다. 결과의 title·source 를 보고서 근거에 인용한다."
+    )]
     async fn search_runbooks(&self, Parameters(args): Parameters<SearchArgs>) -> String {
         self.app.search_json("search_runbooks", "runbook", &args.query, args.k, None).await
     }
 
-    #[tool(description = "과거 사건 보고에서 비슷한 것을 찾는다. '전에도 같은 일이 있었나, 그때 원인과 조치는 무엇이었나' 를 볼 때 쓴다. meta 에 사건 번호(incident_id), 알림 이름, 시각이 있다.")]
+    #[tool(
+        description = "과거 사건 보고에서 비슷한 것을 찾는다. '전에도 같은 일이 있었나, 그때 원인과 조치는 무엇이었나' 를 볼 때 쓴다. meta 에 사건 번호(incident_id), 알림 이름, 시각이 있다."
+    )]
     async fn similar_incidents(&self, Parameters(args): Parameters<SearchArgs>) -> String {
         self.app.search_json("similar_incidents", "incident", &args.query, args.k, args.namespaces.as_deref()).await
     }
 
-    #[tool(description = "값이 정확히 같은 개체가 나온 과거 사건을 최근 것부터 찾는다. '이 출발 IP 가 전에도 왔나', '이 알림이 얼마나 자주 울렸나', '이 파드가 전에도 격리됐나' 처럼 재발 여부를 볼 때 쓴다. total 은 사건 수 (사건 하나가 보고를 여러 번 남겨도 1), ongoing 은 그 가운데 최근 1시간 안에 보고가 있던 사건 수. 비슷한 글을 찾는 similar_incidents 와 달리 값이 일치하는 것만 나온다.")]
+    #[tool(
+        description = "값이 정확히 같은 개체가 나온 과거 사건을 최근 것부터 찾는다. '이 출발 IP 가 전에도 왔나', '이 알림이 얼마나 자주 울렸나', '이 파드가 전에도 격리됐나' 처럼 재발 여부를 볼 때 쓴다. total 은 사건 수 (사건 하나가 보고를 여러 번 남겨도 1), ongoing 은 그 가운데 최근 1시간 안에 보고가 있던 사건 수. 비슷한 글을 찾는 similar_incidents 와 달리 값이 일치하는 것만 나온다."
+    )]
     async fn incident_lookup(&self, Parameters(args): Parameters<LookupArgs>) -> String {
         let (kind, value, k) = (args.kind.trim(), args.value.trim(), args.k.unwrap_or(5));
         if !db::ENTITY_KINDS.contains(&kind) {
@@ -356,7 +369,9 @@ impl RunbookServer {
         }
     }
 
-    #[tool(description = "기록된 사건을 가장 최근 것부터 시간순으로 돌려준다 (사건마다 최근 보고 하나, 시각은 KST). '가장 최근 장애가 뭐였나', '오늘 무슨 일이 있었나', '마지막 사건은 언제였나' 처럼 시간 순서를 묻는 질문에 쓴다. similar_incidents 는 글이 비슷한 것을 찾을 뿐 최신순이 아니므로 이런 질문에 쓰면 안 된다. 문제 없음으로 끝난 조사는 빠진다.")]
+    #[tool(
+        description = "기록된 사건을 가장 최근 것부터 시간순으로 돌려준다 (사건마다 최근 보고 하나, 시각은 KST). '가장 최근 장애가 뭐였나', '오늘 무슨 일이 있었나', '마지막 사건은 언제였나' 처럼 시간 순서를 묻는 질문에 쓴다. similar_incidents 는 글이 비슷한 것을 찾을 뿐 최신순이 아니므로 이런 질문에 쓰면 안 된다. 문제 없음으로 끝난 조사는 빠진다."
+    )]
     async fn recent_incidents(&self, Parameters(args): Parameters<RecentArgs>) -> String {
         let k = args.k.unwrap_or(5);
         if !(1..=MAX_K).contains(&k) {
@@ -383,7 +398,9 @@ impl RunbookServer {
     async fn get_document(&self, Parameters(args): Parameters<DocumentArgs>) -> String {
         match db::document(&self.app.pool, args.document_id).await {
             // 범위가 주어지면 그 밖의 사건 보고는 없는 문서로 답한다 (있다는 것도 알리지 않는다). 런북은 범위와 무관하다.
-            Ok(Some(doc)) if !in_scope(&doc.kind, &doc.meta, args.namespaces.as_deref()) => format!("입력 오류: document_id {} 인 문서가 없습니다", args.document_id),
+            Ok(Some(doc)) if !in_scope(&doc.kind, &doc.meta, args.namespaces.as_deref()) => {
+                format!("입력 오류: document_id {} 인 문서가 없습니다", args.document_id)
+            }
             Ok(Some(doc)) => {
                 let mut value = serde_json::to_value(&doc).unwrap_or_default();
                 value["content"] = json!(clip(&doc.content, 6000));
@@ -401,7 +418,10 @@ const NAMESPACES_ERROR: &str = "입력 오류: namespaces 는 네임스페이스
 /// 네임스페이스 목록의 모양 (DNS 라벨). 빈 목록은 "볼 수 있는 곳이 없다" 는 뜻으로 받아 결과가 0건이 된다.
 fn valid_namespaces(namespaces: Option<&[String]>) -> bool {
     namespaces.is_none_or(|list| {
-        list.len() <= 50 && list.iter().all(|n| !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        list.len() <= 50
+            && list
+                .iter()
+                .all(|n| !n.is_empty() && n.len() <= 63 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
     })
 }
 
@@ -431,7 +451,8 @@ fn compact_incident(row: &db::Related, queried: &str) -> Value {
         out["ongoing"] = json!(true);
     }
     if let Some(entities) = row.meta.get("entities").and_then(Value::as_object) {
-        let others: serde_json::Map<String, Value> = entities.iter().filter(|(k, _)| k.as_str() != queried).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let others: serde_json::Map<String, Value> =
+            entities.iter().filter(|(k, _)| k.as_str() != queried).map(|(k, v)| (k.clone(), v.clone())).collect();
         if !others.is_empty() {
             out["with"] = Value::Object(others);
         }
@@ -475,7 +496,11 @@ fn incident_source(source: &str) -> bool {
 async fn ingest(State(app): State<App>, Json(body): Json<IngestBody>) -> Response {
     if body.kind != "incident" || !incident_source(&body.source) {
         INGESTED.with_label_values(&["incident", "rejected"]).inc();
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "kind 는 incident, source 는 incident/<번호>/report/<번호> 만 받는다 (런북은 이미지에서만 읽는다)" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "kind 는 incident, source 는 incident/<번호>/report/<번호> 만 받는다 (런북은 이미지에서만 읽는다)" })),
+        )
+            .into_response();
     }
     if body.content.len() > 20_000 || body.title.as_deref().is_some_and(|t| t.len() > 500) {
         INGESTED.with_label_values(&["incident", "rejected"]).inc();
@@ -539,10 +564,12 @@ async fn serve() -> Result<()> {
         .max_connections(5)
         // DB 가 죽었을 때 검색마다 기본 30초씩 기다리지 않게 한다 (알림 조사의 선조회가 그만큼 멈춘다). 5초 안에 못 얻으면 오류로 답한다
         .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect_with(options).await.context("DB 연결 실패")?;
+        .connect_with(options)
+        .await
+        .context("DB 연결 실패")?;
     db::migrate(&pool).await?;
     let threads = env_or("EMBED_THREADS", "2").parse().context("EMBED_THREADS")?;
-    let embedder = Embedder::load(model_dir(), threads)?;
+    let embedder = Embedder::load(&model_dir(), threads)?;
     let app = App { pool, embedder, owners: Arc::new(RwLock::new(HashMap::new())) };
     // 지표를 0 으로 미리 등록한다
     let _ = (&*SEARCHES, &*INGESTED, &*SEARCH_SECONDS, &*DOCUMENTS);
@@ -598,15 +625,15 @@ async fn serve() -> Result<()> {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().json().with_target(false).init();
     match std::env::args().nth(1).as_deref() {
-        Some("download-model") => {
-            // 모델을 받아 한 번 돌려 본다 (이미지에 넣을 파일이 온전한지 확인)
-            let embedder = Embedder::load(model_dir(), 2)?;
+        Some("check-model") => {
+            // 받은 모델로 한 번 돌려 본다 (이미지에 넣을 파일이 온전한지 확인)
+            let embedder = Embedder::load(&model_dir(), 2)?;
             let v = embedder.query("메모리 누수").await?;
             println!("model ok, dim {}", v.len());
             Ok(())
         }
         Some("serve") | None => serve().await,
-        Some(other) => bail!("모르는 명령: {other} (serve, download-model)"),
+        Some(other) => bail!("모르는 명령: {other} (serve, check-model)"),
     }
 }
 
@@ -619,7 +646,11 @@ mod tests {
     fn namespace_scope() {
         let demo = vec!["demo".to_string()];
         assert!(valid_namespaces(None) && valid_namespaces(Some(&demo)) && valid_namespaces(Some(&[])));
-        assert!(!valid_namespaces(Some(&["Demo".to_string()])) && !valid_namespaces(Some(&["a b".to_string()])) && !valid_namespaces(Some(&[String::new()])));
+        assert!(
+            !valid_namespaces(Some(&["Demo".to_string()]))
+                && !valid_namespaces(Some(&["a b".to_string()]))
+                && !valid_namespaces(Some(&[String::new()]))
+        );
         let incident = json!({"namespace": "demo", "incident_id": 3});
         assert!(in_scope("incident", &incident, None) && in_scope("incident", &incident, Some(&demo)));
         assert!(!in_scope("incident", &incident, Some(&["shop".to_string()])) && !in_scope("incident", &incident, Some(&[])));
@@ -630,10 +661,14 @@ mod tests {
     #[test]
     fn compact_incident_keeps_recurrence_facts() {
         let row = db::Related {
-            document_id: 40, title: "사건 #8: SQLi 차단".into(), source: "incident/8/report/5".into(), recorded_at: "2026-11-27 23:40".into(),
+            document_id: 40,
+            title: "사건 #8: SQLi 차단".into(),
+            source: "incident/8/report/5".into(),
+            recorded_at: "2026-11-27 23:40".into(),
             meta: json!({"incident_id": 8, "alertname": "DemoWafAttackBlocked", "namespace": "demo", "tainted": true,
                          "entities": {"alert": ["DemoWafAttackBlocked"], "ip": ["198.51.100.89"]}}),
-            reports: 3, ongoing: true,
+            reports: 3,
+            ongoing: true,
         };
         let v = compact_incident(&row, "alert");
         assert_eq!(v["incident_id"], 8);
@@ -655,46 +690,90 @@ mod tests {
 
     #[test]
     fn real_runbooks_name_their_alerts() {
-        let files: Vec<(String, String)> = std::fs::read_dir("runbooks").unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        let files: Vec<(String, String)> = std::fs::read_dir("runbooks")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "md"))
-            .map(|p| (format!("runbooks/{}", p.file_name().unwrap().to_str().unwrap()), std::fs::read_to_string(&p).unwrap())).collect();
+            .map(|p| (format!("runbooks/{}", p.file_name().unwrap().to_str().unwrap()), std::fs::read_to_string(&p).unwrap()))
+            .collect();
         let owners = super::alert_owners(&files);
-        for (alert, file) in [("DemoHighLatency", "high-latency.md"), ("DemoHighErrorRate", "high-error-rate.md"), ("DemoMemoryNearLimit", "memory-leak-oom.md"),
-                              ("DemoMemoryLeakSuspected", "memory-leak-oom.md"), ("DemoSinglePodAnomaly", "anomaly-findings.md"), ("DemoAnomalyUnexplained", "anomaly-findings.md"),
-                              ("AnomalyBaselineDrift", "anomaly-findings.md"), ("AnomalyMonitorStale", "anomaly-monitor.md"), ("DemoWafAttackBlocked", "waf-attack.md"),
-                              ("RuntimeGuardBlocked", "runtime-guard-blocked.md"), ("DemoCompromiseBlocked", "runtime-compromise.md")] {
+        for (alert, file) in [
+            ("DemoHighLatency", "high-latency.md"),
+            ("DemoHighErrorRate", "high-error-rate.md"),
+            ("DemoMemoryNearLimit", "memory-leak-oom.md"),
+            ("DemoMemoryLeakSuspected", "memory-leak-oom.md"),
+            ("DemoSinglePodAnomaly", "anomaly-findings.md"),
+            ("DemoAnomalyUnexplained", "anomaly-findings.md"),
+            ("AnomalyBaselineDrift", "anomaly-findings.md"),
+            ("AnomalyMonitorStale", "anomaly-monitor.md"),
+            ("DemoWafAttackBlocked", "waf-attack.md"),
+            ("RuntimeGuardBlocked", "runtime-guard-blocked.md"),
+            ("DemoCompromiseBlocked", "runtime-compromise.md"),
+        ] {
             assert_eq!(owners.get(alert).map(String::as_str), Some(format!("runbooks/{file}").as_str()), "{alert}");
         }
     }
 
     fn hit(source: &str) -> db::Hit {
-        db::Hit { document_id: 1, title: source.into(), source: source.into(), heading: String::new(), content: String::new(), meta: json!({}),
-                  score: 0.0, vector_rank: None, text_rank: Some(1) }
+        db::Hit {
+            document_id: 1,
+            title: source.into(),
+            source: source.into(),
+            heading: String::new(),
+            content: String::new(),
+            meta: json!({}),
+            score: 0.0,
+            vector_rank: None,
+            text_rank: Some(1),
+        }
     }
 
     #[test]
     fn alert_name_finds_the_runbook_that_owns_it() {
         let files = vec![
-            ("runbooks/memory.md".to_string(), "# 메모리\n\n관련 알림: `DemoMemoryNearLimit`, `DemoPodRestarting`. 시나리오 S1.\n".to_string()),
+            (
+                "runbooks/memory.md".to_string(),
+                "# 메모리\n\n관련 알림: `DemoMemoryNearLimit`, `DemoPodRestarting`. 시나리오 S1.\n".to_string(),
+            ),
             ("runbooks/deploy.md".to_string(), "# 배포\n\n관련 알림: `DemoPodRestarting`, Argo CD 앱 Degraded.\n".to_string()),
-            ("runbooks/findings.md".to_string(), "# 판정\n\n관련 알림: `DemoSinglePodAnomaly`.\n\n## 판단\n- `DemoMemoryNearLimit` 가 함께 울리면\n".to_string()),
+            (
+                "runbooks/findings.md".to_string(),
+                "# 판정\n\n관련 알림: `DemoSinglePodAnomaly`.\n\n## 판단\n- `DemoMemoryNearLimit` 가 함께 울리면\n".to_string(),
+            ),
         ];
         let owners = super::alert_owners(&files);
         assert_eq!(owners.get("DemoMemoryNearLimit").map(String::as_str), Some("runbooks/memory.md"));
         assert_eq!(owners.get("DemoSinglePodAnomaly").map(String::as_str), Some("runbooks/findings.md"));
         // 두 런북이 적은 알림은 정하지 않는다
         assert!(!owners.contains_key("DemoPodRestarting"));
-        assert_eq!(super::owner_of(&owners, "DemoMemoryNearLimit 메모리 사용량이 한도에 가깝다").map(String::as_str), Some("runbooks/memory.md"));
+        assert_eq!(
+            super::owner_of(&owners, "DemoMemoryNearLimit 메모리 사용량이 한도에 가깝다").map(String::as_str),
+            Some("runbooks/memory.md")
+        );
         assert!(super::owner_of(&owners, "DemoMemoryNearLimitX 비슷한 이름").is_none());
         assert!(super::owner_of(&owners, "메모리가 계속 늘어난다").is_none());
         // 본문에서 언급만 한 런북이 1순위여도 주인이 앞으로 온다
-        let out = super::promote(vec![hit("runbooks/findings.md"), hit("runbooks/memory.md"), hit("runbooks/deploy.md")], owners.get("DemoMemoryNearLimit"), 1);
+        let out = super::promote(
+            vec![hit("runbooks/findings.md"), hit("runbooks/memory.md"), hit("runbooks/deploy.md")],
+            owners.get("DemoMemoryNearLimit"),
+            1,
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].source, "runbooks/memory.md");
         // 주인이 결과에 없으면 순서를 바꾸지 않는다
         let out = super::promote(vec![hit("runbooks/a.md"), hit("runbooks/b.md")], owners.get("DemoMemoryNearLimit"), 2);
         assert_eq!(out[0].source, "runbooks/a.md");
-        for bad in ["runbooks/waf-attack.md", "incident/7/report/1/../x", "incident//report/1", "incident/7/report/", "incident/a/report/1", "incident/7/report/1 ", "INCIDENT/7/report/1", ""] {
+        for bad in [
+            "runbooks/waf-attack.md",
+            "incident/7/report/1/../x",
+            "incident//report/1",
+            "incident/7/report/",
+            "incident/a/report/1",
+            "incident/7/report/1 ",
+            "INCIDENT/7/report/1",
+            "",
+        ] {
             assert!(!super::incident_source(bad), "{bad}");
         }
         assert_eq!(super::trust_of("runbook"), "reviewed");

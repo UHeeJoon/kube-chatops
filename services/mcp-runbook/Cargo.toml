@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-fastembed = { version = "7.8.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "onig"] }
+fastembed = { version = "7.8.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "onig"] }
+# fastembed 와 같은 판이어야 한다 (CPU 실행기의 메모리 아레나를 끄는 데만 쓴다)
+ort = { version = "=2.0.0-rc.15", default-features = false }
 prometheus = { version = "0.14", default-features = false }
 rmcp = { version = "3.12.0", features = ["server", "transport-streamable-http-server", "macros"] }
 serde = { version = "1", features = ["derive"] }
