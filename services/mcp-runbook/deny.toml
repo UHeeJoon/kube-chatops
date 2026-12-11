@@ -4,7 +4,10 @@ all-features = false
 
 [advisories]
 # RustSec 에 올라온 취약점·유지보수 중단 경고는 실패로 본다. 예외는 이유와 함께 ignore 에 적는다
-ignore = []
+ignore = [
+    # chrono 유지보수 중단 (취약점 아님). rmcp·promql-parser·schemars 가 쓰므로 직접 쓰는 것을 빼도 남는다. 셋이 옮기면 지운다
+    { id = "RUSTSEC-2026-0543", reason = "rmcp·promql-parser·schemars 의 의존성, 대체 판 없음" },
+]
 
 [licenses]
 allow = [
@@ -20,6 +23,8 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.9
+# 우리 crate 는 배포하지 않는다 (publish = false)
+private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"
