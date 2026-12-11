@@ -52,14 +52,14 @@ jobs:
         working-directory: ml/anomaly-serve
         run: python -m pytest -q tests
 
-  # MCP 서버의 조회 범위 시험: 모든 도구가 허용 네임스페이스 밖을 거절하는지 (백엔드 없이).
+  # 조회 범위 시험: 모든 도구가 허용 네임스페이스 밖을 거절하는지 (백엔드 없이). mcp-observe 의 범위 시험은 rust 작업의 cargo test 에 있다.
   # 새 도구를 추가하면 namespace 를 받아 검사하거나, tests/test_scope.py 의 UNSCOPED 에 이유를 적어야 통과한다.
   mcp-scope:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service: [mcp-k8s, mcp-loki, mcp-prometheus, chat-gateway]
+        service: [chat-gateway]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
