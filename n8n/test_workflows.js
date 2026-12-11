@@ -509,3 +509,46 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const two = run(codeOf(inv5, '알림 정리'), { body: { status: 'firing', alerts: [mk('sh'), mk('chmod')] } })[0].json;
   assert(/외 1건/.test(two.title) && /\n• attack-lab-python 파드\(fdkkt\)에서 권한 상승\(chmod\)/.test(two.title) && !/• attack-lab-python-7cdb877f66-fdkkt:/.test(two.title), '다른 제목은 목록, 파드 이름 중복 없음');
 }
+
+// ---- 알림 형식 검토(12-12): 목록 중복, 보안 단어, 근거 줄, 격리 글 (외 N건)·서비스 상태 ----
+{
+  const inv6 = load('wf-02-investigate.json');
+  const prep6 = codeOf(inv6, '알림 정리');
+  const mk = (bin, extra = {}) => ({ status: 'firing', startsAt: '2026-12-11T18:17:30Z', labels: { alertname: 'DemoCompromiseBlocked', namespace: 'demo', severity: 'critical', category: 'security',
+    pod: 'attack-lab-python-7cdb877f66-4znmg', policy: 'privesc-block', binary: bin, auto_action: 'quarantine', ...extra },
+    annotations: { title: `attack-lab-python 파드(4znmg)에서 권한 상승 시도를 막음 (멈춘 프로세스: ${bin})`, summary: 's' } });
+  const two = run(prep6, { body: { status: 'firing', alerts: [mk('sh'), mk('chmod')] } })[0].json;
+  assert(/외 1건/.test(two.title) && /\n• .*\(멈춘 프로세스: chmod\)/.test(two.title) && !/\n• .*\(멈춘 프로세스: sh\)/.test(two.title), '묶음: 머리에 쓴 첫 건은 목록에 다시 쓰지 않는다');
+  assert(/^:red_circle: \*공격 의심\* · /.test(two.title), '보안 알림(critical) 은 장애 대신 공격 의심');
+  const warn = run(prep6, { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-11T15:17:00Z', labels: { alertname: 'DemoFlowPolicyDenied', namespace: 'demo', severity: 'warning', category: 'security' },
+    annotations: { title: 't', impact: 'i', action: 'a', value: '한 일: 둘러보기 · 위험도 1' } }] } })[0].json;
+  assert(/^:large_orange_circle: \*보안 경고\* · t/.test(warn.title), '보안 알림(warning) 은 보안 경고');
+  assert(/\n\*할 일:\* a\n\*근거:\* 한 일: 둘러보기 · 위험도 1/.test(warn.title), '근거(value) 는 할 일 아래 한 줄');
+  const plainSev = run(prep6, { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-11T15:17:00Z', labels: { alertname: 'X', namespace: 'demo', severity: 'critical' }, annotations: { title: 't' } }] } })[0].json;
+  assert(/^:red_circle: \*장애\* · t/.test(plainSev.title), '보안이 아닌 critical 은 그대로 장애');
+
+  // 격리 글: 무슨 일 (외 1건) + 나머지 목록, 서비스 줄은 Deployment 상태로
+  const merged6 = run(codeOf(inv6, '격리 반영'), null, { '알림 정리': two }, [
+    { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-4znmg', app: 'attack-lab-python', deploy: 'attack-lab-python', done: true, note: '격리함' }])[0].json;
+  assert(/\*무슨 일:\* attack-lab-python 파드\(4znmg\)에서 권한 상승 시도를 막음 \(멈춘 프로세스: sh\) \(외 1건\)\n• .*chmod\)\n\*서비스:\*/.test(merged6.title), '격리 글: 무슨 일 (외 N건) 바로 아래 나머지 목록');
+  assert((merged6.title.match(/멈춘 프로세스: sh/g) ?? []).length === 1, '격리 글: 같은 문장 한 번');
+  assert(JSON.stringify(merged6.services) === '[{"namespace":"demo","deploy":"attack-lab-python","app":"attack-lab-python"}]', '격리 글: 서비스 상태를 볼 Deployment');
+  const svc = (resps) => run(codeOf(inv6, '서비스 반영'), null, { '격리 반영': merged6 }, resps)[0].json.title;
+  assert(/\*서비스:\* 영향 없음 · 새 파드가 대신 떠서 attack-lab-python 1\/1 정상/.test(svc([{ statusCode: 200, body: { spec: { replicas: 1 }, status: { readyReplicas: 1 } } }])), '서비스 반영: 다 떴으면 영향 없음');
+  assert(/\*서비스:\* attack-lab-python 0\/1 준비됨 · 새 파드가 뜨는 중/.test(svc([{ statusCode: 200, body: { spec: { replicas: 1 }, status: {} } }])), '서비스 반영: 아직이면 뜨는 중');
+  assert(/\*서비스:\* 격리한 파드는 서비스에서 빠지고/.test(svc([{ statusCode: 403, body: {} }])), '서비스 반영: 못 읽으면 원래 문장');
+  const noDeploy = run(codeOf(inv6, '격리 반영'), null, { '알림 정리': two }, [{ namespace: 'demo', pod: 'p', app: 'a', done: true }])[0].json;
+  assert(noDeploy.services.length === 0, '소유 Deployment 를 모르면 서비스 조회를 건너뛴다');
+  const thread = run(codeOf(inv6, '알림 스레드'), { statusCode: 200, body: { channel: 'C', ts: '1' } }, { '서비스 반영': { ...merged6, title: 'X' }, '격리 반영': merged6, '알림 정리': two })[0].json;
+  assert(thread.question === merged6.question, '알림 스레드: 서비스 반영 결과를 쓴다');
+  const c = inv6.connections;
+  assert(c['격리 반영'].main[0][0].node === '서비스 볼 것?' && c['서비스 볼 것?'].main[1][0].node === '알림 글 올리기' && c['서비스 반영'].main[0][0].node === '알림 글 올리기', '격리 반영 → (대기·조회) → 알림 글');
+
+  // WF-05: 파드의 ReplicaSet 에서 Deployment 이름
+  const qwf6 = load('wf-05-quarantine.json');
+  const pr = { statusCode: 200, body: { metadata: { labels: { 'app.kubernetes.io/name': 'attack-lab-python' }, ownerReferences: [{ kind: 'ReplicaSet', name: 'attack-lab-python-7cdb877f66' }] }, spec: { nodeName: 'n1' } } };
+  const pl = run(codeOf(qwf6, '격리 계획'), { statusCode: 200, body: { items: [] } }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-4znmg', reason: 'x' }, '파드 조회': pr })[0].json;
+  assert(pl.do === true && pl.deploy === 'attack-lab-python', 'WF-05 격리 계획: 소유 Deployment 이름');
+  const rs6 = run(codeOf(qwf6, '결과'), { statusCode: 200 }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'x' }, '격리 계획': pl })[0].json;
+  assert(rs6.deploy === 'attack-lab-python', 'WF-05 결과: Deployment 이름을 넘긴다');
+}

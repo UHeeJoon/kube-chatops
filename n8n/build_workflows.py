@@ -61,6 +61,8 @@ ROLES: dict[str, str] = {
 FMT = r"""
 const SEV = { critical: [':red_circle:', '장애'], warning: [':large_orange_circle:', '경고'], resolved: [':large_green_circle:', '해소'],
   info: [':large_blue_circle:', '알림'], none: [':white_circle:', '참고'] };
+// 보안 알림(category=security)은 서비스 장애가 아니라 공격 정황이라 단어를 따로 쓴다
+const SEC = { critical: [':red_circle:', '공격 의심'], warning: [':large_orange_circle:', '보안 경고'] };
 const KO = {
   kind: { latency: '지연', error: '오류', leak: '메모리 누수', memory: '메모리', traffic_drop: '트래픽 급감' },
   action: { restart: '재시작', rollback: '되돌리기', scale: '1대 늘리기', quarantine: '격리', enforce_guard: '보호 켜기',
@@ -316,9 +318,12 @@ const summary = plain(a.annotations?.summary);
 // 머리: 심각도(한국어) + 무슨 일. 규칙에 title(사람 말 한 줄)이 있으면 그것, 없으면 summary. 알림 이름(영어)은 꼬리로.
 // 영향·할 일(impact·action)이 있으면 머리 아래 두 줄로 (플랫폼 알림과 같은 칸).
 const what = plain(a.annotations?.title) || summary || name;
-const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '']
+// 근거(value)는 할 일 아래 한 줄: 머리에 다 넣으면 한 줄을 넘는 세부(한 일 목록, 위험도)를 여기에 둔다
+const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '',
+  a.annotations?.value ? `*근거:* ${plain(a.annotations.value)}` : '']
   .filter(Boolean).map(x => '\\n' + x).join('');
-const [icon, label] = sev(String(a.labels?.severity ?? 'warning'));
+const sevKey = String(a.labels?.severity ?? 'warning');
+const [icon, label] = a.labels?.category === 'security' ? (SEC[sevKey] ?? SEC.warning) : sev(sevKey);
 // 같은 문장은 한 줄로. 제목에 이미 파드(이름 끝 조각)가 있으면 앞에 파드 이름을 다시 붙이지 않는다
 const lines = [...new Set(firing.slice(0, 5).map(x => {
   const t = plain(x.annotations?.title || x.annotations?.summary);
@@ -326,8 +331,10 @@ const lines = [...new Set(firing.slice(0, 5).map(x => {
   const tail = who.split('-').pop();
   return (who && !t.includes(who) && !(tail && t.includes(`(${tail})`)) ? `• ${who}: ${t}` : `• ${t}`).trim();
 }))];
-const more = lines.length > 1 ? '\\n' + lines.join('\\n') : '';
-const top = `${icon} *${label}* · ${what}${lines.length > 1 ? ` (외 ${lines.length - 1}건)` : ''}`;
+// 머리가 첫 건이므로 목록에는 나머지만 (같은 문장을 두 번 쓰지 않는다)
+const extra = lines.length - 1;
+const more = extra > 0 ? '\\n' + lines.slice(1).join('\\n') : '';
+const top = `${icon} *${label}* · ${what}${extra > 0 ? ` (외 ${extra}건)` : ''}`;
 const ns = plain(a.labels?.namespace ?? '');
 const meta = `\\n_${ns ? ns + ' · ' : ''}${kst(a.startsAt)} 시작 · 30~60초 뒤 이 스레드에 조사 결과가 달립니다 · ${name}_`;
 // 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
@@ -343,7 +350,7 @@ return [{ json: {
   quarantine: targets[0] ?? null,
   quarantines: targets,
   title: top + body + more + meta,
-  parts: { what, body, more, meta },  // 격리 글은 자기 서비스·할 일 줄을 쓰므로 body 를 쓰지 않는다
+  parts: { what, body, more, meta, extra },  // 격리 글은 자기 서비스·할 일 줄을 쓰므로 body 를 쓰지 않는다
   // 요약(summary)은 질문에 넣지 않는다 (12-03, 보안 검토 15). 공격자가 정한 글(실행 파일 경로, 요청 경로)이 들어올 수 있어서,
   // agent 가 검사하고 <alert> 데이터로 감싸 넘기는 alert 쪽에만 둔다.
   question: `알림 '${name}' 이(가) 발생했다. 알림 내용은 함께 넘기는 알림 데이터에 있다. 원인을 조사해줘.`,
@@ -375,7 +382,10 @@ const patch = { metadata: {
   annotations: { 'security.kube-chatops/original-labels': JSON.stringify(labels),
                  'security.kube-chatops/quarantined-at': new Date().toISOString(),
                  'security.kube-chatops/reason': q.reason } } };
-return [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, patch } }];
+// 소유 Deployment: ReplicaSet 이름에서 끝의 pod-template-hash 를 뗀다 (격리 글의 서비스 상태용)
+const rsName = (res.body.metadata?.ownerReferences ?? []).find(o => o.kind === 'ReplicaSet')?.name ?? '';
+const deploy = rsName ? rsName.replace(/-[a-z0-9]+$/, '') : null;
+return [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, deploy, patch } }];
 """.replace("__QL__", QUARANTINE_LABEL)
 QUARANTINE_RESULT = r"""
 // 파드 하나의 격리 결과 (WF-02 의 격리 반영이 모은다)
@@ -383,7 +393,7 @@ const q = $('WF-02 에서 호출').item.json;
 const plan = $('격리 계획').item.json;
 if (!plan.do) return [{ json: { ...q, done: !!plan.already, note: plan.note ?? '' } }];
 const ok = $json.statusCode === 200;
-return [{ json: { ...q, app: plan.app, node: plan.node, done: ok,
+return [{ json: { ...q, app: plan.app, node: plan.node, deploy: plan.deploy ?? null, done: ok,
   note: ok ? '격리함' : `격리하지 못했습니다 (쿠버네티스 ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, '').slice(0, 80)})` } }];
 """
 QUARANTINE_DONE = r"""
@@ -392,25 +402,43 @@ const p = $('알림 정리').first().json;
 const rs = $input.all().map(x => x.json);
 const ok = rs.filter(r => r.done), bad = rs.filter(r => !r.done);
 const names = xs => xs.map(r => `\`${r.pod}\``).join(', ');
-const pt0 = p.parts ?? { what: '', more: '', meta: '' };
+const pt0 = p.parts ?? { what: '', more: '', meta: '', extra: 0 };
 const pt = { ...pt0, meta: String(pt0.meta).replace(' · 30~60초 뒤 이 스레드에 조사 결과가 달립니다', '') };  // 할 일 줄에 이미 있다
 const badLines = bad.map(r => `\n:warning: 격리 못 함 \`${r.pod}\`: ${r.note}`).join('');
+// 무슨 일: 첫 건 + (외 N건), 나머지 건은 바로 아래 목록. 서비스 줄은 '서비스 반영' 이 Deployment 상태로 바꾼다
+const whatLine = `\n*무슨 일:* ${pt.what}${pt.extra > 0 ? ` (외 ${pt.extra}건)` : ''}` + pt.more;
+const SERVICE_DEFAULT = '격리한 파드는 서비스에서 빠지고 새 파드가 대신 뜹니다';
 let title = p.title;
-if (ok.length) title = `:red_circle: *공격 의심* · ${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다` +
-  `\n*무슨 일:* ${pt.what}` +
-  `\n*서비스:* 격리한 파드는 서비스에서 빠지고 새 파드가 대신 뜹니다` +
+if (ok.length) title = `:red_circle: *공격 의심* · ${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다` + whatLine +
+  `\n*서비스:* ${SERVICE_DEFAULT}` +
   `\n*할 일:* 30~60초 뒤 이 스레드의 조사 결과를 확인하고, 조사가 끝나면 결과 글의 [격리 파드 지우기]` +
-  `\n격리한 파드: ${names(ok)} · 통신 전부 차단, 증거로 보존` + badLines + pt.more + pt.meta;
-else if (bad.length) title = `:red_circle: *공격 의심* · 파드를 자동으로 격리하지 못했습니다` +
-  `\n*무슨 일:* ${pt.what}` +
-  `\n*할 일:* 스레드의 조사 결과를 보고 직접 격리할지 정하세요` + badLines + pt.more + pt.meta;
+  `\n격리한 파드: ${names(ok)} · 통신 전부 차단, 증거로 보존` + badLines + pt.meta;
+else if (bad.length) title = `:red_circle: *공격 의심* · 파드를 자동으로 격리하지 못했습니다` + whatLine +
+  `\n*할 일:* 스레드의 조사 결과를 보고 직접 격리할지 정하세요` + badLines + pt.meta;
+// 서비스 상태를 볼 Deployment (격리한 파드의 소유자), 같은 것은 한 번, 최대 3개
+const svcSeen = new Set();
+const services = ok.filter(r => r.deploy && /^[a-z0-9.-]{1,253}$/.test(r.deploy))
+  .filter(r => { const k = `${r.namespace}/${r.deploy}`; if (svcSeen.has(k)) return false; svcSeen.add(k); return true; })
+  .slice(0, 3).map(r => ({ namespace: r.namespace, deploy: r.deploy, app: r.app ?? r.deploy }));
 let question = p.question;
 if (ok.length) question += ` 자동 조치로 파드 ${ok.map(r => r.pod).join(', ')} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`;
 if (bad.length) question += ` 자동 격리에 실패한 파드: ${bad.map(r => `${r.pod} (${r.note})`).join('; ')}.`;
-return [{ json: { ...p, title, question, quarantine: rs[0] ?? null, quarantines: rs } }];
+return [{ json: { ...p, title, question, quarantine: rs[0] ?? null, quarantines: rs, services, service_default: SERVICE_DEFAULT } }];
+"""
+SERVICE_DONE = r"""
+// 격리 뒤 기다렸다가 읽은 Deployment 상태로 서비스 줄을 바꾼다 (시안: "영향 없음 · 새 파드가 대신 떠서 2/2 정상").
+// 조회가 실패한 것은 빼고, 하나도 못 읽으면 원래 문장을 둔다.
+const p = $('격리 반영').first().json;
+const st = $input.all().map((x, i) => ({ s: p.services[i], r: x.json })).filter(x => x.s && x.r?.statusCode === 200)
+  .map(({ s, r }) => ({ app: s.app, want: r.body?.spec?.replicas ?? 0, ready: r.body?.status?.readyReplicas ?? 0 }));
+if (!st.length) return [{ json: p }];
+const allOk = st.every(x => x.ready >= x.want);
+const each = st.map(x => `${x.app} ${x.ready}/${x.want}`).join(', ');
+const line = allOk ? `영향 없음 · 새 파드가 대신 떠서 ${each} 정상` : `${each} 준비됨 · 새 파드가 뜨는 중 (KubeScope 에서 확인)`;
+return [{ json: { ...p, title: p.title.replace(`*서비스:* ${p.service_default}`, `*서비스:* ${line}`) } }];
 """
 ALERT_THREAD = """
-const p = $('격리 반영').isExecuted ? $('격리 반영').first().json : $('알림 정리').first().json;
+const p = $('서비스 반영').isExecuted ? $('서비스 반영').first().json : $('격리 반영').isExecuted ? $('격리 반영').first().json : $('알림 정리').first().json;
 if ($json.statusCode !== 200) throw new Error(`알림 글 올리기 실패: ${$json.statusCode} ${JSON.stringify($json.body).slice(0, 200)}`);
 return [{ json: { channel_id: $json.body.channel, thread_id: $json.body.ts, question: p.question, alert: p.alert,
   quarantine: p.quarantine ?? null, user_id: 'alertmanager', role: 'system', source: 'alert', started_at: Date.now() } }];
@@ -644,6 +672,13 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     node(W, "격리 (WF-05)", "n8n-nodes-base.executeWorkflow", 1.2, (660, 700),
          {"workflowId": {"__rl": True, "value": WF["quarantine"], "mode": "id"}, "mode": "each", "options": {"waitForSubWorkflow": True}}),
     code(W, "격리 반영", (880, 700), QUARANTINE_DONE),
+    # 새 파드가 뜰 시간을 두고 Deployment 를 읽어 서비스 줄에 실제 상태를 쓴다 (글이 20초 늦게 올라간다)
+    if_true(W, "서비스 볼 것?", (1100, 700), "={{ ($json.services ?? []).length > 0 }}"),
+    node(W, "새 파드 대기", "n8n-nodes-base.wait", 1.1, (1320, 800), {"amount": 20, "unit": "seconds"}, webhookId=nid(W, "svc-wait/hook")),
+    code(W, "서비스 목록", (1540, 800), "return $('격리 반영').first().json.services.map(s => ({ json: s }));"),
+    http(W, "Deployment 조회", (1760, 800), "GET",
+         f"={{{{ '{K8S}/apis/apps/v1/namespaces/' + $json.namespace + '/deployments/' + $json.deploy }}}}", None, "k8s_actions", timeout_ms=10000),
+    code(W, "서비스 반영", (1980, 800), SERVICE_DONE),
     http(W, "알림 글 올리기", (440, 400), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify({ text: $json.title }) }}", "gateway"),
     code(W, "알림 스레드", (660, 400), ALERT_THREAD),
@@ -676,7 +711,9 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
     ("WF-01 에서 호출", "조사 요청"),
     ("Alertmanager", "알림 정리"), ("알림 정리", "격리 대상?"),
     ("격리 대상?", "격리 목록", 0), ("격리 대상?", "알림 글 올리기", 1),
-    ("격리 목록", "격리 (WF-05)"), ("격리 (WF-05)", "격리 반영"), ("격리 반영", "알림 글 올리기"),
+    ("격리 목록", "격리 (WF-05)"), ("격리 (WF-05)", "격리 반영"), ("격리 반영", "서비스 볼 것?"),
+    ("서비스 볼 것?", "새 파드 대기", 0), ("서비스 볼 것?", "알림 글 올리기", 1),
+    ("새 파드 대기", "서비스 목록"), ("서비스 목록", "Deployment 조회"), ("Deployment 조회", "서비스 반영"), ("서비스 반영", "알림 글 올리기"),
     ("알림 글 올리기", "알림 스레드"), ("알림 스레드", "조사 요청"),
     ("조사 요청", "조사 중 표시"), ("조사 중 표시", "조사 접수"), ("조사 접수", "접수됨?"), ("접수됨?", "접수 실패", 1), ("접수 실패", "보고서 만들기"),
     ("조사 결과", "결과 받음"), ("결과 받음", "보고서 만들기"), ("보고서 만들기", "제안 있음?"), ("제안 있음?", "제안 등록", 0), ("제안 있음?", "결과 올리기", 1),
