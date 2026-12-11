@@ -3,6 +3,7 @@
 //! 응답은 한 덩어리로 받아 필요한 것만 빌려 읽는다. 라벨은 `RawValue` 그대로 결과에 쓴다 (파싱·복사 없음).
 //! 시계열 개수는 `Vec<&RawValue>` 로 세고, 보여 줄 20개만 파싱한다.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -162,9 +163,9 @@ struct AlertText<'a> {
 
 #[derive(Serialize)]
 struct AlertOut<'a> {
-    name: Option<&'a str>,
+    name: Option<Cow<'a, str>>,
     state: &'a str,
-    severity: Option<&'a str>,
+    severity: Option<Cow<'a, str>>,
     labels: &'a RawValue,
     summary: Option<&'a str>,
     active_at: Option<&'a str>,
@@ -262,9 +263,10 @@ fn alerts_json(body: &[u8], visible: &[String], only: Option<&str>) -> ToolResul
         }
         let text = alert.annotations.as_ref();
         out.push(AlertOut {
-            name: opt_str(&labels.alertname),
+            // 라벨 구조체는 이 반복 안에서만 산다: 값(본문을 빌린 Cow)을 옮겨 담는다
+            name: labels.alertname.map(|t| t.0),
             state,
-            severity: opt_str(&labels.severity),
+            severity: labels.severity.map(|t| t.0),
             labels: alert.labels,
             summary: text.and_then(|t| opt_str(&t.summary).filter(|s| !s.is_empty()).or(opt_str(&t.description))),
             active_at: opt_str(&alert.active_at),
@@ -306,7 +308,7 @@ impl Prom {
         }
         self.check(&a.query)?;
         // 점 개수는 그대로(최대 60개)라 기간이 길수록 간격이 넓어진다
-        let step = (a.minutes * 60).div_ceil(MAX_POINTS).max(15);
+        let step = ((a.minutes * 60 + MAX_POINTS - 1) / MAX_POINTS).max(15);
         let end = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         let start = end - (a.minutes * 60) as f64;
         let (start, end, step_s) = (format!("{start:.3}"), format!("{end:.3}"), step.to_string());
