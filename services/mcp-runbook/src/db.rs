@@ -3,6 +3,7 @@
 //! 검색은 두 가지를 섞는다 (RRF, Reciprocal Rank Fusion).
 //!   - 벡터: 뜻이 비슷한 글 (pgvector HNSW, 코사인). "느려졌다" 로 "지연 증가" 런북을 찾는다.
 //!   - 전문 검색: 같은 낱말이 든 글 (tsvector). 알림 이름, 명령, 오류 문구 같은 고유한 낱말에 강하다.
+//!
 //! 한국어는 형태소 분석기가 없어 'simple' 설정(공백 단위)으로 색인하고, 질의 낱말은 OR 로 묶는다.
 
 use anyhow::{Context, Result};
