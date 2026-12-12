@@ -10,6 +10,15 @@
 //!   direct_commit   기본 브랜치에 바로 커밋해도 되는가 (없으면 false)
 //!   pull_request    브랜치를 만들고 PR 을 올려도 되는가 (없으면 false)
 //!   branch_prefix   만들 수 있는 브랜치 이름의 앞부분 (없으면 "policy/")
+//!
+//! 수정안 루프(agent)가 쓸 수 있는 연결만 아래를 더한다. role 이 없는 연결은 agent 토큰으로 쓸 수 없다.
+//!   role            manifests (설정) | code (앱 코드)
+//!   scope           code 의 갈래: backend | frontend (선택)
+//!   enabled         agent 가 이 연결을 써도 되는가 (없으면 true). 끄면 새 수정안도, 진행 중인 수정안의 다음 단계도 막힌다
+//!   llm_allowed     이 저장소의 파일을 모델(Claude API)에 보내도 되는가 (없으면 false)
+//!   checks          fix/ 브랜치에서 판정할 CI 검사 이름들. code 는 기본 브랜치 규칙의 필수 검사에도 있어야 한다
+//!   images          code: 이미지 저장소 → 저장소 안의 경로 ("ghcr.io/o/r/demo-app": "demo/demo-app")
+//! agent 는 기본 브랜치에 쓰지 못한다: fix/ 브랜치 만들기·커밋·지우기, 그 브랜치에서 기본 브랜치로 PR, 읽기(파일, 커밋, 비교, CI 결과·로그, PR 상태)만.
 
 use std::sync::LazyLock;
 
@@ -28,6 +37,12 @@ static BRANCH: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[A-Za-z0-9][A-Za
 static PATH: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"));
 static SHA: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[a-f0-9]{7,40}$"));
 static FILE_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9-]{0,62}$"));
+static FIX_BRANCH: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^fix/[a-z0-9][a-z0-9-]{0,62}$"));
+static CHECK_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[A-Za-z0-9][A-Za-z0-9 ._()/:-]{0,99}$"));
+static IMAGE: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$"));
+static DIGITS: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^[0-9]{1,20}$"));
+/// agent 가 만들 수 있는 브랜치의 앞부분
+pub const FIX_PREFIX: &str = "fix/";
 const NAME_SLOT: &str = "{name}";
 
 fn is(r: &Option<Regex>, s: &str) -> bool {
@@ -44,14 +59,23 @@ pub struct Connection {
     pub direct_commit: bool,
     pub pull_request: bool,
     pub branch_prefix: String,
+    pub role: Option<String>,
+    pub scope: Option<String>,
+    pub enabled: bool,
+    pub llm_allowed: bool,
+    pub checks: Vec<String>,
+    pub images: Vec<(String, String)>,
     path_res: Vec<Regex>,
     deny_res: Vec<Regex>,
 }
 
 impl Connection {
     pub fn public(&self) -> Value {
+        let images: Map<String, Value> = self.images.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         json!({"name": self.name, "repo": self.repo, "branch": self.branch, "paths": self.paths, "file": self.file,
-               "direct_commit": self.direct_commit, "pull_request": self.pull_request, "branch_prefix": self.branch_prefix})
+               "direct_commit": self.direct_commit, "pull_request": self.pull_request, "branch_prefix": self.branch_prefix,
+               "role": self.role, "scope": self.scope, "enabled": self.enabled, "llm_allowed": self.llm_allowed,
+               "checks": self.checks, "images": images})
     }
 
     pub fn allows_path(&self, path: &str) -> bool {
@@ -62,6 +86,12 @@ impl Connection {
             return false;
         }
         self.path_res.iter().any(|r| r.is_match(path))
+    }
+
+    /// 기본 브랜치에 PR 규칙이 있어야 agent 가 쓸 수 있는가: 앱 코드, 그리고 기본 브랜치에 바로 커밋하지 않는 설정 저장소.
+    /// (바로 커밋하는 설정 저장소는 롤백·증설 조치가 main 에 쓰므로 규칙 대신 agent 토큰의 범위가 main 을 지킨다)
+    pub fn needs_pr_rule(&self) -> bool {
+        self.role.as_deref() == Some("code") || (self.role.as_deref() == Some("manifests") && !self.direct_commit)
     }
 
     pub fn allows_new_branch(&self, branch: &str) -> bool {
@@ -145,7 +175,22 @@ fn class_char(c: char) -> String {
     if c.is_ascii_alphanumeric() || !c.is_ascii() { c.to_string() } else { format!("\\{c}") }
 }
 
-const KEYS: &[&str] = &["repo", "branch", "paths", "deny", "file", "direct_commit", "pull_request", "branch_prefix"];
+const KEYS: &[&str] = &[
+    "repo",
+    "branch",
+    "paths",
+    "deny",
+    "file",
+    "direct_commit",
+    "pull_request",
+    "branch_prefix",
+    "role",
+    "scope",
+    "enabled",
+    "llm_allowed",
+    "checks",
+    "images",
+];
 
 fn strings(v: Option<&Value>) -> Result<Vec<String>, String> {
     match v {
@@ -194,6 +239,41 @@ pub fn parse(raw: &Value) -> Result<Vec<Connection>, String> {
         if !is(&BRANCH, &prefix) || !prefix.ends_with('/') {
             return Err(format!("{name}: branch_prefix 는 '/' 로 끝나는 브랜치 앞부분이어야 합니다"));
         }
+        let role = v.get("role").filter(|r| !r.is_null()).map(py::pystr);
+        if role.as_deref().is_some_and(|r| r != "manifests" && r != "code") {
+            return Err(format!("{name}: role 은 manifests 또는 code 입니다"));
+        }
+        let scope = v.get("scope").filter(|r| !r.is_null()).map(py::pystr);
+        if scope.is_some() && (role.as_deref() != Some("code") || !matches!(scope.as_deref(), Some("backend" | "frontend"))) {
+            return Err(format!("{name}: scope 는 role code 에만, backend 또는 frontend 입니다"));
+        }
+        let checks = strings(v.get("checks")).map_err(|e| format!("{name}: checks {e}"))?;
+        if checks.iter().any(|c| !is(&CHECK_NAME, c)) || checks.len() > 10 {
+            return Err(format!("{name}: checks 는 CI 검사 이름 10개까지입니다"));
+        }
+        if role.as_deref() == Some("code") && checks.is_empty() {
+            return Err(format!("{name}: role code 는 checks (판정할 CI 검사)가 있어야 합니다"));
+        }
+        let mut images = Vec::new();
+        match v.get("images") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(m)) if role.as_deref() == Some("code") => {
+                for (img, path) in m {
+                    let path = path.as_str().unwrap_or_default();
+                    if !is(&IMAGE, img) || !is(&PATH, path) {
+                        return Err(format!("{name}: images 는 이미지 저장소 → 저장소 안의 경로입니다"));
+                    }
+                    images.push((img.clone(), path.to_string()));
+                }
+            }
+            Some(_) => return Err(format!("{name}: images 는 role code 에만, 객체입니다")),
+        }
+        let flag = |k: &str, default: bool| match v.get(k) {
+            None => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("{name}: {k} 는 true 또는 false 입니다")),
+        };
+        let (enabled, llm_allowed) = (flag("enabled", true)?, flag("llm_allowed", false)?);
         let compile = |ps: &[String]| -> Result<Vec<Regex>, String> {
             ps.iter().map(|p| glob(p).ok_or_else(|| format!("{name}: 패턴 {p:?} 를 읽지 못했습니다"))).collect()
         };
@@ -209,6 +289,12 @@ pub fn parse(raw: &Value) -> Result<Vec<Connection>, String> {
             direct_commit: v.get("direct_commit") == Some(&Value::Bool(true)),
             pull_request: v.get("pull_request") == Some(&Value::Bool(true)),
             branch_prefix: prefix,
+            role,
+            scope,
+            enabled,
+            llm_allowed,
+            checks,
+            images,
         });
     }
     Ok(out)
@@ -341,15 +427,181 @@ pub fn check(conn: &Connection, method: &str, rest: &str, query: &Query, body: O
     deny("이 연결로는 할 수 없는 호출입니다")
 }
 
+/// agent 가 쓸 수 있는 브랜치 (fix/<id>, fix/<id>-repro, fix/<id>-revert …).
+pub fn is_fix_branch(b: &str) -> bool {
+    is(&FIX_BRANCH, b)
+}
+
+/// 읽을 수 있는 ref: 기본 브랜치, 커밋, fix/ 브랜치.
+fn agent_ref(conn: &Connection, r: &str) -> bool {
+    r == conn.branch || is(&SHA, r) || is_fix_branch(r)
+}
+
+/// job 로그 경로면 job id.
+pub fn job_log(rest: &str) -> Option<u64> {
+    let id = rest.strip_prefix("actions/jobs/")?.strip_suffix("/logs")?;
+    if is(&DIGITS, id) { id.parse().ok() } else { None }
+}
+
+/// agent 토큰으로 이 호출을 해도 되는가. 되면 None, 안 되면 이유.
+/// n8n 의 check 와 따로 둔다: agent 는 연결이 direct_commit 이어도 기본 브랜치에 쓰지 못하고, fix/ 브랜치만 다룬다.
+pub fn check_agent(conn: &Connection, method: &str, rest: &str, query: &Query, body: Option<&Map<String, Value>>) -> Option<String> {
+    let empty = Map::new();
+    let body = body.unwrap_or(&empty);
+    let deny = |s: &str| Some(s.to_string());
+    if conn.role.is_none() {
+        return deny("수정안 루프가 쓸 수 있는 연결이 아닙니다 (role 없음)");
+    }
+    if !conn.enabled {
+        return deny("이 연결은 수정안 루프에서 꺼져 있습니다 (enabled false)");
+    }
+    match method {
+        "GET" => {
+            if let Some(path) = rest.strip_prefix("contents/") {
+                if !only(query, &["ref"]) || !agent_ref(conn, qs(query, "ref").unwrap_or(&conn.branch)) {
+                    return deny("읽을 수 있는 것은 기본 브랜치, 커밋, fix/ 브랜치뿐입니다");
+                }
+                return if conn.allows_path(path) { None } else { deny("이 연결이 다루는 파일이 아닙니다") };
+            }
+            if rest == "commits" {
+                let per_page = qs(query, "per_page").unwrap_or("2");
+                if !only(query, &["sha", "path", "per_page"])
+                    || !agent_ref(conn, qs(query, "sha").unwrap_or(&conn.branch))
+                    || !py::is_digits(per_page)
+                    || !per_page.parse::<u64>().is_ok_and(|n| n <= 10)
+                {
+                    return deny("커밋 목록은 sha(기본·fix/ 브랜치, 커밋), path, per_page(10 이하)만 받습니다");
+                }
+                return if conn.allows_path(qs(query, "path").unwrap_or("")) {
+                    None
+                } else {
+                    deny("이 연결이 다루는 파일이 아닙니다")
+                };
+            }
+            if let Some(b) = rest.strip_prefix("git/ref/heads/") {
+                return if query.is_empty() && (b == conn.branch || is_fix_branch(b)) {
+                    None
+                } else {
+                    deny("기본 브랜치와 fix/ 브랜치의 위치만 읽습니다")
+                };
+            }
+            if let Some(spec) = rest.strip_prefix("compare/") {
+                let ok = spec.split_once("...").is_some_and(|(a, b)| agent_ref(conn, a) && agent_ref(conn, b));
+                return if ok && only(query, &["per_page", "page"]) {
+                    None
+                } else {
+                    deny("비교는 기본 브랜치·커밋·fix/ 브랜치 사이만 합니다")
+                };
+            }
+            if let Some(r) = rest.strip_prefix("commits/").and_then(|x| x.strip_suffix("/check-runs")) {
+                return if (is(&SHA, r) || is_fix_branch(r)) && only(query, &["per_page", "filter", "check_name"]) {
+                    None
+                } else {
+                    deny("CI 결과는 커밋이나 fix/ 브랜치의 것만 읽습니다")
+                };
+            }
+            if job_log(rest).is_some() {
+                return if query.is_empty() { None } else { deny("인자를 받지 않습니다") };
+            }
+            if let Some(n) = rest.strip_prefix("pulls/") {
+                return if is(&DIGITS, n) && query.is_empty() { None } else { deny("PR 은 번호로 하나씩 읽습니다") };
+            }
+            deny("이 연결로는 할 수 없는 호출입니다")
+        }
+        "POST" if rest == "git/refs" => {
+            let r = body.get("ref").map(py::pystr).unwrap_or_default();
+            if !only(body, &["ref", "sha"]) || !is(&SHA, &body.get("sha").map(py::pystr).unwrap_or_default()) {
+                return deny("ref 와 sha 만 받습니다");
+            }
+            if r.strip_prefix("refs/heads/").is_some_and(is_fix_branch) {
+                None
+            } else {
+                deny("만들 수 있는 브랜치는 fix/ 로 시작하는 것뿐입니다")
+            }
+        }
+        "PUT" => {
+            let Some(path) = rest.strip_prefix("contents/") else { return deny("이 연결로는 할 수 없는 호출입니다") };
+            if !query.is_empty()
+                || !only(body, &["message", "content", "sha", "branch"])
+                || !body.get("content").is_some_and(Value::is_string)
+                || !py::truthy(body.get("message"))
+            {
+                return deny("message, content, sha, branch 만 받습니다");
+            }
+            if !conn.allows_path(path) {
+                return deny("이 연결이 다루는 파일이 아닙니다");
+            }
+            let branch = body.get("branch").map(py::pystr).unwrap_or_default();
+            if is_fix_branch(&branch) {
+                None
+            } else {
+                deny("수정안은 fix/ 브랜치에만 커밋합니다 (기본 브랜치는 PR 로만)")
+            }
+        }
+        "POST" if rest == "pulls" => {
+            if !only(body, &["title", "head", "base", "body"]) || !py::truthy(body.get("title")) {
+                return deny("title, head, base, body 만 받습니다");
+            }
+            let head = body.get("head").map(py::pystr).unwrap_or_default();
+            if body.get("base") != Some(&Value::String(conn.branch.clone())) || !is_fix_branch(&head) {
+                return deny("PR 은 fix/ 브랜치에서 기본 브랜치로만 올립니다");
+            }
+            None
+        }
+        "DELETE" => {
+            let ok = rest.strip_prefix("git/refs/heads/").is_some_and(is_fix_branch) && query.is_empty() && body.is_empty();
+            if ok { None } else { deny("지울 수 있는 것은 fix/ 브랜치뿐입니다") }
+        }
+        _ => deny("이 연결로는 할 수 없는 호출입니다"),
+    }
+}
+
+/// 기본 브랜치 규칙(GitHub `rules/branches/<branch>` 응답)이 agent 가 이 연결을 쓰기에 모자라면 이유.
+pub fn rule_problem(conn: &Connection, rules: &Value) -> Option<String> {
+    if !conn.needs_pr_rule() {
+        return None;
+    }
+    let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
+    if of_type(rules, "pull_request").next().is_none() {
+        return Some(format!("{} 의 {} 에 PR 필수 규칙이 없습니다", conn.repo, conn.branch));
+    }
+    if conn.role.as_deref() == Some("code") {
+        let required: Vec<&str> = of_type(rules, "required_status_checks")
+            .filter_map(|r| r.pointer("/parameters/required_status_checks").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|c| c.get("context").and_then(Value::as_str))
+            .collect();
+        let missing: Vec<&String> = conn.checks.iter().filter(|c| !required.contains(&c.as_str())).collect();
+        if !missing.is_empty() {
+            return Some(format!("{} 의 {} 규칙에 필수 검사 {missing:?} 가 없습니다", conn.repo, conn.branch));
+        }
+    }
+    None
+}
+
+fn of_type<'a>(rules: &'a [Value], t: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    rules.iter().filter(move |r| r.get("type").and_then(Value::as_str) == Some(t))
+}
+
 /// 설치 토큰에 담을 권한: 이 호출에 필요한 만큼만.
 pub fn permissions(method: &str, rest: &str) -> Value {
-    if rest == "pulls" {
-        return json!({"pull_requests": "write"});
+    if rest == "pulls" || rest.starts_with("pulls/") {
+        return json!({"pull_requests": if method == "GET" { "read" } else { "write" }});
+    }
+    if rest.ends_with("/check-runs") {
+        return json!({"checks": "read"});
+    }
+    if job_log(rest).is_some() {
+        return json!({"actions": "read"});
+    }
+    if rest.starts_with("rules/") {
+        return json!({"metadata": "read"});
     }
     json!({"contents": if method == "GET" { "read" } else { "write" }})
 }
 
 #[cfg(test)]
+#[allow(clippy::panic)] // 시험의 실패는 panic 으로 알린다
 mod tests {
     use super::*;
 
@@ -367,5 +619,99 @@ mod tests {
         assert!(!m("b/[ab]*.md", "b/c.md"));
         assert!(m("x.y", "x.y"));
         assert!(!m("x.y", "xzy"));
+    }
+
+    fn conns() -> Vec<Connection> {
+        let raw = json!({
+            "workloads": {"repo": "o/deploy", "paths": ["*/*/*.yaml"], "deny": ["aiops/*"], "direct_commit": true, "pull_request": true, "role": "manifests"},
+            "democode": {"repo": "o/app", "paths": ["demo/*"], "role": "code", "scope": "backend", "checks": ["test"],
+                         "images": {"ghcr.io/o/app/demo-app": "demo/demo-app"}},
+            "model": {"repo": "o/deploy", "file": "mlops/x.yaml", "direct_commit": true}
+        });
+        match parse(&raw) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn q(pairs: &[(&str, &str)]) -> Query {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect()
+    }
+
+    fn b(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn agent_writes_only_fix_branches_even_where_n8n_may_commit_to_main() {
+        let cs = conns();
+        let w = cs.iter().find(|c| c.name == "workloads").map(|c| c as &Connection);
+        let Some(w) = w else { panic!("workloads") };
+        let put = |branch: &str| b(json!({"message": "m", "content": "eA==", "branch": branch}));
+        assert!(check(w, "PUT", "contents/demo/app/d.yaml", &Map::new(), Some(&put("main"))).is_none()); // n8n: 바로 커밋 허용
+        assert!(check_agent(w, "PUT", "contents/demo/app/d.yaml", &Map::new(), Some(&put("main"))).is_some());
+        assert!(check_agent(w, "PUT", "contents/demo/app/d.yaml", &Map::new(), Some(&put("fix/0123456789ab"))).is_none());
+        assert!(check_agent(w, "PUT", "contents/aiops/agent/d.yaml", &Map::new(), Some(&put("fix/0123456789ab"))).is_some());
+        let refs = |r: &str| b(json!({"ref": r, "sha": "0123456789abcdef0123456789abcdef01234567"}));
+        assert!(check_agent(w, "POST", "git/refs", &Map::new(), Some(&refs("refs/heads/fix/0123456789ab-repro"))).is_none());
+        assert!(check_agent(w, "POST", "git/refs", &Map::new(), Some(&refs("refs/heads/policy/x"))).is_some());
+        assert!(check_agent(w, "DELETE", "git/refs/heads/fix/0123456789ab", &Map::new(), None).is_none());
+        assert!(check_agent(w, "DELETE", "git/refs/heads/main", &Map::new(), None).is_some());
+        let pr = |head: &str, base: &str| b(json!({"title": "t", "head": head, "base": base}));
+        assert!(check_agent(w, "POST", "pulls", &Map::new(), Some(&pr("fix/0123456789ab", "main"))).is_none());
+        assert!(check_agent(w, "POST", "pulls", &Map::new(), Some(&pr("main", "fix/0123456789ab"))).is_some());
+    }
+
+    #[test]
+    fn agent_reads_ci_results_logs_compare_and_pr_state_only_for_its_branches() {
+        let cs = conns();
+        let Some(c) = cs.iter().find(|c| c.name == "democode") else { panic!("democode") };
+        let none = Map::new();
+        assert!(check_agent(c, "GET", "commits/fix/0123456789ab/check-runs", &q(&[("filter", "latest")]), None).is_none());
+        assert!(check_agent(c, "GET", "commits/main/check-runs", &none, None).is_some());
+        assert!(check_agent(c, "GET", "actions/jobs/123/logs", &none, None).is_none());
+        assert!(check_agent(c, "GET", "actions/jobs/x/logs", &none, None).is_some());
+        assert!(check_agent(c, "GET", "compare/main...fix/0123456789ab", &none, None).is_none());
+        assert!(check_agent(c, "GET", "compare/main...other", &none, None).is_some());
+        assert!(check_agent(c, "GET", "pulls/12", &none, None).is_none());
+        assert!(check_agent(c, "GET", "contents/demo/app.py", &q(&[("ref", "fix/0123456789ab")]), None).is_none());
+        assert!(check_agent(c, "GET", "contents/services/agent/app.py", &none, None).is_some());
+        assert_eq!(job_log("actions/jobs/77/logs"), Some(77));
+        assert_eq!(permissions("GET", "commits/abc1234/check-runs"), json!({"checks": "read"}));
+        assert_eq!(permissions("GET", "actions/jobs/1/logs"), json!({"actions": "read"}));
+        assert_eq!(permissions("GET", "pulls/3"), json!({"pull_requests": "read"}));
+    }
+
+    #[test]
+    fn connections_without_role_or_switched_off_are_closed_to_the_agent() {
+        let cs = conns();
+        let Some(m) = cs.iter().find(|c| c.name == "model") else { panic!("model") };
+        assert!(check_agent(m, "GET", "contents/mlops/x.yaml", &Map::new(), None).is_some_and(|w| w.contains("role")));
+        let off = json!({"x": {"repo": "o/r", "paths": ["a/*"], "role": "manifests", "enabled": false}});
+        let Ok(off) = parse(&off) else { panic!("parse") };
+        let Some(off) = off.first() else { panic!("one") };
+        assert!(check_agent(off, "GET", "contents/a/b", &Map::new(), None).is_some_and(|w| w.contains("꺼져")));
+        for bad in [
+            json!({"x": {"repo": "o/r", "paths": ["a/*"], "role": "owner"}}),
+            json!({"x": {"repo": "o/r", "paths": ["a/*"], "role": "code"}}), // checks 없음
+            json!({"x": {"repo": "o/r", "paths": ["a/*"], "role": "manifests", "scope": "backend"}}),
+            json!({"x": {"repo": "o/r", "paths": ["a/*"], "role": "manifests", "enabled": "yes"}}),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rules_must_require_pr_and_the_judge_checks_for_code() {
+        let cs = conns();
+        let Some(code) = cs.iter().find(|c| c.name == "democode") else { panic!("democode") };
+        let Some(w) = cs.iter().find(|c| c.name == "workloads") else { panic!("workloads") };
+        assert!(rule_problem(w, &json!([])).is_none()); // main 에 바로 커밋하는 설정 저장소는 규칙을 요구하지 않는다
+        assert!(rule_problem(code, &json!([{"type": "deletion"}])).is_some_and(|w| w.contains("PR 필수")));
+        let pr_only = json!([{"type": "pull_request", "parameters": {}}]);
+        assert!(rule_problem(code, &pr_only).is_some_and(|w| w.contains("test")));
+        let full = json!([{"type": "pull_request"}, {"type": "required_status_checks",
+                           "parameters": {"required_status_checks": [{"context": "test"}]}}]);
+        assert!(rule_problem(code, &full).is_none());
     }
 }
