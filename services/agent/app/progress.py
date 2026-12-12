@@ -1,0 +1,120 @@
+"""수정안 진행기의 상태 (설계: langGraph docs/fix-proposal-loop-design.md, 책임 지도·예외와 겹침).
+
+LLM 이 아니라 이 표가 정한다: 어느 상태에서 어디로 갈 수 있는지, 상태마다 얼마나 기다리는지(제한 시간), 얼마 간격으로 다시 보는지,
+사람에게 무엇을 보여 주고 어떤 버튼을 붙이는지. 바깥을 보는 일(CI, PR, Argo CD, 지표 질의)은 3·4단계에서 붙인다.
+
+버튼 값은 수정안 id 뿐이다. 무엇을 할지는 fix_runs 에 저장된 것을 쓴다.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+
+@dataclass(frozen=True)
+class State:
+    label: str  # 사람이 읽는 한 줄 (Slack·KubeScope 글)
+    next: frozenset[str] = frozenset()
+    limit: timedelta | None = None  # 이 상태에 머물 수 있는 시간. 넘으면 overdue
+    poll: timedelta | None = None  # 바깥 결과를 기다리는 상태면 다시 볼 간격 (작업을 이만큼 미룬다)
+    buttons: tuple[str, ...] = ()  # 이 상태의 글에 붙는 버튼 (action_id)
+    notify_once: bool = False  # 제한 시간을 넘어도 멈추지 않고 한 번만 알린다 (PR 7일)
+
+
+def _s(label: str, nxt: str = "", limit: float | None = None, poll: float | None = None, buttons: tuple[str, ...] = (), notify_once: bool = False) -> State:
+    return State(label, frozenset(x for x in nxt.split() if x), timedelta(minutes=limit) if limit else None,
+                 timedelta(seconds=poll) if poll else None, buttons, notify_once)
+
+
+# 끝 상태 (더 가지 않음). 실패·만료·버림·PR 닫힘으로 끝나면 fix/ 브랜치를 지운다 (정리는 진행기가).
+TERMINAL = frozenset({"verified", "reverted", "failed", "discarded", "not_target", "stopped", "expired"})
+_END = " failed stopped"  # 어느 진행 상태에서든 갈 수 있는 곳: 검사 수단 장애가 길어짐, 전역 끄기·연결 꺼짐
+
+STATES: dict[str, State] = {
+    "queued": _s("수정안을 만들려고 줄 섬", "locating expired" + _END, limit=60),
+    "locating": _s("고칠 파일을 찾는 중", "writing not_target" + _END, limit=10),
+    "writing": _s("수정안을 쓰는 중", "checking failed" + _END, limit=15),
+    "checking": _s("수정안을 검사하는 중", "writing waiting_ci ready" + _END, limit=15),
+    # CI: 설정은 fix/<id> 한 번, 코드는 재현(fix/<id>-repro, 실패해야 함) → 수정(fix/<id>, 통과해야 함)
+    "waiting_ci": _s("저장소 CI 결과를 기다리는 중", "waiting_ci writing ready" + _END, limit=45, poll=60),
+    "ready": _s("준비됨 · PR 을 올릴지 정해 주세요", "pr_open discarded file_changed expired" + _END, limit=24 * 60,
+                buttons=("act_fix_pr", "act_fix_discard")),
+    "file_changed": _s("그 사이 파일이 바뀌어 PR 을 올리지 않음", "queued discarded expired", limit=24 * 60, buttons=("act_fix_retry", "act_fix_discard")),
+    "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
+    "merged": _s("병합됨 · 반영을 기다리는 중", "building deploying" + _END, limit=10, poll=60),
+    "building": _s("이미지를 만드는 중", "deploying" + _END, limit=30, poll=120),  # 코드 수정만
+    "deploying": _s("배포 저장소와 Argo CD 반영을 기다리는 중", "rolling_out" + _END, limit=30, poll=60),
+    "rolling_out": _s("파드를 바꿔 띄우는 중", "verifying" + _END, limit=15, poll=30),
+    "verifying": _s("반영 뒤 나아졌는지 보는 중", "verified not_improved" + _END, limit=120, poll=120),
+    "not_improved": _s("반영했지만 나아지지 않음", "reverting discarded expired", limit=7 * 24 * 60, buttons=("act_fix_revert",)),
+    "reverting": _s("되돌리기 PR 을 올림 · 병합을 기다리는 중", "reverted" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
+    "verified": _s("반영 확인 · 나아짐"),
+    "reverted": _s("되돌림"),
+    "failed": _s("수정안을 만들지 못함"),
+    "discarded": _s("버림"),
+    "not_target": _s("고칠 대상이 아님"),
+    "stopped": _s("멈춤 (수정 기능이 꺼짐)"),
+    "expired": _s("시간이 지나 끝냄"),
+}
+
+BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기"}
+# 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
+BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"ready", "file_changed", "pr_open", "not_improved"}),
+               "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"})}
+BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting"}
+MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
+
+assert all(n in STATES for s in STATES.values() for n in s.next), "모르는 상태로 가는 길"
+assert TERMINAL == {k for k, v in STATES.items() if not v.next}, "끝 상태 표가 맞지 않음"
+
+
+class Bad(ValueError):
+    """갈 수 없는 상태 이동."""
+
+
+def can(src: str, dst: str) -> bool:
+    return src in STATES and dst in STATES[src].next
+
+
+def check(src: str, dst: str) -> None:
+    if not can(src, dst):
+        raise Bad(f"{src} → {dst} 로 갈 수 없습니다")
+
+
+def overdue(state: str, since: datetime, now: datetime) -> bool:
+    lim = STATES[state].limit
+    return lim is not None and now - since > lim
+
+
+def on_overdue(state: str) -> str | None:
+    """제한 시간을 넘으면 어디로: 사람의 결정을 기다리던 상태는 만료, 바깥을 기다리던 상태는 실패. 한 번만 알리는 상태는 None (그대로)."""
+    s = STATES[state]
+    if s.notify_once or state in TERMINAL:
+        return None
+    return "expired" if s.buttons or state == "queued" else "failed"
+
+
+def next_poll(state: str) -> float | None:
+    p = STATES[state].poll
+    return p.total_seconds() if p else None
+
+
+def event(run: dict[str, Any]) -> dict[str, Any]:
+    """n8n 에 보내는 진행 이벤트. n8n 은 place 의 글(처음 버튼이 눌린 Slack 글 또는 KubeScope 채널)을 이 내용으로 고친다.
+    같은 상태를 두 번 받아도 같은 글이 된다 (마지막 상태만 보면 된다)."""
+    st = STATES[run["state"]]
+    return {
+        "fix_run": run["id"],
+        "state": run["state"],
+        "label": st.label,
+        "terminal": run["state"] in TERMINAL,
+        "kind": run.get("kind"),
+        "attempts": run.get("attempts", 0),
+        "place": run.get("place") or {},
+        "incident_id": run.get("incident_id"),
+        "error": run.get("error"),
+        "pr_number": run.get("pr_number"),
+        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in st.buttons],
+    }

@@ -18,6 +18,11 @@
 - 정리: 끝난 지 retention_days 가 지난 작업 행은 한 시간에 한 번 지운다. 대기 중이거나 처리 중인 작업은 지우지 않는다.
   (결과와 보고서는 사건 기록과 감사 로그에 따로 남는다. 이 테이블은 전달이 끝나면 다시 읽지 않는다.)
 
+- 미루기 (수정 작업): 처리 중 CI 같은 바깥 결과를 기다려야 하면 실행 함수가 Defer(초)를 던진다. 작업은 대기 상태로 돌아가 run_after 까지
+  꺼내지지 않고, 그동안 워커를 쓰지 않는다. 미룬 것은 시도로 세지 않는다. 다시 꺼낸 워커(다른 파드일 수 있음)는 같은 요청으로 처음부터 부르고,
+  실행 함수가 자기 기록(fix_runs)을 보고 이어 간다.
+- 종류: kind 'investigate'(조사, 기본) | 'fix'(수정). 수정 작업은 한 프로세스(파드)에 하나만 돌고, 오래 기다려도 앞으로 당기지 않는다 (조사가 늘 먼저).
+
 한 번 이상 처리(at-least-once)다. 조사가 끝난 뒤 완료 표시 전에 파드가 죽으면 조사를 한 번 더 한다 (LLM 비용이 한 번 더 들고
 사건에 보고가 하나 더 붙는다). Slack 글은 작업마다 한 번만 나간다.
 """
@@ -40,13 +45,13 @@ log = logging.getLogger("agent.jobs")
 DEPTH = Gauge("agent_jobs", "대기열의 작업 수. state: queued | running | undelivered(끝났지만 결과를 전달하지 못함)", ["state"])
 OLDEST = Gauge("agent_job_oldest_queued_seconds", "가장 오래 기다린 작업의 대기 시간 (없으면 0)")
 WAIT = Histogram("agent_job_wait_seconds", "작업이 들어와서 처리를 시작하기까지", ["priority"], buckets=(0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600))
-OUTCOME = Counter("agent_job_outcomes_total", "작업 처리 결과. done | failed(시도 한도) | retried(끊긴 작업을 다시 가져감) | requeued(종료하며 돌려놓음)", ["outcome"])
+OUTCOME = Counter("agent_job_outcomes_total", "작업 처리 결과. done | failed(시도 한도) | retried(끊긴 작업을 다시 가져감) | requeued(종료하며 돌려놓음) | deferred(바깥 결과를 기다리려 미룸)", ["outcome"])
 DELIVERY_FAILURES = Counter("agent_job_delivery_failures_total", "결과 전달 실패 (다시 보낸다)")
 ABANDONED = Gauge("agent_job_results_abandoned", "재전송 기간이 지나도록 전달하지 못한 결과 수 (보관 기간 안)")
 PURGED = Counter("agent_jobs_purged_total", "보관 기간이 지나 지운 작업 행")
 for _s in ("queued", "running", "undelivered"):
     DEPTH.labels(_s)
-for _o in ("done", "failed", "retried", "requeued"):
+for _o in ("done", "failed", "retried", "requeued", "deferred"):
     OUTCOME.labels(_o)
 
 SCHEMA = (
@@ -75,6 +80,8 @@ SCHEMA = (
     "alter table agent_jobs add column if not exists delivery_tried_at timestamptz",
     # 종료하며 돌려놓은 횟수. requeue 는 attempts 를 되돌리므로 따로 세어 상한을 둔다 (종료가 되풀이돼도 끝없이 다시 하지 않게).
     "alter table agent_jobs add column if not exists requeues int not null default 0",
+    "alter table agent_jobs add column if not exists kind text not null default 'investigate'",
+    "alter table agent_jobs add column if not exists run_after timestamptz",
     "create index if not exists agent_jobs_open on agent_jobs (priority, id) where status in ('queued', 'running')",
     "create index if not exists agent_jobs_undelivered on agent_jobs (id) where delivered_at is null and status in ('done', 'failed')",
 )
@@ -83,13 +90,25 @@ CLAIM = """
 update agent_jobs set status = 'running', attempts = attempts + 1, worker = %(worker)s, started_at = now(), heartbeat_at = now()
 where id = (
   select j.id from agent_jobs j
-  where (j.status = 'queued' or (j.status = 'running' and j.heartbeat_at < now() - make_interval(secs => %(stale)s)))
+  where ((j.status = 'queued' and (j.run_after is null or j.run_after <= now()))
+         or (j.status = 'running' and j.heartbeat_at < now() - make_interval(secs => %(stale)s)))
     and not exists (select 1 from agent_jobs o where o.thread_id = j.thread_id and o.status in ('queued', 'running') and o.id < j.id)
-  order by case when j.created_at < now() - make_interval(secs => %(aging)s) then -1 else j.priority end, j.id
+    and (j.kind <> 'fix' or not exists (select 1 from agent_jobs r where r.kind = 'fix' and r.status = 'running' and r.worker = %(worker)s
+                                         and r.heartbeat_at >= now() - make_interval(secs => %(stale)s)))
+  order by case when j.kind <> 'fix' and j.created_at < now() - make_interval(secs => %(aging)s) then -1 else j.priority end, j.id
   for update of j skip locked
   limit 1)
-returning id, thread_id, priority, request, context, attempts, requeues, extract(epoch from now() - created_at)::float as waited
+returning id, thread_id, priority, kind, request, context, attempts, requeues,
+  extract(epoch from now() - greatest(created_at, coalesce(run_after, created_at)))::float as waited
 """
+
+class Defer(Exception):  # noqa: N818 — 오류가 아니라 "나중에 다시" 신호
+    """실행 함수가 던지면 작업을 seconds 뒤로 미룬다 (CI 기다리기 등)."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"{seconds}초 뒤 다시")
+        self.seconds = max(1.0, float(seconds))
+
 
 Run = Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
 Deliver = Callable[[dict[str, Any]], Awaitable[bool]]
@@ -119,12 +138,13 @@ class Jobs:
 
     # ── 넣기, 읽기 ───────────────────────────────────────────────────
 
-    async def enqueue(self, *, thread_id: str, priority: int, request: dict[str, Any], context: dict[str, Any] | None, key: str | None) -> dict[str, Any]:
+    async def enqueue(self, *, thread_id: str, priority: int, request: dict[str, Any], context: dict[str, Any] | None, key: str | None,
+                      kind: str = "investigate") -> dict[str, Any]:
         """작업을 넣는다. 같은 key 로 두 번 넣으면(넣는 쪽의 재시도) 처음 것을 돌려준다."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "insert into agent_jobs (key, thread_id, priority, request, context) values (%s, %s, %s, %s, %s) on conflict (key) do nothing returning id",
-                (key, thread_id, priority, Jsonb(request), Jsonb(context or {})))
+                "insert into agent_jobs (key, thread_id, priority, request, context, kind) values (%s, %s, %s, %s, %s, %s) on conflict (key) do nothing returning id",
+                (key, thread_id, priority, Jsonb(request), Jsonb(context or {}), kind))
             row = await cur.fetchone()
             created = row is not None
             if row is None:
@@ -159,10 +179,20 @@ class Jobs:
         """내가 처리하던 작업만 끝낸다. heartbeat 가 끊겨 다른 워커가 가져간 작업이면 None (그 워커의 결과가 전달된다)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "update agent_jobs set status = %s, status_code = %s, result = %s, finished_at = now() where id = %s and status = 'running' and worker = %s "
-                "returning id, status_code, result, context, attempts",
+                # 수정 작업의 결과는 진행 이벤트(fix_runs)로 나가므로 전달한 것으로 친다
+                "update agent_jobs set status = %s, status_code = %s, result = %s, finished_at = now(), "
+                "delivered_at = case when kind = 'fix' then now() else delivered_at end where id = %s and status = 'running' and worker = %s "
+                "returning id, kind, status_code, result, context, attempts",
                 ("done" if status_code < 500 else "failed", status_code, Jsonb(result), job_id, self.worker))
             return await cur.fetchone()
+
+    async def defer(self, job_id: int, seconds: float) -> None:
+        """내가 처리하던 작업을 seconds 뒤로 미룬다. 시도로 세지 않는다."""
+        async with self.pool.connection() as conn:
+            await conn.execute("update agent_jobs set status = 'queued', attempts = greatest(attempts - 1, 0), worker = null, "
+                               "run_after = now() + make_interval(secs => %s) where id = %s and status = 'running' and worker = %s",
+                               (seconds, job_id, self.worker))
+        OUTCOME.labels("deferred").inc()
 
     async def requeue(self, job_id: int) -> None:
         async with self.pool.connection() as conn:
@@ -261,6 +291,10 @@ class Jobs:
             beat.cancel()
             await asyncio.shield(self.requeue(job["id"]))
             raise
+        except Defer as d:
+            beat.cancel()
+            await asyncio.shield(self.defer(job["id"], d.seconds))
+            return
         except TimeoutError:
             log.error("작업 시간 초과 job=%s thread=%s (%ss)", job["id"], job["thread_id"], self.timeout_seconds)
             code, result = 504, {"error": f"조사가 {int(self.timeout_seconds)}초 안에 끝나지 않았습니다"}
@@ -275,7 +309,8 @@ class Jobs:
             log.warning("작업을 다른 워커가 가져감 job=%s (결과를 버린다)", job["id"])
             return
         OUTCOME.labels("done" if code < 500 else "failed").inc()
-        await self._deliver(done, deliver)
+        if done.get("kind") != "fix":
+            await self._deliver(done, deliver)
 
     async def _housekeep(self, deliver: Deliver) -> None:
         tick = 0

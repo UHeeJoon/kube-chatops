@@ -205,5 +205,12 @@ REPORT_TOOL = {
     "strict": True,  # 스키마에 맞는 입력을 보장 (tool_choice 강제는 이 모델에서 400 이라 프롬프트로 유도)
 }
 
+
+def with_handoff(tool: dict, handoff_schema: dict) -> dict:
+    """수정안 루프를 켰을 때의 보고서 도구: 인계서(handoff) 칸을 더한다. 꺼져 있으면 지금 도구 그대로 (프롬프트 캐시도 그대로)."""
+    schema = {**tool["input_schema"], "required": [*tool["input_schema"]["required"], "handoff"],
+              "properties": {**tool["input_schema"]["properties"], "handoff": handoff_schema}}
+    return {**tool, "input_schema": schema}
+
 # 상한에 도달했을 때 마지막 도구 결과 뒤에 붙이는 안내 (user 메시지 끝에 붙여 캐시를 깨지 않는다)
 FINISH_NOTE = "조사 상한에 도달했습니다. 도구를 더 부르지 말고, 조사면 지금까지의 근거로 submit_report 를, 질문이면 짧은 답을 바로 내세요."

@@ -6,6 +6,9 @@ POST /jobs         {thread_id, question, alert?, context?, key?} → 202 {job_id
 GET  /jobs/{id}                                         → 작업 상태와 결과
 GET  /incidents    ?limit=                              → 최근 사건 목록 (조사 보고서를 사건 단위로 묶은 기록)
 GET  /incidents/{id}                                    → 사건 하나 (보고 전부 + 마크다운)
+POST /fixes        {incident_id, place, user_id}        → 201 {fix_run}  (수정안 만들기. 꺼져 있으면 503, 인계서가 없으면 422, 진행 중이면 409)
+GET  /fixes/{id}                                        → 수정안 상태와 진행 기록
+POST /fixes/{id}/use {action_id, user_id}               → 버튼 한 번 (PR 올리기·버리기·다시 만들기·되돌리기)
 GET  /healthz      인증 없음
 메트릭은 별도 포트 :9090/metrics (prometheus_client).
 """
@@ -35,8 +38,12 @@ from psycopg_pool import AsyncConnectionPool  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
+from . import handoff as fixhandoff  # noqa: E402
+from . import progress  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
+from .fixruns import Busy, FixRuns  # noqa: E402
+from .fixruns import Invalid as FixInvalid  # noqa: E402
 from .jobs import Jobs  # noqa: E402
 from .incidents import Incidents, busy_answer, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
 from .models import alert_name, job_priority, thread_context  # noqa: E402
@@ -93,7 +100,9 @@ async def lifespan(app: FastAPI):
     await incidents.setup()
     proposals = Proposals(pool)
     await proposals.setup()
-    app.state.pool, app.state.ledger, app.state.incidents, app.state.proposals = pool, ledger, incidents, proposals
+    fixes = FixRuns(pool)
+    await fixes.setup()
+    app.state.pool, app.state.ledger, app.state.incidents, app.state.proposals, app.state.fixes = pool, ledger, incidents, proposals, fixes
     app.state.graph = g.build(saver)
     app.state.sem = asyncio.Semaphore(settings.max_concurrent)
     app.state.thread_locks = weakref.WeakValueDictionary()  # thread_id → Lock. 쓰는 요청이 없으면 사라진다
@@ -102,9 +111,12 @@ async def lifespan(app: FastAPI):
     await jobs.setup()
     app.state.jobs = jobs
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
+    fixes.start(_deliver_fix_event)
+    log.info("수정안 루프 %s", "켜짐" if settings.fix_enabled else "꺼짐")
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
+    await fixes.stop()
     await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
     await pool.close()
     if _provider:
@@ -188,7 +200,9 @@ async def jobs_get(job_id: int, request: Request) -> dict:
 
 
 async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """워커가 부른다. /investigate 와 같은 일을 하고 (HTTP 상태, 본문) 으로 돌려준다."""
+    """워커가 부른다. /investigate 와 같은 일을 하고 (HTTP 상태, 본문) 으로 돌려준다. 수정 작업은 _run_fix 로."""
+    if "fix_run" in req:
+        return await _run_fix(state, str(req["fix_run"]))
     try:
         return 200, await _investigate(state, InvestigateIn(**req))
     except HTTPException as e:  # 예산 소진(429) 은 실패가 아니라 결과다 (횟수는 _check_budget 이 셌다)
@@ -196,6 +210,33 @@ async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]
     except Exception:
         REQUESTS.labels("investigate", "500").inc()
         raise
+
+
+async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
+    """수정 작업 하나를 한 단계씩 진행한다. 지금(2단계)은 진행기의 뼈대: 꺼져 있으면 멈추고, 켜져 있어도
+    대상 찾기(Argo CD·저장소 연결, 3·4단계)가 아직 없어 "준비되지 않음" 으로 끝낸다. 결과는 진행 이벤트로 나가므로 작업 결과는 전달하지 않는다."""
+    fixes: FixRuns = state.fixes
+    run = await fixes.get(fix_id)
+    if run is None or run["state"] in progress.TERMINAL:
+        return 200, {"fix_run": fix_id, "skipped": True}
+    if not settings.fix_enabled:
+        await fixes.move(fix_id, "stopped", expect=run["state"], note="수정 기능이 꺼짐")
+        return 200, {"fix_run": fix_id, "state": "stopped"}
+    if run["state"] == "queued":
+        run = await fixes.move(fix_id, "locating", expect="queued") or run
+    if run["state"] == "locating":
+        await fixes.move(fix_id, "failed", expect="locating", error="수정 모드의 대상 찾기가 아직 준비되지 않았습니다")
+    return 200, {"fix_run": fix_id}
+
+
+async def _deliver_fix_event(body: dict[str, Any]) -> bool:
+    if not settings.fix_event_url:
+        return True
+    async with httpx2.AsyncClient(timeout=8) as client:
+        r = await client.post(settings.fix_event_url, json=body, headers={"Authorization": EXPECTED.decode()})
+    if r.status_code >= 300:
+        log.warning("진행 이벤트 거절 fix=%s status=%s", body.get("fix_run"), r.status_code)
+    return r.status_code < 300
 
 
 async def _deliver_result(body: dict[str, Any]) -> bool:
@@ -274,6 +315,10 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                 incident = None
                 # Slack 질문으로 시작해 "문제 없음" 으로 끝난 조사는 사건이 아니다 (과거를 묻는 질문이 사건 #22 로 기록돼 사건 목록에 섞였다, 11-28)
                 asked_and_fine = not body.alert and (out.get("report") or {}).get("status") == "ok"
+                # 인계서: 모델이 쓴 것을 검사·가림 뒤 보고서에 둔다. 보안 사건이거나 주입이 의심되면 만들지 않는다
+                rep = out.get("report")
+                if isinstance(rep, dict) and "handoff" in rep:
+                    rep["handoff"] = fixhandoff.build(rep.get("handoff"), security=job_priority(body.alert) == 0 or bool(suspicious))
                 if body.mode == "investigate" and (out.get("report") or body.alert) and not asked_and_fine:
                     try:
                         incident = await state.incidents.record(
@@ -341,6 +386,66 @@ async def proposals_use(request: Request) -> JSONResponse:
         raise HTTPException(400, str(e)) from None
     REQUESTS.labels("proposals", str(code)).inc()
     return JSONResponse(out, status_code=code)
+
+
+# 수정안 (fixruns.py). n8n 만 부른다: 보고서의 [수정안 만들기] 와 진행 글의 버튼.
+@app.post("/fixes", status_code=201, dependencies=[Depends(require_token)])
+async def fixes_create(request: Request) -> JSONResponse:
+    if not settings.fix_enabled:
+        raise HTTPException(503, "수정안 기능이 꺼져 있습니다")
+    body = await request.json()
+    try:
+        incident_id = int(body.get("incident_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "incident_id 가 필요합니다") from None
+    inc = await request.app.state.incidents.get(incident_id)
+    if inc is None:
+        raise HTTPException(404, f"사건 #{incident_id} 이 없습니다")
+    # 가장 최근 보고의 인계서. 인계서가 없으면(보안 사건, 원인 모름, 끈 채로 조사함) 만들 수 없다
+    handoff = next((r["report"]["handoff"] for r in reversed(inc.get("reports") or []) if isinstance(r.get("report"), dict) and r["report"].get("handoff")), None)
+    if not handoff:
+        raise HTTPException(422, "이 사건의 보고서에 수정 인계서가 없습니다")
+    user = str(body.get("user_id") or "")[:64]
+    try:
+        run = await request.app.state.fixes.create(incident_id=incident_id, kind="config" if handoff["category"] == "config" else "code",
+                                                   handoff=handoff, place=body.get("place"), user=user)
+    except FixInvalid as e:
+        raise HTTPException(400, str(e)) from None
+    except Busy as e:
+        return JSONResponse({"error": str(e), "fix_run": e.other}, status_code=409)
+    await request.app.state.jobs.enqueue(thread_id=f"fix:{run['id']}", priority=settings.fix_job_priority, request={"fix_run": run["id"]},
+                                         context={}, key=f"fix:{run['id']}", kind="fix")
+    REQUESTS.labels("fixes", "201").inc()
+    return JSONResponse({"fix_run": progress.event(run)}, status_code=201)
+
+
+@app.get("/fixes/{fix_id}", dependencies=[Depends(require_token)])
+async def fixes_get(fix_id: str, request: Request) -> dict:
+    try:
+        run = await request.app.state.fixes.get(fix_id)
+    except FixInvalid as e:
+        raise HTTPException(400, str(e)) from None
+    if run is None:
+        raise HTTPException(404, "없는 수정안입니다")
+    return {"fix_run": progress.event(run), "history": run["history"]}
+
+
+@app.post("/fixes/{fix_id}/use", dependencies=[Depends(require_token)])
+async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
+    body = await request.json()
+    try:
+        code, out = await request.app.state.fixes.press(fix_id, str(body.get("action_id") or ""), str(body.get("user_id") or ""))
+    except FixInvalid as e:
+        raise HTTPException(400, str(e)) from None
+    except Busy as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
+    REQUESTS.labels("fixes", str(code)).inc()
+    if code != 200:
+        return JSONResponse(out, status_code=code)
+    if out["state"] == "queued":  # 다시 만들기: 같은 수정안을 대기열에 다시 넣는다
+        await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}:{len(out['history'])}", priority=settings.fix_job_priority,
+                                             request={"fix_run": out["id"]}, context={}, key=None, kind="fix")
+    return JSONResponse({"fix_run": progress.event(out)})
 
 
 @app.exception_handler(Exception)

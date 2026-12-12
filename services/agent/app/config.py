@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     job_aging_seconds: int = 120  # 이만큼 기다린 작업은 우선순위와 상관없이 맨 앞으로
     job_redeliver_hours: int = 24  # 전달하지 못한 결과를 다시 보내는 기간
     job_retention_days: int = 7  # 끝난 작업 행을 지우기까지. 0 이면 지우지 않는다
+    # 수정안 루프 (fixruns.py, progress.py). 전역 스위치: 꺼져 있으면 보고서에 인계서를 묻지 않고, /fixes 는 503,
+    # 대기열의 수정 작업은 PR 전에 멈춘다(stopped). 진행 이벤트는 fix_event_url(n8n webhook)로, 비어 있으면 보내지 않는다.
+    fix_enabled: bool = False
+    fix_event_url: str = ""
+    fix_job_priority: int = 5  # 조사(0~2)보다 늘 뒤
     repeat_alert_minutes: int = 20  # 같은 알림·같은 대상을 이 시간 안에 조사했으면 다시 조사하지 않고 앞의 결과를 알려 준다 (0 이면 끔)
     # 질문 모드(단순 조회): 짧은 답, 작은 상한. 모델과 effort 는 스레드의 첫 턴에 정해 끝까지 쓴다 (바꾸면 그 스레드의 대화 캐시가 깨진다)
     answer_max_llm_calls: int = 6

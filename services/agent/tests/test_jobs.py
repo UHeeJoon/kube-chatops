@@ -20,7 +20,7 @@ try:
     from psycopg.rows import dict_row
     from psycopg_pool import AsyncConnectionPool
 
-    from app.jobs import ABANDONED, DEPTH, Jobs
+    from app.jobs import ABANDONED, DEPTH, Defer, Jobs
 except ImportError:
     Jobs = None
 try:  # 사건 저장소는 도구 모음(httpx2 등)까지 불러온다. 없으면 그 시험만 건너뛴다
@@ -284,3 +284,58 @@ async def test_the_same_alert_is_not_investigated_twice_at_once(q, pool):
     # 끝나지 못하고 오래된 표시는 무시한다
     await sql(pool, "update incident_inflight set at = now() - interval '20 minutes'")
     assert (await inc.claim(alert("a"), "T6"))[0]
+
+
+@with_jobs()
+async def test_a_deferred_job_waits_without_using_an_attempt(q, pool):
+    jid = (await q.enqueue(thread_id="fix:a", priority=5, request={"fix_run": "a"}, context={}, key=None, kind="fix"))["job_id"]
+    calls = []
+
+    async def run(req):
+        calls.append(req)
+        if len(calls) == 1:
+            raise Defer(60)
+        return 200, {"ok": True}
+
+    job = await q.claim()
+    await q._handle(job, run, ok)
+    row = (await sql(pool, "select status, attempts, worker, run_after > now() as later from agent_jobs where id = %s", jid))[0]
+    assert (row["status"], row["attempts"], row["worker"], row["later"]) == ("queued", 0, None, True)
+    assert await q.claim() is None  # run_after 전에는 꺼내지 않는다
+    await sql(pool, "update agent_jobs set run_after = now() - interval '1 second' where id = %s", jid)
+    job = await q.claim()
+    assert job["id"] == jid and job["attempts"] == 1
+    await q._handle(job, run, ok)
+    assert (await sql(pool, "select status from agent_jobs where id = %s", jid))[0]["status"] == "done"
+
+
+@with_jobs()
+async def test_one_fix_job_per_worker_and_investigations_go_first(q, pool):
+    f1 = (await q.enqueue(thread_id="fix:1", priority=5, request={}, context={}, key=None, kind="fix"))["job_id"]
+    f2 = (await q.enqueue(thread_id="fix:2", priority=5, request={}, context={}, key=None, kind="fix"))["job_id"]
+    await sql(pool, "update agent_jobs set created_at = now() - interval '1 hour' where kind = 'fix'")  # 오래 기다려도 앞으로 당기지 않는다
+    alert = await put(q, "A", 1)
+    assert (await q.claim())["id"] == alert
+    assert (await q.claim())["id"] == f1
+    assert await q.claim() is None  # 이 워커는 이미 수정 작업 하나를 돌린다
+    other = Jobs(pool)
+    other.worker = "other-pod"
+    assert (await other.claim())["id"] == f2
+
+
+@with_jobs()
+async def test_a_fix_job_result_is_not_sent_to_the_investigation_webhook(q, pool):
+    jid = (await q.enqueue(thread_id="fix:b", priority=5, request={"fix_run": "b"}, context={}, key=None, kind="fix"))["job_id"]
+    sent = []
+
+    async def deliver(body):
+        sent.append(body)
+        return True
+
+    async def run(req):
+        return 200, {"fix_run": "b"}
+
+    await q._handle(await q.claim(), run, deliver)
+    await q._redeliver(deliver)
+    assert sent == []
+    assert (await sql(pool, "select delivered_at is not null as d from agent_jobs where id = %s", jid))[0]["d"]
