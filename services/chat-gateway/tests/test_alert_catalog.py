@@ -30,6 +30,13 @@ def test_value_comes_from_the_rendered_description():
     assert v("NodeMemoryHighUtilization", "no number here") == ""
 
 
+def test_value_with_trailing_period_is_kept_as_text():
+    # 정규식이 문장 끝 마침표까지 잡아도 float() 로 터지지 않고 그대로 쓴다 (알림 하나가 500 을 내면 안 된다)
+    for name, e in CATALOG.items():
+        if e.value:
+            value_of(e, "x 2.5. 2.5.% failed to send 2.5. is 2.5.")
+
+
 def test_title_labels_are_filled_and_empty_ones_tidied():
     assert fill("{mountpoint} 디스크 여유가 거의 없음", {"mountpoint": "/var"}) == "/var 디스크 여유가 거의 없음"
     assert fill("1시간 넘게 시작하지 못함 ({reason})", {}) == "1시간 넘게 시작하지 못함"

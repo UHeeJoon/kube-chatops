@@ -263,10 +263,10 @@ def value_of(entry: Entry, description: str) -> str:
     if not m:
         return ""
     v = m.group(1).strip()
-    if re.fullmatch(r"[\d.]+", v):
+    if re.fullmatch(r"\d+(?:\.\d+)?", v):  # "2.5." 처럼 문장 끝 마침표가 붙으면 숫자로 읽지 않고 그대로 쓴다
         f = float(v)
         v = f"{f:.0f}" if f == int(f) else f"{f:.1f}".rstrip("0").rstrip(".") if f >= 1 else f"{f:.3g}"
-    elif v.endswith("%") and re.fullmatch(r"[\d.]+%", v):
+    elif re.fullmatch(r"\d+(?:\.\d+)?%", v):
         f = float(v[:-1])
         v = f"{f:.1f}".rstrip("0").rstrip(".") + "%"
     return entry.value[1].format(v)

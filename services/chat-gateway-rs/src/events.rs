@@ -1,0 +1,224 @@
+//! 받은 것을 n8n 으로: Slack 멘션·DM·버튼 클릭, KubeScope 채널의 질문·버튼.
+//! 판단(권한, 의도 분류)은 n8n 과 agent 가 한다. 여기서는 공통 이벤트 JSON 으로 바꿔 넘기기만 한다.
+
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use regex::Regex;
+use reqwest::header::AUTHORIZATION;
+use serde_json::{Value, json};
+
+use crate::app::App;
+use crate::forward::{forward, is_link};
+use crate::kubescope;
+use crate::log;
+use crate::metrics::Metrics;
+use crate::py;
+use crate::slack::api::without_url;
+use crate::slack::layout;
+
+static SLACK_MENTION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"<@[A-Z0-9]+>").ok());
+
+/// 멘션(<@U...>)을 지우고 공백을 정리한다.
+fn clean_text(text: &str) -> String {
+    let t = match SLACK_MENTION.as_ref() {
+        Some(r) => r.replace_all(text, "").into_owned(),
+        None => text.to_string(),
+    };
+    py::strip(&t).to_string()
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+const BUSY: &str = "지금은 요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.";
+
+/// Socket Mode 의 events_api 이벤트 하나.
+pub async fn on_event(app: Arc<App>, event: Value) {
+    match str_of(&event, "type") {
+        Some("app_mention") => handle_message(&app, &event, "mention").await,
+        // 채널 메시지는 app_mention 으로 따로 오므로 DM 만 처리한다
+        Some("message") if str_of(&event, "channel_type") == Some("im") => handle_message(&app, &event, "dm").await,
+        _ => {}
+    }
+}
+
+async fn handle_message(app: &App, event: &Value, kind: &str) {
+    if py::truthy(event.get("bot_id")) || py::truthy(event.get("subtype")) {
+        return;
+    }
+    let (Some(channel), Some(ts)) = (str_of(event, "channel"), str_of(event, "ts")) else { return };
+    if !app.first_time(&format!("{channel}:{ts}")) {
+        return;
+    }
+    Metrics::inc(&app.metrics.events, &[kind]);
+    let thread_ts = str_of(event, "thread_ts").filter(|t| !t.is_empty()).unwrap_or(ts);
+    let payload = json!({
+        "platform": "slack",
+        "type": "message",
+        "source": kind,
+        "user_id": event.get("user").cloned().unwrap_or(Value::Null),
+        "channel_id": channel,
+        "thread_id": thread_ts,
+        "message_ts": ts,
+        "text": clean_text(str_of(event, "text").unwrap_or("")),
+    });
+    // 받았다는 표시. 권한(reactions:write)이 없어도 흐름은 계속
+    let _ = app.slack.reactions_add(channel, ts, "eyes").await;
+    if !forward(app, &payload).await
+        && let Err(e) = app.slack.post_message(json!({"channel": channel, "thread_ts": thread_ts, "text": BUSY})).await
+    {
+        log::warn("busy reply failed", json!({"error": e.to_string()}));
+    }
+}
+
+/// Socket Mode 의 interactive(block_actions) 하나.
+pub async fn on_action(app: Arc<App>, body: Value) {
+    if str_of(&body, "type") != Some("block_actions") {
+        return;
+    }
+    let action = body.get("actions").and_then(Value::as_array).and_then(|a| a.first()).cloned().unwrap_or(json!({}));
+    // 링크 버튼(대응 문서, KubeScope, Grafana, MLflow)은 Slack 이 주소를 열어 준다. 받았다는 응답만 하고 n8n 에 넘기지 않는다
+    let action_id = action.get("action_id").filter(|v| py::is_true(v)).map(py::pystr).unwrap_or_default();
+    if py::truthy(action.get("url")) || is_link(&action_id) {
+        Metrics::inc(&app.metrics.events, &["link_click"]);
+        return;
+    }
+    let msg = body.get("message").filter(|m| py::is_true(m)).cloned().unwrap_or(json!({}));
+    let channel = body.get("channel").and_then(|c| c.get("id")).cloned().unwrap_or(Value::Null);
+    let user = body.get("user").and_then(|u| u.get("id")).cloned().unwrap_or(Value::Null);
+    Metrics::inc(&app.metrics.events, &["button_click"]);
+    let thread = msg.get("thread_ts").filter(|t| py::is_true(t)).or_else(|| msg.get("ts")).cloned().unwrap_or(Value::Null);
+    let payload = json!({
+        "platform": "slack",
+        "type": "button_click",
+        "user_id": user,
+        "channel_id": channel,
+        "thread_id": thread,
+        "message_ts": msg.get("ts").cloned().unwrap_or(Value::Null),
+        // 버튼이 달린 글의 내용. n8n 이 버튼을 누른 뒤 그 글을 고칠 때(승격 진행·완료 표시) 원래 블록이 필요하다
+        "message": {"text": msg.get("text").cloned().unwrap_or(Value::Null), "blocks": layout::from_slack(Some(&msg))},
+        "action": {"id": action.get("action_id").cloned().unwrap_or(Value::Null), "value": action.get("value").cloned().unwrap_or(Value::Null)},
+    });
+    if !forward(&app, &payload).await
+        && let Some(ch) = channel.as_str().filter(|c| !c.is_empty())
+        && let Err(e) = app.slack.post_ephemeral(ch, user.as_str().unwrap_or(""), "버튼 처리에 실패했습니다.").await
+    {
+        log::warn("ephemeral reply failed", json!({"error": e.to_string()}));
+    }
+}
+
+/// KubeScope 질문 하나를 Slack 메시지와 같은 모양으로 n8n 에 넘긴다. 역할은 n8n 이 질문만(viewer) 으로 정한다.
+async fn ask(app: &App, q: &Value) {
+    let thread = [q.get("thread"), q.get("id")].into_iter().find(|v| py::truthy(*v)).flatten().map(py::pystr).unwrap_or_default();
+    if !py::is_digits(&thread) {
+        Metrics::inc(&app.metrics.questions, &["invalid"]);
+        return;
+    }
+    let scope = q.get("scope").filter(|s| s.is_object()).cloned().unwrap_or(json!({}));
+    let token = q.get("token").filter(|t| py::is_true(t)).cloned().unwrap_or(Value::Null);
+    let payload = json!({
+        "platform": "kubescope",
+        "type": "message",
+        "source": "kubescope",
+        "user_id": format!("kubescope:{}", py::take(&q.get("user").map(py::pystr).unwrap_or_default(), 64)),
+        "channel_id": kubescope::CHANNEL,
+        "thread_id": thread,
+        "message_ts": q.get("id").map(py::pystr).unwrap_or_default(),
+        "text": py::take(&q.get("text").map(py::pystr).unwrap_or_default(), 4000),
+        // 챗봇은 묻는 사람의 권한을 넘지 않는다: KubeScope 가 준 질문 하나짜리 토큰과 조회 범위를 그대로 넘긴다.
+        // KubeScope 가 범위를 주지 않으면 빈 범위 (에이전트는 KubeScope 질문에 범위가 없으면 아무것도 조회하지 않는다)
+        "delegation": {"token": token, "scope": scope},
+    });
+    if forward(app, &payload).await {
+        Metrics::inc(&app.metrics.questions, &["forwarded"]);
+        return;
+    }
+    Metrics::inc(&app.metrics.questions, &["forward_failed"]);
+    let sent = match (kubescope::new_key(&thread), thread.parse::<u64>()) {
+        (Ok(key), Ok(reply_to)) => app.kubescope_answer(reply_to, &key, BUSY, None, None).await,
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e.to_string()),
+    };
+    if let Err(e) = sent {
+        log::warn("kubescope answer failed", json!({"error": e}));
+    }
+}
+
+/// KubeScope 채널에서 누른 버튼을 Slack 에서 누른 것처럼 n8n 에 넘긴다.
+/// 누른 사람의 권한(channel.act)은 KubeScope 가 확인했으므로 operator 로 보낸다. 제안 확인·허용 대상·승인 정책은 n8n·agent 가 그대로 한다.
+async fn act(app: &App, a: &Value) {
+    let o = a.get("origin").filter(|o| o.is_object()).cloned().unwrap_or(json!({}));
+    let user = py::take(&a.get("user").map(py::pystr).unwrap_or_default(), 64);
+    if !py::truthy(o.get("channel")) || !py::truthy(o.get("ts")) || user.is_empty() {
+        Metrics::inc(&app.metrics.actions, &["invalid"]);
+        return;
+    }
+    let name = a.get("userName").filter(|n| py::is_true(n)).map(py::pystr).unwrap_or_else(|| "KubeScope 사용자".into());
+    app.remember_name(&user, &py::take(&name, 60));
+    let channel = o.get("channel").cloned().unwrap_or(Value::Null);
+    let ts = o.get("ts").cloned().unwrap_or(Value::Null);
+    let thread = o.get("thread").filter(|t| py::is_true(t)).cloned().unwrap_or_else(|| ts.clone());
+    let payload = json!({
+        "platform": "kubescope",
+        "type": "button_click",
+        "user_id": format!("kubescope:{user}"),
+        "kubescope_role": "operator",
+        "channel_id": channel,
+        "thread_id": thread,
+        "message_ts": ts,
+        "message": {"text": o.get("text").cloned().unwrap_or(Value::Null), "blocks": o.get("blocks").cloned().unwrap_or(Value::Null)},
+        "action": {"id": a.get("action").map(py::pystr).unwrap_or_default(), "value": a.get("value").map(py::pystr).unwrap_or_default()},
+    });
+    if forward(app, &payload).await {
+        Metrics::inc(&app.metrics.actions, &["forwarded"]);
+        return;
+    }
+    Metrics::inc(&app.metrics.actions, &["forward_failed"]);
+    let text = format!("KubeScope 에서 {} 님이 누른 버튼을 처리하지 못했습니다. 잠시 후 다시 눌러 주세요.", app.name_of(&user));
+    let _ = app.slack.post_message(json!({"channel": channel, "thread_ts": thread, "text": text})).await;
+}
+
+/// KubeScope 가 질문을 기다렸다 준다 (최대 20초). 실패하면 점점 늦춰 다시 묻는다.
+pub async fn poll_questions(app: Arc<App>) {
+    let mut backoff = 1.0_f64;
+    loop {
+        let got = async {
+            let resp = app
+                .http
+                .get(&app.cfg.kubescope_questions_url)
+                .query(&[("wait", "20")])
+                .header(AUTHORIZATION, format!("Bearer {}", app.cfg.kubescope_hook_token))
+                .timeout(Duration::from_secs(40))
+                .send()
+                .await
+                .map_err(|e| without_url(&e))?;
+            if resp.status().as_u16() != 200 {
+                return Err(format!("KubeScope 응답 {}", resp.status().as_u16()));
+            }
+            resp.json::<Value>().await.map_err(|e| without_url(&e))
+        }
+        .await;
+        let got = match got {
+            Ok(g) => {
+                backoff = 1.0;
+                g
+            }
+            Err(e) => {
+                // KubeScope 가 잠시 없어도 Slack 쪽은 계속
+                Metrics::inc(&app.metrics.questions, &["poll_error"]);
+                log::warn("kubescope questions failed", json!({"error": e, "retry_in": backoff}));
+                tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
+                backoff = (backoff * 2.0).min(60.0);
+                continue;
+            }
+        };
+        for q in got.get("items").and_then(Value::as_array).into_iter().flatten().filter(|q| q.is_object()) {
+            ask(&app, q).await;
+        }
+        for a in got.get("actions").and_then(Value::as_array).into_iter().flatten().filter(|a| a.is_object()) {
+            act(&app, a).await;
+        }
+    }
+}

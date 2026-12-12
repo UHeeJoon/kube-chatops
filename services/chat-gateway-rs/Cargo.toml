@@ -1,0 +1,52 @@
+[package]
+name = "chat-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Slack·n8n·KubeScope·Alertmanager·GitHub 사이의 연결층 (Socket Mode 로 받고, n8n 이 부르면 보낸다)"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+form_urlencoded = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+indexmap = "2"
+prometheus = { version = "0.14", default-features = false }
+regex = "1"
+# Slack·GitHub 은 https, n8n·KubeScope 는 클러스터 안 http. TLS 는 rustls + ring 하나만 (aws-lc 를 넣지 않는다)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2"] }
+# GitHub App JWT(RS256) 서명. jsonwebtoken 은 rsa 크레이트(RUSTSEC-2023-0071)를 끌어와 ring 으로 직접 서명한다
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["limit", "util"] }
+tower-http = { version = "0.6", default-features = false, features = ["limit", "timeout"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "test-util"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+dbg_macro = "deny"
+todo = "deny"
+await_holding_lock = "deny"

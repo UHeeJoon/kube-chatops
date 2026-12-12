@@ -80,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [mcp-observe, mcp-runbook]
+        service: [mcp-observe, mcp-runbook, chat-gateway-rs]
     defaults:
       run:
         working-directory: services/${{ matrix.service }}
