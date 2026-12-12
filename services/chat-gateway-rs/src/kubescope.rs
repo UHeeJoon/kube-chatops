@@ -220,7 +220,7 @@ pub fn answer(reply_to: u64, key: &str, text: &str, blocks: Option<&[Value]>, ru
     let first = py::take(py::first_line(&body).unwrap_or("답"), 120);
     let mut out = json!({"kind": "answer", "reply_to": reply_to, "key": key, "title": if first.is_empty() { "답".to_string() } else { first },
                          "text": py::take(&body, 4000), "links": links});
-    if let (Some(run), Some(o)) = (run.filter(|r| py::is_true(r)), out.as_object_mut()) {
+    if let (Some(run), Some(o)) = (run.filter(py::is_true), out.as_object_mut()) {
         o.insert("run".into(), run);
     }
     out

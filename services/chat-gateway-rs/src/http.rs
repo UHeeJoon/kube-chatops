@@ -4,6 +4,7 @@
 //! - `/alerts/platform`: Alertmanager webhook → 묶음마다 Slack 글 하나 (처음엔 새 글, 다시 오면 고치고, 해소면 머리를 "해소" 로).
 //! - `/repos`, `/repos/<연결>/github/...`: 연결 목록이 허용한 GitHub 호출만 대신 한다 (repos/).
 //! - `/audit`: n8n 이 흐름이 끝날 때 보낸 결과를 JSON 한 줄로 남긴다 → Alloy → Loki.
+//!
 //! 오류 본문은 FastAPI 처럼 {"detail": "..."}, 저장소 경로는 GitHub 처럼 {"message": "..."}.
 
 use std::sync::Arc;
