@@ -1,0 +1,16 @@
+# 릴리스 노트의 묶음. PR 에 붙인 라벨로 나눈다 (release.yml 워크플로의 --generate-notes).
+changelog:
+  exclude:
+    labels: [skip-changelog]
+    authors: [dependabot, renovate]
+  categories:
+    - title: 새 기능
+      labels: [feature]
+    - title: 고침
+      labels: [fix]
+    - title: 문서
+      labels: [docs]
+    - title: 의존성
+      labels: [dependencies]
+    - title: 그 밖
+      labels: ["*"]

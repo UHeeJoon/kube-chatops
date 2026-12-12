@@ -1,0 +1,100 @@
+# 이정표 릴리스. 사람이 main 의 커밋에 v0.6.0 같은 태그를 찍으면:
+#   1) 그때 배포 저장소(kube-chatops-deploy main)에 적힌 이미지 digest 마다 같은 버전 태그를 붙이고 (다시 빌드하지 않는다)
+#   2) 지난 태그 뒤로 머지된 PR 을 라벨별로 묶은 노트(.github/release.yml)와 이미지 표로 GitHub Release 를 만든다.
+# 배포는 지금처럼 digest bump 로 하고, 버전 태그는 "이 이정표에 돌던 이미지" 를 레지스트리에서도 찾게 하는 표시다.
+# 이미 있는 릴리스에 이미지 태그만 다시 붙일 때는 workflow_dispatch 로 태그를 준다.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 이미지에 붙일 버전 태그 (예 v0.5.0). 릴리스가 없으면 만든다
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/uheejoon/kube-chatops
+  DEPLOY_REPO: UHeeJoon/kube-chatops-deploy
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 릴리스 만들기
+      packages: write   # 이미지에 버전 태그 붙이기
+    steps:
+      - name: 태그 정하기
+        id: tag
+        env:
+          INPUT: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT:-$GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::버전 태그가 아니다: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          [[ "$tag" == *-* ]] && echo "prerelease=true" >> "$GITHUB_OUTPUT" || echo "prerelease=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: 태그 커밋이 main 에 있는지
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::태그 커밋이 main 에 없다"; exit 1; }
+
+      - name: 배포 저장소의 이미지 digest 읽기
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: main
+          path: deploy
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 이미지에 버전 태그 붙이기
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          grep -rhoE "${REGISTRY}/[a-z0-9-]+@sha256:[0-9a-f]{64}" deploy --include='*.yaml' | sort -u > images.txt
+          [ -s images.txt ] || { echo "::error::배포 저장소에서 이미지를 찾지 못했다"; exit 1; }
+          {
+            echo "## 이 이정표의 이미지"
+            echo
+            echo "배포 저장소 \`${DEPLOY_REPO}\` main 에 적힌 digest 에 \`${TAG}\` 태그를 붙였다."
+            echo
+            echo "| 이미지 | digest |"
+            echo "|---|---|"
+          } > images.md
+          while read -r ref; do
+            name="${ref%@*}"; digest="${ref#*@}"
+            docker buildx imagetools create -t "${name}:${TAG}" "$ref"
+            echo "| \`${name##*/}:${TAG}\` | \`${digest:0:19}…\` |" >> images.md
+          done < images.txt
+          cat images.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          PRE: ${{ steps.tag.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG 릴리스가 이미 있다. 이미지 태그만 붙였다." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --generate-notes --notes-file images.md \
+            --prerelease="$PRE" --latest="$([ "$PRE" = true ] && echo false || echo true)"
