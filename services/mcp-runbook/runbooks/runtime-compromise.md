@@ -13,7 +13,7 @@
 
 ## 확인
 
-- 무엇을 하려 했나: mcp-loki `security_events` 도구. 파드별 시도 횟수, 처음·마지막 시각, 대상 파일(target), 조치(action)가 나온다.
+- 무엇을 하려 했나: mcp-observe `security_events` 도구. 파드별 시도 횟수, 처음·마지막 시각, 대상 파일(target), 조치(action)가 나온다.
 - 어떻게 들어왔나: 같은 시간대의 `waf_blocks` 와 앱 접근 로그. WAF 를 통과한 요청이 있는지 본다.
 - 다른 파드로 번졌나: 같은 워크로드의 다른 파드, 네트워크 흐름 알림(`DemoFlowPolicyDenied`, `DemoPortScan`).
 - 격리됐나: 파드에 `security.kube-chatops/quarantine=true` 라벨이 있는지.
