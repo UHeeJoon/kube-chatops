@@ -25,7 +25,7 @@ def text_of(msg):
 def test_default_rule_gets_korean_title_and_family_sentences():
     m = alerts.render(group(), grafana_url="https://grafana.example", now=NOW)
     head = m["blocks"][0]["text"]["text"]
-    assert head == ":large_orange_circle: *경고* · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음"
+    assert head == ":large_orange_circle: *경고 · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음*"
     t = text_of(m)
     assert "*영향:* DB·저장소면 복제가 줄어" in t and "*할 일:* 뜨지 못한 파드의 이벤트" in t
     assert "12월 10일 19:12 · 1시간 48분째" in t
@@ -36,7 +36,7 @@ def test_default_rule_gets_korean_title_and_family_sentences():
 
 def test_resolved_changes_head_and_drops_actions():
     m = alerts.render(group("resolved"), now=NOW)
-    assert m["blocks"][0]["text"]["text"].startswith(":large_green_circle: *해소* · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음 · 20:10 해소 (58분)")
+    assert m["blocks"][0]["text"]["text"].startswith(":large_green_circle: *해소 · StatefulSet storage/redis-node: 15분 넘게 원하는 수만큼 뜨지 않음 · 20:10 해소 (58분)")
     assert not any(b["type"] == "actions" for b in m["blocks"]) and "할 일" not in text_of(m)
     assert "58분 동안 이어졌습니다" in alerts.thread_note(group("resolved"), NOW)
 
@@ -49,7 +49,7 @@ def test_our_rule_annotations_fill_the_slots():
                                         "description": "예산을 다 쓰면 자정까지 조사가 멈춘다."}}])
     m = alerts.render(g, now=NOW)
     t = text_of(m)
-    assert m["blocks"][0]["text"]["text"] == ":large_orange_circle: *경고* · 오늘 LLM 예산의 84% 를 썼습니다 (aiops)"
+    assert m["blocks"][0]["text"]["text"] == ":large_orange_circle: *경고 · 오늘 LLM 예산의 84% 를 썼습니다 (aiops)*"
     assert "*영향:* 다 쓰면 자정까지" in t and "*할 일:* 같은 알림이" in t and "*지금 값*\\n$4.21 / 하루 $5" in t
     assert "시시점" not in t and "예산을 다 쓰면 자정까지 조사가 멈춘다" not in t  # 설명은 스레드로
 
@@ -60,7 +60,7 @@ def test_unknown_rule_keeps_frame_with_english_summary():
                         "annotations": {"summary": "Something is broken."}}])
     m = alerts.render(g, now=NOW)
     t = text_of(m)
-    assert m["blocks"][0]["text"]["text"].startswith(":red_circle: *장애* · SomethingNew")
+    assert m["blocks"][0]["text"]["text"].startswith(":red_circle: *장애 · SomethingNew")
     assert "*할 일:* 대응 문서 확인" in t and "Something is broken." in t and "아직 한국어 설명이 없는 알림" in t
 
 
@@ -85,3 +85,14 @@ def test_details_go_to_thread_with_labels():
     assert d.startswith("*자세히*") and "has not matched" in d and "statefulset" not in d.split("\n")[0]
     assert "namespace=`storage`" in d
     assert alerts.details({"alerts": [{"labels": {}, "annotations": {}}]}) == ""
+
+
+def test_value_splits_into_evidence_fields():
+    assert alerts.value_fields("위험도: 0.92 / 1 (0.8 이상 위험)\n한 일: 둘러보기, 비밀 읽기") == [
+        ("위험도", "0.92 / 1 (0.8 이상 위험)"), ("한 일", "둘러보기, 비밀 읽기")]
+    assert alerts.value_fields("쓴 금액: $4.21 (하루 한도 $5) | 남은 시간: 자정까지 9시간")[1] == ("남은 시간", "자정까지 9시간")
+    # 이름이 없거나 시각처럼 보이면 "지금 값" 한 칸
+    assert alerts.value_fields("$4.21 / 하루 $5") == [("지금 값", "$4.21 / 하루 $5")]
+    assert alerts.value_fields("18:17 부터 3회") == [("지금 값", "18:17 부터 3회")]
+    assert len(alerts.value_fields("a: 1 | b: 2 | c: 3 | d: 4 | e: 5")) == 4
+    assert alerts.value_fields("") == []

@@ -163,6 +163,21 @@ def target(labels: dict[str, str]) -> str:
     return f"네임스페이스 {ns}" if ns else ""
 
 
+def value_fields(value: str, limit: int = 4) -> list[tuple[str, str]]:
+    """value 어노테이션 → 근거 칸 [(이름, 값)]. 줄바꿈이나 " | " 로 나눈 "이름: 값 (비교)" 여러 개.
+
+    이름이 없는 조각은 "지금 값". n8n 의 알림 글(build_workflows.py FMT.valueFields)과 같은 규칙이다.
+    """
+    out: list[tuple[str, str]] = []
+    for part in re.split(r"\n| \| ", str(value or "")):
+        part = one_line(part, 160)
+        if not part:
+            continue
+        m = re.match(r"^([^:：\d][^:：]{0,19})[:：]\s+(.+)$", part)  # "18:17" 같은 시각은 이름으로 보지 않는다
+        out.append((m.group(1).strip(), m.group(2).strip()) if m else ("지금 값", part))
+    return out[:limit]
+
+
 def describe(alert: dict[str, Any]) -> dict[str, str]:
     """알림 하나 → 칸 채우기. 우리 규칙의 어노테이션 → 묶음 문장·사전 → 영어 요약 순서."""
     lab, ann = alert.get("labels") or {}, alert.get("annotations") or {}
@@ -190,7 +205,7 @@ def describe(alert: dict[str, Any]) -> dict[str, str]:
         action = "대응 문서 확인"
     original = "" if re.search(r"[가-힣]", ann.get("description", "")) and ann.get("title") else one_line(ann.get("description") or ann.get("summary"), 240)
     return {"name": name, "title": one_line(title, 200), "short": short, "impact": one_line(impact, 200), "action": one_line(action, 200),
-            "value": one_line(ann.get("value"), 80), "target": tgt, "family": fam[0] if fam else "", "known": "1" if known else "",
+            "value": str(ann.get("value") or ""), "target": tgt, "family": fam[0] if fam else "", "known": "1" if known else "",
             "runbook": ann.get("runbook_url", ""), "original": "" if re.search(r"[가-힣]", original) else original,
             "untranslated": "" if known else one_line(ann.get("summary") or ann.get("description"), 200)}
 
@@ -218,9 +233,11 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     if len(targets) > 1:
         title = f"{d['short'] or (d['title'] if d['known'] else d['name'])} · {', '.join(targets[:3])}" + (f" 외 {len(targets) - 3}개" if len(targets) > 3 else "")
     title = esc(one_line(title, 200))
-    head = f"{icon} *{word}* · {title}" + (f" ({esc(ns)})" if ns and ns not in title else "")
+    # 머리 한 줄 전체를 굵게 (title 은 esc 로 * 를 바꿔 두어 굵게가 중간에 끊기지 않는다)
+    head = f"{word} · {title}" + (f" ({esc(ns)})" if ns and ns not in title else "")
     if resolved:
         head += f" · {kst(group_end(alerts, now), with_date=False)} 해소 ({duration(start, end)})"
+    head = f"{icon} *{head}*"
     blocks: list[dict[str, Any]] = [{"type": "section", "text": {"type": "mrkdwn", "text": head}}]
 
     if not resolved:
@@ -231,9 +248,7 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
         if d["untranslated"]:
             body.append(esc(d["untranslated"]))
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(body)}})
-    fields = []
-    if d["value"]:
-        fields.append(("지금 값", esc(d["value"])))
+    fields = [(esc(k), esc(v)) for k, v in value_fields(d["value"])]
     if targets:
         fields.append(("대상", esc(", ".join(targets[:3]) + (f" 외 {len(targets) - 3}개" if len(targets) > 3 else ""))))
     if start:

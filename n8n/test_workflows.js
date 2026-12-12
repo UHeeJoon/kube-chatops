@@ -11,6 +11,8 @@ const run = (code, $json, nodes = {}, input) => new Function('$json', '$', '$inp
   { all: () => items(input ?? $json), first: () => items(input ?? $json)[0] }, { id: 'x1' }, Buffer, () => staticData);
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exitCode = 1; } else console.log('ok  ', m); };
 const b64 = s => Buffer.from(s).toString('base64');
+// 글의 블록을 위에서부터 한 글로 (머리, 본문, 근거 칸 '*이름*\n값', 버튼 글자, 꼬리)
+const flat = o => (o.blocks ?? []).flatMap(b => [b.text?.text, ...(b.fields ?? []).map(f => f.text), ...(b.elements ?? []).map(e => e.text?.text ?? e.text)]).filter(Boolean).join('\n');
 
 const act = load('wf-03-actions.json');
 const req = { op: 'rollback', deploy: 'demo-app', namespace: 'demo', user_id: 'U1', message_ts: '1000', manifest: 'demo/demo-app/deployment.yaml', max_replicas: 4 };
@@ -138,10 +140,10 @@ assert(wf05.parameters.mode === 'each' && wf05.parameters.options.waitForSubWork
 const merged = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [
   { namespace: 'demo', pod: 'demo-app-abc-2', done: true, note: '격리함' },
   { namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '격리된 파드가 이미 3개라 자동 격리를 멈춤' }])[0].json;
-assert(/공격 의심\* · demo 파드 1개를 격리했습니다/.test(merged.title) && /격리한 파드: `demo-app-abc-2`/.test(merged.title) && /격리 못 함 `demo-app-abc-1`: 격리된 파드가 이미 3개/.test(merged.title), '격리 반영: 된 것과 못 한 것을 모두 글에');
-assert(/\*할 일:\*/.test(merged.title) && /서비스에서 빠지고 새 파드가 대신/.test(merged.title), '격리 글: 할 일과 서비스 영향');
+assert(/공격 의심 · demo 파드 1개를 격리했습니다\*/.test(flat(merged)) && /\*격리한 파드\*\n`demo-app-abc-2`/.test(flat(merged)) && /격리 못 함 `demo-app-abc-1`: 격리된 파드가 이미 3개/.test(flat(merged)), '격리 반영: 된 것과 못 한 것을 모두 글에');
+assert(/\*할 일:\*/.test(flat(merged)) && /서비스에서 빠지고 새 파드가 대신/.test(flat(merged)), '격리 글: 할 일과 서비스 영향');
 const onlyBad = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [{ namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '파드가 이미 없어졌습니다' }])[0].json;
-assert(/자동으로 격리하지 못했습니다/.test(onlyBad.title) && /직접 격리할지/.test(onlyBad.title), '격리를 하나도 못 하면 그렇게 머리에');
+assert(/자동으로 격리하지 못했습니다/.test(flat(onlyBad)) && /직접 격리할지/.test(flat(onlyBad)), '격리를 하나도 못 하면 그렇게 머리에');
 assert(/demo-app-abc-2 를 이미 격리/.test(merged.question) && /실패한 파드: demo-app-abc-1/.test(merged.question), '격리 반영: 조사 질문에도');
 const res05 = codeOf(qwf, '결과');
 assert(run(res05, { statusCode: 200 }, { ...q, '격리 계획': { do: true, app: 'demo-app' } })[0].json.done === true, 'WF-05 결과: 라벨 바꾸기 성공');
@@ -430,7 +432,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
       actions: [{ type: 'restart', target: 'demo/deployment/demo-app', reason: '주입 상태 초기화 (임시 조치)', risk: 'low' }], data_gaps: ['배포 이력 미확인'], references: [] } };
   const o = run(rep, { req, ts: '1.1', statusCode: 200, body })[0].json;
   const t = JSON.stringify(o.blocks);
-  assert(/:large_orange_circle: \*경고\* · demo-app 응답이/.test(o.blocks[0].text.text), '보고서 머리: 한국어 심각도');
+  assert(/:large_orange_circle: \*경고 · demo-app 응답이/.test(o.blocks[0].text.text), '보고서 머리: 한국어 심각도');
   assert(/\*할 일:\* 재시작 제안 · `demo\/demo-app` \(위험 낮음\)/.test(o.blocks[1].text.text), '보고서: 할 일이 두 번째 줄');
   assert(/\(확신 높음\) 지연 주입 기능이 켜짐/.test(t) && !/demo_chaos_active/.test(t) && !/\$0\.041/.test(t), '보고서 본문: 원인 한 줄, 근거·비용은 빼고');
   assert(o.blocks.some(b => b.type === 'actions' && b.elements.some(e => e.text.text === 'demo-app 재시작')), '버튼에 대상 이름');
@@ -467,7 +469,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
 {
   const pol6 = load('wf-06-policy.json');
   const card = run(codeOf(pol6, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's', simulation: { days: 7, attack_hits: 3, normal_hits: 0 }, evidence: [] }] } })[0].json;
-  assert(/^:large_blue_circle: \*정책 제안\*/.test(card.blocks[0].text.text) && /\*할 일:\* 지난 7일 동안 평소 실행에는 한 번도/.test(card.blocks[1].text.text), '정책 카드: 머리 다음에 할 일');
+  assert(/^:large_blue_circle: \*정책 제안 · /.test(card.blocks[0].text.text) && /\*할 일:\* 지난 7일 동안 평소 실행에는 한 번도/.test(card.blocks[1].text.text), '정책 카드: 머리 다음에 할 일');
   const card2 = run(codeOf(pol6, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's', simulation: { days: 7, attack_hits: 3, normal_hits: 4 }, evidence: [] }] } })[0].json;
   assert(/평소 실행 \*4건\*도 같이 막힙니다/.test(card2.blocks[1].text.text), '정책 카드: 평소 실행이 걸리면 먼저 경고');
   const ign = card.blocks.at(-2).elements[1];
@@ -485,7 +487,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const o = run(codeOf(inv3, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-10T15:02:00Z',
     labels: { alertname: 'DemoSinglePodAnomaly', namespace: 'demo', severity: 'warning', pod: 'demo-app-599d46d5ff-dsb9x' },
     annotations: { title: 'demo-app 파드 하나(dsb9x)만 다른 파드와 다르게 움직임', impact: '서비스 전체는 정상 범위', action: '그 파드만 다른 이유 확인', summary: 'x (z = 6.0)' } }] } })[0].json;
-  assert(/^:large_orange_circle: \*경고\* · demo-app 파드 하나\(dsb9x\)만/.test(o.title) && /\n\*영향:\* 서비스 전체는 정상 범위\n\*할 일:\* 그 파드만/.test(o.title) && !/z = 6/.test(o.title), '알림 머리: title, 그 아래 영향·할 일');
+  assert(/^:large_orange_circle: \*경고 · demo-app 파드 하나\(dsb9x\)만/.test(flat(o)) && /\n\*영향:\* 서비스 전체는 정상 범위\n\*할 일:\* 그 파드만/.test(flat(o)) && !/z = 6/.test(flat(o)), '알림 머리: title, 그 아래 영향·할 일');
 }
 
 // 격리 알림 글은 규칙의 영향·할 일을 두 번 넣지 않는다
@@ -496,7 +498,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
     annotations: { title: 'attack-lab-python 파드(x6hv5)에서 권한 상승을 막고 격리', impact: '실행은 막혔고 파드는 격리했습니다.', action: '조사 결과 확인 뒤 [격리 파드 지우기]', summary: 's' } }] } })[0].json;
   const q = new Function('$json', '$', '$input', '$execution', 'Buffer', '$getWorkflowStaticData', codeOf(inv4, '격리 반영'))(
     null, () => ({ first: () => ({ json: prep4 }) }), { all: () => [{ json: { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-x6hv5', app: 'attack-lab-python', done: true } }] }, {}, Buffer, () => ({}))[0].json;
-  assert(/\*무슨 일:\* attack-lab-python 파드\(x6hv5\)에서 권한 상승을 막고 격리/.test(q.title) && (q.title.match(/할 일:/g) ?? []).length === 1 && !/영향:/.test(q.title), '격리 글: 무슨 일은 title, 할 일은 한 번');
+  assert(/\*무슨 일:\* attack-lab-python 파드\(x6hv5\)에서 권한 상승을 막고 격리/.test(flat(q)) && (flat(q).match(/할 일:/g) ?? []).length === 1 && !/영향:/.test(flat(q)), '격리 글: 무슨 일은 title, 할 일은 한 번');
 }
 
 // 같은 제목의 알림 여러 건은 한 줄로, 파드 이름을 다시 붙이지 않는다
@@ -505,9 +507,9 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const mk = bin => ({ status: 'firing', startsAt: '2026-12-10T18:17:30Z', labels: { alertname: 'DemoCompromiseBlocked', namespace: 'demo', severity: 'critical', pod: 'attack-lab-python-7cdb877f66-fdkkt', policy: 'privesc-block', binary: bin },
     annotations: { title: `attack-lab-python 파드(fdkkt)에서 권한 상승(${bin})을 막고 격리`, summary: 's' } });
   const same = run(codeOf(inv5, '알림 정리'), { body: { status: 'firing', alerts: [mk('sh'), { ...mk('sh') }] } })[0].json;
-  assert(!/외 1건/.test(same.title) && !/•/.test(same.title), '같은 제목 두 건은 목록 없이 한 줄');
+  assert(!/외 1건/.test(flat(same)) && !/•/.test(flat(same)), '같은 제목 두 건은 목록 없이 한 줄');
   const two = run(codeOf(inv5, '알림 정리'), { body: { status: 'firing', alerts: [mk('sh'), mk('chmod')] } })[0].json;
-  assert(/외 1건/.test(two.title) && /\n• attack-lab-python 파드\(fdkkt\)에서 권한 상승\(chmod\)/.test(two.title) && !/• attack-lab-python-7cdb877f66-fdkkt:/.test(two.title), '다른 제목은 목록, 파드 이름 중복 없음');
+  assert(/외 1건/.test(flat(two)) && /\n• attack-lab-python 파드\(fdkkt\)에서 권한 상승\(chmod\)/.test(flat(two)) && !/• attack-lab-python-7cdb877f66-fdkkt:/.test(flat(two)), '다른 제목은 목록, 파드 이름 중복 없음');
 }
 
 // ---- 알림 형식 검토(12-12): 목록 중복, 보안 단어, 근거 줄, 격리 글 (외 N건)·서비스 상태 ----
@@ -518,22 +520,22 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
     pod: 'attack-lab-python-7cdb877f66-4znmg', policy: 'privesc-block', binary: bin, auto_action: 'quarantine', ...extra },
     annotations: { title: `attack-lab-python 파드(4znmg)에서 권한 상승 시도를 막음 (멈춘 프로세스: ${bin})`, summary: 's' } });
   const two = run(prep6, { body: { status: 'firing', alerts: [mk('sh'), mk('chmod')] } })[0].json;
-  assert(/외 1건/.test(two.title) && /\n• .*\(멈춘 프로세스: chmod\)/.test(two.title) && !/\n• .*\(멈춘 프로세스: sh\)/.test(two.title), '묶음: 머리에 쓴 첫 건은 목록에 다시 쓰지 않는다');
-  assert(/^:red_circle: \*공격 의심\* · /.test(two.title), '보안 알림(critical) 은 장애 대신 공격 의심');
+  assert(/외 1건/.test(flat(two)) && /\n• .*\(멈춘 프로세스: chmod\)/.test(flat(two)) && !/\n• .*\(멈춘 프로세스: sh\)/.test(flat(two)), '묶음: 머리에 쓴 첫 건은 목록에 다시 쓰지 않는다');
+  assert(/^:red_circle: \*공격 의심 · /.test(flat(two)), '보안 알림(critical) 은 장애 대신 공격 의심');
   const warn = run(prep6, { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-11T15:17:00Z', labels: { alertname: 'DemoFlowPolicyDenied', namespace: 'demo', severity: 'warning', category: 'security' },
     annotations: { title: 't', impact: 'i', action: 'a', value: '한 일: 둘러보기 · 위험도 1' } }] } })[0].json;
-  assert(/^:large_orange_circle: \*보안 경고\* · t/.test(warn.title), '보안 알림(warning) 은 보안 경고');
-  assert(/\n\*할 일:\* a\n\*근거:\* 한 일: 둘러보기 · 위험도 1/.test(warn.title), '근거(value) 는 할 일 아래 한 줄');
+  assert(/^:large_orange_circle: \*보안 경고 · t\*/.test(flat(warn)), '보안 알림(warning) 은 보안 경고');
+  assert(/\*할 일:\* a\n/.test(flat(warn)) && /\*한 일\*\n둘러보기 · 위험도 1/.test(flat(warn)) && !/근거:/.test(flat(warn)), '근거(value) 는 할 일 아래 근거 칸');
   const plainSev = run(prep6, { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-11T15:17:00Z', labels: { alertname: 'X', namespace: 'demo', severity: 'critical' }, annotations: { title: 't' } }] } })[0].json;
-  assert(/^:red_circle: \*장애\* · t/.test(plainSev.title), '보안이 아닌 critical 은 그대로 장애');
+  assert(/^:red_circle: \*장애 · t\*/.test(flat(plainSev)), '보안이 아닌 critical 은 그대로 장애');
 
   // 격리 글: 무슨 일 (외 1건) + 나머지 목록, 서비스 줄은 Deployment 상태로
   const merged6 = run(codeOf(inv6, '격리 반영'), null, { '알림 정리': two }, [
     { namespace: 'demo', pod: 'attack-lab-python-7cdb877f66-4znmg', app: 'attack-lab-python', deploy: 'attack-lab-python', done: true, note: '격리함' }])[0].json;
-  assert(/\*무슨 일:\* attack-lab-python 파드\(4znmg\)에서 권한 상승 시도를 막음 \(멈춘 프로세스: sh\) \(외 1건\)\n• .*chmod\)\n\*서비스:\*/.test(merged6.title), '격리 글: 무슨 일 (외 N건) 바로 아래 나머지 목록');
-  assert((merged6.title.match(/멈춘 프로세스: sh/g) ?? []).length === 1, '격리 글: 같은 문장 한 번');
+  assert(/\*무슨 일:\* attack-lab-python 파드\(4znmg\)에서 권한 상승 시도를 막음 \(멈춘 프로세스: sh\) \(외 1건\)\n• .*chmod\)\n\*서비스:\*/.test(flat(merged6)), '격리 글: 무슨 일 (외 N건) 바로 아래 나머지 목록');
+  assert((flat(merged6).match(/멈춘 프로세스: sh/g) ?? []).length === 1, '격리 글: 같은 문장 한 번');
   assert(JSON.stringify(merged6.services) === '[{"namespace":"demo","deploy":"attack-lab-python","app":"attack-lab-python"}]', '격리 글: 서비스 상태를 볼 Deployment');
-  const svc = (resps) => run(codeOf(inv6, '서비스 반영'), null, { '격리 반영': merged6 }, resps)[0].json.title;
+  const svc = (resps) => flat(run(codeOf(inv6, '서비스 반영'), null, { '격리 반영': merged6 }, resps)[0].json);
   assert(/\*서비스:\* 영향 없음 · 새 파드가 대신 떠서 attack-lab-python 1\/1 정상/.test(svc([{ statusCode: 200, body: { spec: { replicas: 1 }, status: { readyReplicas: 1 } } }])), '서비스 반영: 다 떴으면 영향 없음');
   assert(/\*서비스:\* attack-lab-python 0\/1 준비됨 · 새 파드가 뜨는 중/.test(svc([{ statusCode: 200, body: { spec: { replicas: 1 }, status: {} } }])), '서비스 반영: 아직이면 뜨는 중');
   assert(/\*서비스:\* 격리한 파드는 서비스에서 빠지고/.test(svc([{ statusCode: 403, body: {} }])), '서비스 반영: 못 읽으면 원래 문장');
@@ -551,4 +553,63 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(pl.do === true && pl.deploy === 'attack-lab-python', 'WF-05 격리 계획: 소유 Deployment 이름');
   const rs6 = run(codeOf(qwf6, '결과'), { statusCode: 200 }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'x' }, '격리 계획': pl })[0].json;
   assert(rs6.deploy === 'attack-lab-python', 'WF-05 결과: Deployment 이름을 넘긴다');
+}
+
+// ---- 시안 모양 (12-12): 굵은 머리, 근거 칸, 버튼, 꼬리, 보고서의 "할 일 없음" 한 번 ----
+{
+  const inv7 = load('wf-02-investigate.json');
+  const rt = run(codeOf(inv7, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-12T09:18:00Z',
+    labels: { alertname: 'RuntimeSessionCritical', namespace: 'demo', severity: 'critical', category: 'security', pod: 'attack-lab-python-7cdb877f66-dscz4' },
+    annotations: { title: 'attack-lab-python 파드(dscz4)에서 셸이 위험한 행동을 함', impact: 'i', action: 'a', runbook_url: 'https://wiki/x',
+      value: '위험도: 1 / 최고 1 (0.8 이상 위험)\n한 일: 둘러보기, 비밀 읽기' } }] } })[0].json;
+  const b = rt.blocks;
+  assert(b[0].text.text === ':red_circle: *공격 의심 · attack-lab-python 파드(dscz4)에서 셸이 위험한 행동을 함*', '알림 머리: 한 줄 전체 굵게');
+  assert(rt.text === '공격 의심 · attack-lab-python 파드(dscz4)에서 셸이 위험한 행동을 함', '알림: 푸시에 보이는 글');
+  const f = b.find(x => x.fields).fields.map(x => x.text);
+  assert(f[0] === '*위험도*\n1 / 최고 1 (0.8 이상 위험)' && f[1] === '*한 일*\n둘러보기, 비밀 읽기' && f[2] === '*시작*\n12월 12일 18:18', '알림 근거 칸: value 를 이름별로 + 시작');
+  const btn = b.find(x => x.type === 'actions').elements;
+  assert(btn[0].url === 'https://wiki/x' && btn[1].url === 'https://scope.ascode.click/security', '알림 버튼: 대응 문서, KubeScope(보안)');
+  assert(b[b.length - 1].type === 'context' && /^`RuntimeSessionCritical` · demo · /.test(b[b.length - 1].elements[0].text), '알림 꼬리: 알림 이름 · 네임스페이스');
+  const star = run(codeOf(inv7, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-12T09:18:00Z',
+    labels: { alertname: 'X', severity: 'warning' }, annotations: { title: '*굵게* 끊기' } }] } })[0].json;
+  assert(star.blocks[0].text.text === ':large_orange_circle: *경고 · ∗굵게∗ 끊기*', '머리 안의 * 는 굵게를 끊지 않게 바꾼다');
+
+  // 격리 글: 근거 칸(격리한 파드·격리 상태), [KubeScope 에서 보기] (파드 uid), 파드마다 [지우기]
+  const prep7 = run(codeOf(inv7, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-12T09:17:00Z',
+    labels: { alertname: 'DemoWebshellRepeated', namespace: 'demo', severity: 'critical', category: 'security', pod: 'attack-lab-php-b9b7dd89b-czt5w', auto_action: 'quarantine' },
+    annotations: { title: 't' } }] } })[0].json;
+  const one = run(codeOf(inv7, '격리 반영'), null, { '알림 정리': prep7 }, [{ namespace: 'demo', pod: 'attack-lab-php-b9b7dd89b-czt5w', app: 'attack-lab-php', uid: 'u-1', done: true }])[0].json;
+  const qf = one.blocks.find(x => x.fields).fields.map(x => x.text);
+  assert(qf[0] === '*격리한 파드*\n`attack-lab-php-b9b7dd89b-czt5w`' && qf[1] === '*격리 상태*\n통신 전부 차단 · 증거로 보존 중', '격리 글 근거 칸');
+  const qb = one.blocks.find(x => x.type === 'actions').elements;
+  assert(qb[0].url === 'https://scope.ascode.click/inspect/u-1' && qb[1].action_id === 'sec_delete_pod' && qb[1].value === 'demo/attack-lab-php-b9b7dd89b-czt5w' && qb[1].text.text === '격리 파드 지우기' && qb[1].confirm, '격리 글 버튼: KubeScope(파드), 격리 파드 지우기(확인 창)');
+  assert(/^`DemoWebshellRepeated` · demo · 원래 라벨은 어노테이션에 보관$/.test(one.blocks[one.blocks.length - 1].elements[0].text), '격리 글 꼬리');
+  const many = run(codeOf(inv7, '격리 반영'), null, { '알림 정리': prep7 }, [
+    { namespace: 'demo', pod: 'a-1-x1', app: 'a', done: true }, { namespace: 'demo', pod: 'b-1-y2', app: 'b', done: true }])[0].json;
+  const mb = many.blocks.find(x => x.type === 'actions').elements;
+  assert(mb[0].url === 'https://scope.ascode.click/security' && mb[1].text.text === 'x1 지우기' && mb[2].text.text === 'y2 지우기', '여러 파드: 파드마다 지우기, uid 없으면 보안 화면');
+  const wf05 = load('wf-05-quarantine.json');
+  const pr7 = { statusCode: 200, body: { metadata: { uid: 'u-9', labels: {}, ownerReferences: [] }, spec: {} } };
+  const pl7 = run(codeOf(wf05, '격리 계획'), { statusCode: 200, body: { items: [] } }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'p', reason: 'x' }, '파드 조회': pr7 })[0].json;
+  assert(run(codeOf(wf05, '결과'), { statusCode: 200 }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'p' }, '격리 계획': pl7 })[0].json.uid === 'u-9', 'WF-05: 파드 uid 를 넘긴다 (KubeScope 링크)');
+  const post = inv7.nodes.find(n => n.name === '알림 글 올리기').parameters.jsonBody;
+  assert(/blocks: \$json\.blocks/.test(post), '알림 글은 블록으로 올린다');
+
+  // 보고서: "할 일 없음" 은 할 일 줄에 한 번, 영향 첫 줄, 근거 칸(지금 값·평소 값·시작), 격리 지우기 버튼은 알림 글에만
+  const rep7 = codeOf(inv7, '보고서 만들기');
+  const req = { channel_id: 'C1', thread_id: 'T1', started_at: Date.now() - 19000, source: 'alert', route_cost: 0, quarantine: { namespace: 'demo', pod: 'p1', done: true },
+    alert: { commonLabels: { namespace: 'demo' }, alerts: [{ startsAt: '2026-12-12T09:18:00Z', labels: { alertname: 'RuntimeSessionCritical', namespace: 'demo', severity: 'critical', category: 'security' } }] } };
+  const body = { tool_calls: 4, usage: { cost_usd: 0.084, llm_calls: 3 }, stopped_by: 'done',
+    report: { status: 'ok', headline: '보안 시험용 attack-lab-python 파드에 정기 시험 공격이 들어옴, 실제 침해 아님, 할 일 없음',
+      impact: ['시험 파드에서만 발생, 서비스 영향 없음', '18:17 웹 요청으로 셸 실행'], signals: [{ name: '런타임 위험도', now: '1 / 1', usual: '0.1 아래' }],
+      timeline: [], causes: [{ title: 'attack-runner 정기 시험 공격', confidence: 0.9, evidence: [] }],
+      actions: [{ type: 'none', target: '', reason: '시험 공격, 판단 정상. 할 일 없음', risk: 'low' }], data_gaps: [], references: [] } };
+  const r7 = run(rep7, { req, ts: '1.1', statusCode: 200, body })[0].json;
+  const all = flat(r7);
+  assert(r7.blocks[0].text.text === ':large_green_circle: *정상 · 보안 시험용 attack-lab-python 파드에 정기 시험 공격이 들어옴, 실제 침해 아님*', '보고서 머리: 굵게, 끝의 할 일 없음은 뗀다');
+  assert((all.match(/할 일 없음/g) ?? []).length === 1 && /\*할 일 없음\.\* 시험 공격, 판단 정상\n\*영향:\* 시험 파드에서만 발생/.test(all), '보고서: 할 일 없음 한 번, 그 아래 영향 첫 줄');
+  const rf = r7.blocks.find(x => x.fields).fields.map(x => x.text);
+  assert(rf[0] === '*런타임 위험도*\n1 / 1   _평소 0.1 아래_' && rf[1] === '*시작*\n12월 12일 18:18', '보고서 근거 칸: 지금 값·평소 값, 시작');
+  assert(!/sec_delete_pod/.test(JSON.stringify(r7.blocks)) && /맨 위 알림 글의 \[격리 파드 지우기\]/.test(all), '보고서: 지우기 버튼은 알림 글에만');
+  assert(/\*영향\*\n• 18:17 웹 요청으로 셸 실행/.test(r7.followup.text), '보고서: 나머지 영향은 스레드');
 }

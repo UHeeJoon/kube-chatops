@@ -25,6 +25,7 @@ AGENT = "http://agent.aiops.svc:8080"
 GATEWAY = "http://chat-gateway.aiops.svc:8080"
 MLFLOW = "http://mlflow.mlops.svc:5000"
 MLFLOW_UI = "http://mlflow.ascode.click"
+KUBESCOPE_UI = "https://scope.ascode.click"  # 알림 글의 [KubeScope 에서 보기] 버튼 (파드는 /inspect/<uid>)
 MODEL_PREDICT = "http://demo-anomaly-predictor.mlops.svc/v1/models/demo-anomaly:predict"
 K8S = "https://kubernetes.default.svc"  # CA 는 n8n 의 NODE_EXTRA_CA_CERTS (kube-root-ca.crt)
 # GitHub 는 chat-gateway 의 저장소 연결을 거친다 (services/chat-gateway/app/repos.py). 저장소 이름·경로·인증은 거기 설정에 있고 여기에는 연결 이름만 있다.
@@ -85,8 +86,17 @@ const pctOf = v => has(v) ? `${Math.round(Number(v) * 100)}%` : '-';
 const mins = v => has(v) ? `${Number(v) % 1 ? Number(v).toFixed(1) : Number(v)}분` : '-';
 const sec = t => ({ type: 'section', text: { type: 'mrkdwn', text: String(t).slice(0, 2900) } });
 const ctx = t => ({ type: 'context', elements: [{ type: 'mrkdwn', text: String(t).slice(0, 2900) }] });
-// 머리: ':large_blue_circle: *알림* · 무슨 일'
-const head = (s, what) => sec(`${sev(s)[0]} *${sev(s)[1]}* · ${what}`);
+// 머리 한 줄 전체를 굵게: ':large_blue_circle: *알림 · 무슨 일*'. 안의 * 는 굵게를 끊으므로 비슷한 글자로 바꾼다.
+// 첫 블록이 상태 아이콘으로 시작하면 chat-gateway 가 나머지 블록에 같은 색 띠를 붙인다 (services/chat-gateway/app/layout.py).
+const bold = t => String(t ?? '').replace(/\*/g, '∗');
+const headLine = (icon, label, what) => `${icon} *${bold(label)} · ${bold(what)}*`;
+const head = (s, what) => sec(headLine(sev(s)[0], sev(s)[1], what));
+// 근거 칸: value 어노테이션을 줄바꿈이나 " | " 로 나눈 "이름: 값 (비교)" 여러 개 → [[이름, 값]] (최대 4개).
+// 이름이 없거나 시각("18:17")처럼 보이면 "지금 값". 플랫폼 알림(chat-gateway alerts.value_fields)과 같은 규칙.
+const valueFields = v => String(v ?? '').split(/\n| \| /).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  .map(x => { const m = /^([^:：\d][^:：]{0,19})[:：]\s+(.+)$/.exec(x); return m ? [m[1].trim(), m[2].trim()] : ['지금 값', x]; }).slice(0, 4);
+// 링크 버튼 (누르면 주소만 열린다. action_id 는 Slack 이 요구해서 둔다)
+const urlBtn = (id, label, url) => ({ type: 'button', action_id: id, url, text: { type: 'plain_text', text: label } });
 // 할 일. 비어 있으면 "할 일 없음" + 이유
 const todo = (t, none) => sec(t ? `*할 일:* ${t}` : `*할 일 없음.* ${none ?? ''}`.trim());
 // 근거 칸: [[이름, 값, 비교], ...] → 두 칸짜리 필드 (최대 10개)
@@ -305,7 +315,7 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
 
 # ---------------- WF-02 investigate ----------------
 W = WF["investigate"]
-ALERT_PREP = FMT + """
+ALERT_PREP = FMT + r"""
 // Alertmanager webhook (그룹 하나 = 요청 하나). firing 알림만 조사한다.
 const g = $json.body ?? {};
 const firing = (g.alerts ?? []).filter(a => a.status === 'firing');
@@ -315,15 +325,14 @@ const a = firing[0];
 const plain = v => String(v ?? '').replace(/<[^>]*>/g, ' ').slice(0, 300);
 const name = plain(a.labels?.alertname ?? 'alert');
 const summary = plain(a.annotations?.summary);
-// 머리: 심각도(한국어) + 무슨 일. 규칙에 title(사람 말 한 줄)이 있으면 그것, 없으면 summary. 알림 이름(영어)은 꼬리로.
-// 영향·할 일(impact·action)이 있으면 머리 아래 두 줄로 (플랫폼 알림과 같은 칸).
+// 글 모양 (시안 공통 규칙): ① 머리(굵게) → ② 영향·할 일 → ③ 근거 칸(value 어노테이션, 시작 시각) → ④ 버튼 → ⑤ 꼬리.
+// 머리는 규칙의 title(사람 말 한 줄), 없으면 summary. 알림 이름(영어)은 꼬리로.
 const what = plain(a.annotations?.title) || summary || name;
-// 근거(value)는 할 일 아래 한 줄: 머리에 다 넣으면 한 줄을 넘는 세부(한 일 목록, 위험도)를 여기에 둔다
-const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '',
-  a.annotations?.value ? `*근거:* ${plain(a.annotations.value)}` : '']
-  .filter(Boolean).map(x => '\\n' + x).join('');
+const body = [a.annotations?.impact ? `*영향:* ${plain(a.annotations.impact)}` : '', a.annotations?.action ? `*할 일:* ${plain(a.annotations.action)}` : '']
+  .filter(Boolean).join('\n');
 const sevKey = String(a.labels?.severity ?? 'warning');
-const [icon, label] = a.labels?.category === 'security' ? (SEC[sevKey] ?? SEC.warning) : sev(sevKey);
+const security = a.labels?.category === 'security';
+const [icon, label] = security ? (SEC[sevKey] ?? SEC.warning) : sev(sevKey);
 // 같은 문장은 한 줄로. 제목에 이미 파드(이름 끝 조각)가 있으면 앞에 파드 이름을 다시 붙이지 않는다
 const lines = [...new Set(firing.slice(0, 5).map(x => {
   const t = plain(x.annotations?.title || x.annotations?.summary);
@@ -333,10 +342,16 @@ const lines = [...new Set(firing.slice(0, 5).map(x => {
 }))];
 // 머리가 첫 건이므로 목록에는 나머지만 (같은 문장을 두 번 쓰지 않는다)
 const extra = lines.length - 1;
-const more = extra > 0 ? '\\n' + lines.slice(1).join('\\n') : '';
-const top = `${icon} *${label}* · ${what}${extra > 0 ? ` (외 ${extra}건)` : ''}`;
+const more = extra > 0 ? lines.slice(1).join('\n') : '';
+const whatHead = `${what}${extra > 0 ? ` (외 ${extra}건)` : ''}`;
 const ns = plain(a.labels?.namespace ?? '');
-const meta = `\\n_${ns ? ns + ' · ' : ''}${kst(a.startsAt)} 시작 · 30~60초 뒤 이 스레드에 조사 결과가 달립니다 · ${name}_`;
+const evidence = [...valueFields(plain(a.annotations?.value)), ['시작', kst(a.startsAt)]];
+const runbook = /^https?:\/\//.test(String(a.annotations?.runbook_url ?? '')) ? String(a.annotations.runbook_url) : null;
+const buttons = [runbook ? urlBtn('alert_runbook', '대응 문서', runbook) : null,
+  urlBtn('alert_kubescope', 'KubeScope 에서 보기', `__KS__/${security ? 'security' : 'incidents'}`)].filter(Boolean);
+const tail = `\`${name}\`${ns ? ` · ${ns}` : ''} · 30~60초 뒤 이 스레드에 조사 결과가 달립니다`;
+const blocks = [sec(headLine(icon, label, whatHead)), body ? sec(body) : null, more ? sec(more) : null,
+  fields(evidence), { type: 'actions', elements: buttons }, ctx(tail)].filter(Boolean);
 // 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
 // 최근에 시작된 것부터, 같은 파드는 한 번, 최대 5개. 실제 격리는 WF-05 가 하나씩 하고 상한(3개)도 거기서 본다.
 // 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.
@@ -349,15 +364,16 @@ const targets = firing.filter(x => x.labels?.auto_action === 'quarantine' && /^[
 return [{ json: {
   quarantine: targets[0] ?? null,
   quarantines: targets,
-  title: top + body + more + meta,
-  parts: { what, body, more, meta, extra },  // 격리 글은 자기 서비스·할 일 줄을 쓰므로 body 를 쓰지 않는다
+  text: `${label} · ${whatHead}`,  // 알림(푸시)과 검색에 보이는 글. 본문은 blocks
+  blocks,
+  parts: { what, more, extra, name, ns },  // 격리 글은 자기 서비스·할 일 줄을 쓰므로 body 를 쓰지 않는다
   // 요약(summary)은 질문에 넣지 않는다 (12-03, 보안 검토 15). 공격자가 정한 글(실행 파일 경로, 요청 경로)이 들어올 수 있어서,
   // agent 가 검사하고 <alert> 데이터로 감싸 넘기는 alert 쪽에만 둔다.
   question: `알림 '${name}' 이(가) 발생했다. 알림 내용은 함께 넘기는 알림 데이터에 있다. 원인을 조사해줘.`,
   alert: { status: g.status, commonLabels: g.commonLabels, commonAnnotations: g.commonAnnotations,
            alerts: firing.slice(0, 5).map(x => ({ labels: x.labels, annotations: x.annotations, startsAt: x.startsAt })) },
 } }];
-"""
+""".replace("__KS__", KUBESCOPE_UI)
 QUARANTINE_PLAN = """
 // 격리 계획: 파드의 라벨을 전부 떼고(→ Deployment·Service 에서 빠지고 새 파드가 대신 뜸) 격리 라벨을 붙인다.
 // 떼어 낸 라벨은 어노테이션에 남겨 어느 앱이었는지 알 수 있게 한다. 파드는 지우지 않는다 (증거 보존).
@@ -385,7 +401,7 @@ const patch = { metadata: {
 // 소유 Deployment: ReplicaSet 이름에서 끝의 pod-template-hash 를 뗀다 (격리 글의 서비스 상태용)
 const rsName = (res.body.metadata?.ownerReferences ?? []).find(o => o.kind === 'ReplicaSet')?.name ?? '';
 const deploy = rsName ? rsName.replace(/-[a-z0-9]+$/, '') : null;
-return [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, deploy, patch } }];
+return [{ json: { ...q, do: true, app: labels['app.kubernetes.io/name'] ?? null, node: res.body.spec?.nodeName ?? null, deploy, uid: res.body.metadata?.uid ?? null, patch } }];
 """.replace("__QL__", QUARANTINE_LABEL)
 QUARANTINE_RESULT = r"""
 // 파드 하나의 격리 결과 (WF-02 의 격리 반영이 모은다)
@@ -393,28 +409,42 @@ const q = $('WF-02 에서 호출').item.json;
 const plan = $('격리 계획').item.json;
 if (!plan.do) return [{ json: { ...q, done: !!plan.already, note: plan.note ?? '' } }];
 const ok = $json.statusCode === 200;
-return [{ json: { ...q, app: plan.app, node: plan.node, deploy: plan.deploy ?? null, done: ok,
+return [{ json: { ...q, app: plan.app, node: plan.node, deploy: plan.deploy ?? null, uid: plan.uid ?? null, done: ok,
   note: ok ? '격리함' : `격리하지 못했습니다 (쿠버네티스 ${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, '').slice(0, 80)})` } }];
 """
-QUARANTINE_DONE = r"""
-// 격리 결과를 알림 글과 조사 질문에 넣는다 (대상마다 WF-05 를 한 번씩 부른 결과)
+QUARANTINE_DONE = FMT + r"""
+// 격리 결과로 알림 글을 다시 만든다 (대상마다 WF-05 를 한 번씩 부른 결과). 시안의 격리 글:
+// 머리(몇 개 격리) → 무슨 일·서비스·할 일 → 근거 칸(격리한 파드, 격리 상태) → [KubeScope 에서 보기] [격리 파드 지우기] → 꼬리
 const p = $('알림 정리').first().json;
 const rs = $input.all().map(x => x.json);
 const ok = rs.filter(r => r.done), bad = rs.filter(r => !r.done);
-const names = xs => xs.map(r => `\`${r.pod}\``).join(', ');
-const pt0 = p.parts ?? { what: '', more: '', meta: '', extra: 0 };
-const pt = { ...pt0, meta: String(pt0.meta).replace(' · 30~60초 뒤 이 스레드에 조사 결과가 달립니다', '') };  // 할 일 줄에 이미 있다
+const pt = p.parts ?? { what: '', more: '', extra: 0, name: '', ns: '' };
 const badLines = bad.map(r => `\n:warning: 격리 못 함 \`${r.pod}\`: ${r.note}`).join('');
 // 무슨 일: 첫 건 + (외 N건), 나머지 건은 바로 아래 목록. 서비스 줄은 '서비스 반영' 이 Deployment 상태로 바꾼다
-const whatLine = `\n*무슨 일:* ${pt.what}${pt.extra > 0 ? ` (외 ${pt.extra}건)` : ''}` + pt.more;
+const whatLine = `*무슨 일:* ${pt.what}${pt.extra > 0 ? ` (외 ${pt.extra}건)` : ''}` + (pt.more ? '\n' + pt.more : '');
 const SERVICE_DEFAULT = '격리한 파드는 서비스에서 빠지고 새 파드가 대신 뜹니다';
-let title = p.title;
-if (ok.length) title = `:red_circle: *공격 의심* · ${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다` + whatLine +
-  `\n*서비스:* ${SERVICE_DEFAULT}` +
-  `\n*할 일:* 30~60초 뒤 이 스레드의 조사 결과를 확인하고, 조사가 끝나면 결과 글의 [격리 파드 지우기]` +
-  `\n격리한 파드: ${names(ok)} · 통신 전부 차단, 증거로 보존` + badLines + pt.meta;
-else if (bad.length) title = `:red_circle: *공격 의심* · 파드를 자동으로 격리하지 못했습니다` + whatLine +
-  `\n*할 일:* 스레드의 조사 결과를 보고 직접 격리할지 정하세요` + badLines + pt.meta;
+const tail = ctx(`\`${pt.name}\`${pt.ns ? ` · ${pt.ns}` : ''} · 원래 라벨은 어노테이션에 보관`);
+// 격리 파드 지우기: 파드마다 버튼 하나 (WF-03 sec_delete_pod 가 격리 라벨이 붙은 파드만 지운다). 확인 창을 거친다.
+const delBtn = (r, many) => ({ type: 'button', style: 'danger', action_id: 'sec_delete_pod', value: `${r.namespace}/${r.pod}`,
+  text: { type: 'plain_text', text: many ? `${String(r.pod).split('-').pop()} 지우기` : '격리 파드 지우기' },
+  confirm: { title: { type: 'plain_text', text: '격리 파드 지우기' }, confirm: { type: 'plain_text', text: '지우기' }, deny: { type: 'plain_text', text: '취소' },
+    text: { type: 'mrkdwn', text: `\`${r.pod}\` 를 지웁니다. 파드 안의 파일은 사라집니다 (필요하면 런북의 증거 보관을 먼저). 이미지·노드·격리 기록은 감사 로그에, 컨테이너 로그는 Loki 에 7일 남습니다.` } } });
+let text = p.text, blocks = p.blocks;
+if (ok.length) {
+  const shown = ok.slice(0, 3);
+  const ks = ok[0].uid ? `__KS__/inspect/${ok[0].uid}` : '__KS__/security';
+  text = `공격 의심 · ${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다`;
+  blocks = [sec(headLine(':red_circle:', '공격 의심', `${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다`)),
+    sec(`${whatLine}\n*서비스:* ${SERVICE_DEFAULT}\n*할 일:* 30~60초 뒤 이 스레드에 오는 조사 결과 확인 → 끝나면 [격리 파드 지우기]` + badLines),
+    fields([['격리한 파드', ok.map(r => `\`${r.pod}\``).join('\n')], ['격리 상태', '통신 전부 차단 · 증거로 보존 중']]),
+    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', ks), ...shown.map(r => delBtn(r, shown.length > 1))] },
+    tail];
+} else if (bad.length) {
+  text = '공격 의심 · 파드를 자동으로 격리하지 못했습니다';
+  blocks = [sec(headLine(':red_circle:', '공격 의심', '파드를 자동으로 격리하지 못했습니다')),
+    sec(`${whatLine}\n*할 일:* 스레드의 조사 결과를 보고 직접 격리할지 정하세요` + badLines),
+    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', '__KS__/security')] }, tail];
+}
 // 서비스 상태를 볼 Deployment (격리한 파드의 소유자), 같은 것은 한 번, 최대 3개
 const svcSeen = new Set();
 const services = ok.filter(r => r.deploy && /^[a-z0-9.-]{1,253}$/.test(r.deploy))
@@ -423,8 +453,8 @@ const services = ok.filter(r => r.deploy && /^[a-z0-9.-]{1,253}$/.test(r.deploy)
 let question = p.question;
 if (ok.length) question += ` 자동 조치로 파드 ${ok.map(r => r.pod).join(', ')} 를 이미 격리했다 (라벨을 떼어 서비스에서 제외, 네트워크 전부 차단, 파드는 남김). 격리 전 공격 흔적과 영향 범위를 조사해줘.`;
 if (bad.length) question += ` 자동 격리에 실패한 파드: ${bad.map(r => `${r.pod} (${r.note})`).join('; ')}.`;
-return [{ json: { ...p, title, question, quarantine: rs[0] ?? null, quarantines: rs, services, service_default: SERVICE_DEFAULT } }];
-"""
+return [{ json: { ...p, text, blocks, question, quarantine: rs[0] ?? null, quarantines: rs, services, service_default: SERVICE_DEFAULT } }];
+""".replace("__KS__", KUBESCOPE_UI)
 SERVICE_DONE = r"""
 // 격리 뒤 기다렸다가 읽은 Deployment 상태로 서비스 줄을 바꾼다 (시안: "영향 없음 · 새 파드가 대신 떠서 2/2 정상").
 // 조회가 실패한 것은 빼고, 하나도 못 읽으면 원래 문장을 둔다.
@@ -435,7 +465,9 @@ if (!st.length) return [{ json: p }];
 const allOk = st.every(x => x.ready >= x.want);
 const each = st.map(x => `${x.app} ${x.ready}/${x.want}`).join(', ');
 const line = allOk ? `영향 없음 · 새 파드가 대신 떠서 ${each} 정상` : `${each} 준비됨 · 새 파드가 뜨는 중 (KubeScope 에서 확인)`;
-return [{ json: { ...p, title: p.title.replace(`*서비스:* ${p.service_default}`, `*서비스:* ${line}`) } }];
+const from = `*서비스:* ${p.service_default}`, to = `*서비스:* ${line}`;
+const blocks = p.blocks.map(b => b.type === 'section' && b.text?.text?.includes(from) ? { ...b, text: { ...b.text, text: b.text.text.replace(from, to) } } : b);
+return [{ json: { ...p, blocks } }];
 """
 ALERT_THREAD = """
 const p = $('서비스 반영').isExecuted ? $('서비스 반영').first().json : $('격리 반영').isExecuted ? $('격리 반영').first().json : $('알림 정리').first().json;
@@ -508,11 +540,15 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
 } else if (res.statusCode === 200 && res.body?.report) {
   const r = res.body.report;
   result = 'ok';
-  // 본문: 판정 한 줄 → 할 일 → 영향 → 가장 그럴듯한 원인 한 줄 → 버튼. 경과·근거·다른 원인·확인 못 한 것·비용은 스레드 댓글로
+  // 본문 (시안): 판정 한 줄(굵게) → 할 일·영향 → 근거 칸(지금 값/평소 값, 시작) → 가장 그럴듯한 원인 한 줄 → 버튼 → 꼬리.
+  // 경과·근거·다른 원인·확인 못 한 것·비용은 스레드 댓글로
   const [icon, label] = { critical: SEV.critical, warning: SEV.warning, ok: SEV.resolved }[r.status] ?? SEV.none;
   const okLabel = r.status === 'ok' ? '정상' : label;
-  text = `${okLabel} · ${clip(r.headline, 200)}`;
-  blocks.push(sect(`${icon} *${okLabel}* · ${clip(r.headline, 150)}`));
+  // "할 일 없음" 은 할 일 줄에만 한 번. 모델이 판정 한 줄이나 이유 끝에 붙여도 뗀다
+  const noTodo = t => String(t ?? '').replace(/\s*[,.·]?\s*할 일(은|이)? 없음\.?/g, '').replace(/[\s,.·]+$/, '').trim();
+  const headline = noTodo(r.headline) || clip(r.headline, 150);
+  text = `${okLabel} · ${clip(headline, 200)}`;
+  blocks.push(sect(headLine(icon, okLabel, clip(headline, 150))));
   const risk = { low: '낮음', medium: '중간', high: '높음' };
   const acts = (r.actions ?? []).filter(a => a.type !== 'none').slice(0, 2);
   const none = (r.actions ?? []).find(a => a.type === 'none');
@@ -530,8 +566,14 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
     blocks.push(sect(`*할 일:* ${ko('action', a.type)} 제안 · \`${tgt(a)}\` (위험 ${risk[a.risk] ?? a.risk}) — ${clip(a.reason, 90)}\n_${how}_` +
       (acts[1] ? `\n또는 ${ko('action', acts[1].type)} · \`${tgt(acts[1])}\` (위험 ${risk[acts[1].risk] ?? acts[1].risk})` : '')));
   } else if (none?.reason && r.status !== 'ok') blocks.push(sect(`*할 일:* ${clip(none.reason, 140)}`));
-  else blocks.push(sect(r.status === 'ok' ? `*할 일 없음.* ${clip(none?.reason ?? '정상입니다.', 120)}` : '*할 일:* 아래 원인과 스레드의 확인 못 한 것을 보고 판단하세요'));
-  if (r.impact?.length) blocks.push(sect(`*영향*\n${list(r.impact, 3, 90)}`));
+  else blocks.push(sect(r.status === 'ok' ? `*할 일 없음.* ${clip(noTodo(none?.reason) || '정상입니다', 120)}` : '*할 일:* 아래 원인과 스레드의 확인 못 한 것을 보고 판단하세요'));
+  // 영향은 첫 줄만 할 일 아래에 (나머지는 스레드)
+  if (r.impact?.length) blocks[blocks.length - 1].text.text += `\n*영향:* ${clip(r.impact[0], 120)}`;
+  // 근거 칸: 모델이 고른 지표(이름 · 지금 값 · 평소 값) 최대 3개 + 알림 시작 시각
+  const started = (req.alert?.alerts ?? [])[0]?.startsAt;
+  const rows = (r.signals ?? []).slice(0, 3).map(x => [clip(x.name, 30), clip(x.now, 40), has(x.usual) ? `평소 ${clip(x.usual, 40)}` : ''])
+    .concat(started ? [['시작', kst(started)]] : []);
+  if (rows.length) blocks.push(fields(rows));
   const conf = c => (c ?? 0) >= 0.8 ? '확신 높음' : (c ?? 0) >= 0.6 ? '확신 중간' : '확신 낮음';
   if (r.causes?.length) blocks.push(sect(`*원인* (${conf(r.causes[0].confidence)}) ${clip(r.causes[0].title, 110)}`));
   // 승인 버튼. 글자와 확인 창은 여기 고정 문구만 쓴다 (모델이 쓴 문장을 버튼에 넣지 않는다). 대상은 허용 목록에 있는 것만.
@@ -561,19 +603,15 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   }
   if (btns.length) blocks.push({ type: 'actions', elements: btns });
   const q = req.quarantine;
-  if (q?.done) {  // 선 조치로 격리한 파드: 조사가 끝나면 사람이 지운다
-    blocks.push(sect(`:lock: *격리된 파드* \`${q.namespace}/${q.pod}\` · 통신만 막혀 있고 파드는 그대로라 로그·파일을 볼 수 있습니다. 조사가 끝나면 지우세요.`));
-    blocks.push({ type: 'actions', elements: [{ type: 'button', style: 'danger', action_id: 'sec_delete_pod', value: `${q.namespace}/${q.pod}`,
-      text: { type: 'plain_text', text: '격리 파드 지우기' },
-      confirm: { title: { type: 'plain_text', text: '격리 파드 지우기' }, confirm: { type: 'plain_text', text: '지우기' }, deny: { type: 'plain_text', text: '취소' },
-        text: { type: 'mrkdwn', text: `\`${q.pod}\` 를 지웁니다. 파드 안의 파일은 사라집니다 (필요하면 런북의 증거 보관을 먼저). 이미지·노드·격리 기록은 감사 로그에, 컨테이너 로그는 Loki 에 7일 남습니다.` } } }] });
-  }
+  // 선 조치로 격리한 파드는 알림 글(스레드의 맨 위)에 [격리 파드 지우기] 가 있다. 같은 버튼을 두 곳에 두지 않는다
+  if (q?.done) blocks.push(ctx(`:lock: 격리된 파드 \`${q.namespace}/${q.pod}\` 는 통신만 막혀 있어 로그·파일을 볼 수 있습니다. 조사가 끝나면 맨 위 알림 글의 [격리 파드 지우기]`));
   for (const w of warns) blocks.push(ctx(w));
   if (security && acts.length) blocks.push(ctx('보안 알림의 조사라 조치 제안에 승인 버튼을 붙이지 않았습니다. 원본 로그를 확인한 뒤 필요하면 직접 실행하세요.'));
   const alertName = (req.alert?.alerts ?? [])[0]?.labels?.alertname;
   blocks.push(ctx([incident, '경과·근거·확인 못 한 것은 스레드에', alertName ? `\`${alertName}\`` : ''].filter(Boolean).join(' · ')));
   // 스레드 댓글: 세부. 결과가 다시 와서(전달 재시도) 같은 글을 다시 그릴 때는 댓글을 또 달지 않는다
   const more = [];
+  if ((r.impact ?? []).length > 1) more.push(`*영향*\n${list(r.impact.slice(1), 2, 110)}`);
   if (r.timeline?.length) more.push(`*경과*\n${r.timeline.slice(0, 5).map(t => `• \`${clip(t.time, 11)}\` ${clip(t.event, 80)}`).join('\n')}`);
   if (r.causes?.length) more.push(`*원인과 근거*\n` + r.causes.slice(0, 2).map((c, i) =>
     `${i + 1}. ${clip(c.title, 90)} (${conf(c.confidence)}, ${Math.round((c.confidence ?? 0) * 100)}%)\n` +
@@ -680,7 +718,7 @@ investigate = workflow(W, "WF-02 investigate (조사와 보고)", [
          f"={{{{ '{K8S}/apis/apps/v1/namespaces/' + $json.namespace + '/deployments/' + $json.deploy }}}}", None, "k8s_actions", timeout_ms=10000),
     code(W, "서비스 반영", (1980, 800), SERVICE_DONE),
     http(W, "알림 글 올리기", (440, 400), "POST", f"{GATEWAY}/slack/post",
-         "={{ JSON.stringify({ text: $json.title }) }}", "gateway"),
+         "={{ JSON.stringify({ text: $json.text, blocks: $json.blocks }) }}", "gateway"),
     code(W, "알림 스레드", (660, 400), ALERT_THREAD),
     code(W, "조사 요청", (880, 200), REQ),
     http(W, "조사 중 표시", (1100, 200), "POST", f"{GATEWAY}/slack/post",
@@ -1174,7 +1212,7 @@ for (const p of (r.proposals ?? []).slice(0, 5)) {
   const what = p.template === 'exec-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 실행을 종료합니다.`
     : p.template === 'path-delete-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 아래를 지우려 하면 거부하고 그 프로세스를 종료합니다.`
     : `\`${p.values[0]}\` 의 라벨을 \`audit\` → \`enforce\` 로 올립니다 (내려받기·정찰 도구와 패키지 관리자 실행이 종료됩니다).`;
-  const head = `:large_blue_circle: *정책 제안* · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`;
+  const head = `:large_blue_circle: *정책 제안 · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}*`;
   const normal = Number(sim.normal_hits ?? 0);
   const todo = normal === 0 ? `*할 일:* 지난 ${Number(sim.days ?? 0)}일 동안 평소 실행에는 한 번도 걸리지 않았습니다. 내용이 맞으면 [차단으로 PR], 아니면 [무시]`
     : `*할 일:* 평소 실행 *${normal}건*도 같이 막힙니다. 아래 기록에서 그 실행이 필요한지 본 뒤 정하세요`;

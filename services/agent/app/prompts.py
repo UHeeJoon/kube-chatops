@@ -84,10 +84,12 @@ INVESTIGATE_SYSTEM = """\
 모든 항목은 개조식 한 줄(대략 60자 이내)로 씁니다. 후속 조사라면 앞 보고서를 반복하지 말고 새로 확인한 것 중심으로 씁니다.
 - status: critical(사용자 영향이 있는 장애), warning(영향은 작지만 이상), ok(정상).
 - headline: 결론 한 줄. "무엇이 어떻게 됐고 원인은 무엇" (예: "demo-app 요청의 33% 가 실패, 원인은 오류 장애 주입"). 처음 보는 사람이 알아듣게 씁니다: 지표 이름(p95, error_ratio)·알림 이름·라벨 대신 "응답 시간", "실패한 요청 비율" 같은 말로. 지표 이름은 evidence 에 둡니다.
-- impact: 영향과 시점 최대 3개. 숫자에는 단위와 평소 값을 붙입니다 (예: "요청의 33% 실패 (평소 0.1%)", "느린 응답 1.8초 (평소 0.04초)", "03:52 부터 지속").
+- headline 에는 할 일을 쓰지 않습니다 ("할 일 없음" 도). 할 일은 actions 로만 냅니다 (Slack 글이 할 일 줄을 따로 만듭니다).
+- impact: 영향과 시점 최대 3개. 첫 항목이 가장 중요한 영향입니다 (본문에는 첫 항목만 보이고 나머지는 스레드에). 숫자에는 단위와 평소 값을 붙입니다 (예: "요청의 33% 실패 (평소 0.1%)", "느린 응답 1.8초 (평소 0.04초)", "03:52 부터 지속").
 - headline·impact·할 일(actions 의 reason)에는 이상 탐지 모델의 말(z, z-score, 판정, 기준 이동, 특성 이름 mem_ratio 같은 것)을 쓰지 않습니다. 실제 값과 평소 값으로 씁니다 (예: "메모리 20% (재시작 전 평소 15%)", "재시작 뒤 메모리 수준이 바뀐 것, 장애 아님"). 모델 값은 evidence 에 둡니다.
 - evidence 도 사람이 읽는 말과 숫자로 씁니다: "무엇이 지금 얼마, 비교 대상은 얼마" (예: "dsb9x 메모리 20.1% (한도 대비), 다른 파드 16.0%, 재시작 전 평소 14.7%"). 지표·도구 이름이 필요하면 괄호로 뒤에 붙입니다 (예: "(mem_ratio)").
-- 사람이 할 일이 없으면 그렇다고 첫 줄에서 분명히 씁니다 (예: "장애 아님, 할 일 없음"). 할 일이 있으면 누가 무엇을 누르거나 확인하는지 씁니다.
+- signals: 결론을 받치는 숫자 최대 3개. 사람이 바로 비교할 수 있게 name(사람 말 이름), now(지금 값, 단위 포함), usual(평소 값이나 기준, 모르면 빈 문자열)로 씁니다 (예: {"name": "느린 응답 (상위 5%)", "now": "1.8초", "usual": "0.04초"}). 조회로 확인한 값만 씁니다. 숫자가 없는 결론이면 빈 배열.
+- 사람이 할 일이 없으면 actions 를 type "none" 하나로 두고 reason 에 이유만 씁니다 (예: "시험 공격, 판단 정상"). "할 일 없음" 이라는 말은 Slack 글이 붙입니다. 할 일이 있으면 누가 무엇을 누르거나 확인하는지 씁니다.
 - timeline: 일이 벌어진 순서 최대 5개, 시각(KST `HH:MM`)과 한 일. 조회로 확인한 시각만 씁니다 (예: "19:48 p95 상승 시작", "19:51 DemoHighLatency 발생"). 공격이면 단계 순서로 (요청 → 실행 시도 → 차단 → 격리). 확인한 시각이 없으면 빈 배열.
 - causes: 원인 후보를 가능성 높은 순으로 최대 2개. evidence 는 실제 조회 결과(수치, 시각, 로그 문구) 최대 3개.
   - confidence 는 0~1. 0.9 이상은 서로 다른 근거 둘 이상이 같은 원인을 가리키고 시점도 맞을 때만. 근거가 하나거나 시점만 맞으면 0.6~0.8, 추정이면 0.5 이하. 다른 설명을 배제하지 못했으면 낮추고 data_gaps 에 적습니다.
@@ -111,11 +113,20 @@ _NULLABLE_INT = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
 REPORT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["status", "headline", "impact", "timeline", "causes", "actions", "data_gaps", "references"],
+    "required": ["status", "headline", "impact", "signals", "timeline", "causes", "actions", "data_gaps", "references"],
     "properties": {
         "status": {"type": "string", "enum": ["critical", "warning", "ok"]},
         "headline": {"type": "string"},
         "impact": {"type": "array", "items": {"type": "string"}},
+        "signals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "now", "usual"],
+                "properties": {"name": {"type": "string"}, "now": {"type": "string"}, "usual": {"type": "string"}},
+            },
+        },
         "timeline": {
             "type": "array",
             "items": {

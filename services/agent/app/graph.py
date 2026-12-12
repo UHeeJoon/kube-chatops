@@ -257,7 +257,7 @@ async def finish(state: State, runtime: Runtime[Ctx]) -> dict:
 
 async def refused(state: State, runtime: Runtime[Ctx]) -> dict:
     msg = "모델이 이 요청에 대한 답변을 거절함. 질문을 바꾸거나 사람이 직접 확인 필요"
-    data = {"status": "warning", "headline": msg, "impact": [], "timeline": [], "causes": [], "actions": [], "data_gaps": [], "references": []}
+    data = {"status": "warning", "headline": msg, "impact": [], "signals": [], "timeline": [], "causes": [], "actions": [], "data_gaps": [], "references": []}
     # 다음 턴이 이어질 수 있도록 대화를 assistant 응답으로 닫는다
     return {"messages": [{"role": "assistant", "content": msg}], "report": data, "answer": msg, "stopped_by": "refusal"}
 
