@@ -43,7 +43,8 @@ from prometheus_client import Counter
 from .budget import Ledger, Usage
 from .config import settings
 from .safety import clean, guard_tool_text, verify_references
-from .prompts import FINISH_NOTE, INVESTIGATE_SYSTEM, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM
+from . import handoff as _handoff
+from .prompts import FINISH_NOTE, INVESTIGATE_SYSTEM, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM, with_handoff
 from .toolbox import Toolbox
 from .prefetch import prefetch as _prefetch
 from .models import choose as _choose, sticky as _sticky
@@ -67,6 +68,10 @@ FALLBACK = {"betas": ["server-side-fallback-2026-07-01", "thinking-binding-contr
 # 시스템 프롬프트 끝에 캐시 지점 고정 (도구 + 시스템을 모든 요청이 공유)
 # 도구 정의와 시스템 프롬프트는 요청마다 같다 → 여기까지를 길게(기본 1시간) 캐시한다. 대화 쪽 자동 캐시(5분)보다 앞에 있어야 한다.
 SYSTEM_CACHE = {"type": "ephemeral", "ttl": "1h"} if settings.system_cache_ttl == "1h" else {"type": "ephemeral"}
+# 수정안 루프를 켜면 보고서에 인계서를 함께 쓰게 한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
+if settings.fix_enabled:
+    REPORT_TOOL = with_handoff(REPORT_TOOL, _handoff.HANDOFF_SCHEMA)
+    INVESTIGATE_SYSTEM = INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT
 SYSTEM_BLOCKS = [{"type": "text", "text": INVESTIGATE_SYSTEM, "cache_control": SYSTEM_CACHE}]
 REPORT = REPORT_TOOL["name"]
 
