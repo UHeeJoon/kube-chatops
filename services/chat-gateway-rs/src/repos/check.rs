@@ -217,7 +217,12 @@ pub fn parse(raw: &Value) -> Result<Vec<Connection>, String> {
 pub type Query = Map<String, Value>;
 
 /// 워크플로가 몰라도 되는 것을 연결에서 채운다: `@file` → 연결의 파일 (`@file:<이름>` → 항목마다 파일), `@default` → 기본 브랜치.
-pub fn resolve(conn: &Connection, rest: &str, query: Query, body: Option<Map<String, Value>>) -> (String, Query, Option<Map<String, Value>>) {
+pub fn resolve(
+    conn: &Connection,
+    rest: &str,
+    query: Query,
+    body: Option<Map<String, Value>>,
+) -> (String, Query, Option<Map<String, Value>>) {
     let mut rest = rest.to_string();
     if let Some(file) = &conn.file {
         if !file.contains(NAME_SLOT) && rest == "contents/@file" {
@@ -234,7 +239,9 @@ pub fn resolve(conn: &Connection, rest: &str, query: Query, body: Option<Map<Str
         rest = format!("git/ref/heads/{}", conn.branch);
     }
     let default = |keys: &[&str], m: Map<String, Value>| -> Map<String, Value> {
-        m.into_iter().map(|(k, v)| if keys.contains(&k.as_str()) && v == "@default" { (k, Value::String(conn.branch.clone())) } else { (k, v) }).collect()
+        m.into_iter()
+            .map(|(k, v)| if keys.contains(&k.as_str()) && v == "@default" { (k, Value::String(conn.branch.clone())) } else { (k, v) })
+            .collect()
     };
     let query = default(&["ref", "sha"], query);
     let body = body.map(|b| default(&["base", "branch"], b));
@@ -274,7 +281,11 @@ pub fn check(conn: &Connection, method: &str, rest: &str, query: &Query, body: O
         if !py::is_digits(per_page) || !per_page.parse::<u64>().is_ok_and(|n| n <= 10) {
             return deny("per_page 는 10 이하");
         }
-        return if conn.allows_path(qs(query, "path").unwrap_or("")) { None } else { deny("이 연결이 다루는 파일이 아닙니다") };
+        return if conn.allows_path(qs(query, "path").unwrap_or("")) {
+            None
+        } else {
+            deny("이 연결이 다루는 파일이 아닙니다")
+        };
     }
     if method == "GET" && rest == format!("git/ref/heads/{}", conn.branch) {
         return if query.is_empty() { None } else { deny("인자를 받지 않습니다") };
@@ -309,7 +320,11 @@ pub fn check(conn: &Connection, method: &str, rest: &str, query: &Query, body: O
         }
         let branch = body.get("branch").map_or_else(|| conn.branch.clone(), py::pystr);
         if branch == conn.branch {
-            return if conn.direct_commit { None } else { deny("이 연결은 기본 브랜치에 바로 커밋할 수 없습니다 (PR 로만)") };
+            return if conn.direct_commit {
+                None
+            } else {
+                deny("이 연결은 기본 브랜치에 바로 커밋할 수 없습니다 (PR 로만)")
+            };
         }
         return if conn.allows_new_branch(&branch) { None } else { deny("이 연결이 만들 수 있는 브랜치가 아닙니다") };
     }

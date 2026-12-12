@@ -241,7 +241,7 @@ def slack_cases() -> list[dict]:
     for b in (BLOCKS[0], BLOCKS[5], None):
         cases.append({"fn": "update", "args": ["1.2", "대체", b, kubescope.origin("C1", "1.2", "", "대체", b)],
                       "out": kubescope.update("1.2", "대체", b, kubescope.origin("C1", "1.2", "", "대체", b))})
-        cases.append({"fn": "answer", "args": [7, "ks-7-abcdef012345", "대체", b, None], "out": kubescope.answer(7, "ks-7-abcdef012345", "대체", b)})
+        cases.append({"fn": "answer", "args": [7, "ks-7-0000000000ab", "대체", b, None], "out": kubescope.answer(7, "ks-7-0000000000ab", "대체", b)})
     cases.append({"fn": "answer", "args": [7, "k", "", None, {"result": "ok"}], "out": kubescope.answer(7, "k", "", None, {"result": "ok"})})
     cases.append({"fn": "answer", "args": [7, "k", " 첫 줄\r\n둘째", None, None], "out": kubescope.answer(7, "k", " 첫 줄\r\n둘째", None)})
     runs = [None, {}, {"run": "x"}, {"run": {}},
@@ -252,7 +252,7 @@ def slack_cases() -> list[dict]:
             {"run": {"tools": [{"tool": "t", "args": {"q": "x" * 1000}} for _ in range(40)]}}]
     for r in runs:
         cases.append({"fn": "run_of", "args": [r], "out": kubescope.run_of(r)})
-    for k in ["ks-12-abcdef012345", "ks-1234567890123456789-abcdef012345", "ks-1-ABCDEF012345", "ks--abcdef012345", "x", "ks-007-abcdef012345"]:
+    for k in ["ks-12-0000000000ab", "ks-1234567890123456789-0000000000ab", "ks-1-0000000000AB", "ks--0000000000ab", "x", "ks-007-0000000000ab"]:
         cases.append({"fn": "key_thread", "args": [k], "out": call(kubescope.key_thread, k)})
     for obj in [{"a": 1.5, "b": [1, 2.0, "가\n\"", None, True], "c": {"x": 1e-05, "y": 1e16, "z": 123456789.125}}, "\x7f\x00é😀", 0.1]:
         cases.append({"fn": "py_len", "args": [obj], "out": len(json.dumps(obj, ensure_ascii=False))})

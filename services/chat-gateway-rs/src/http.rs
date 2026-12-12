@@ -295,7 +295,8 @@ async fn platform_alert(State(app): State<Arc<App>>, headers: HeaderMap, body: B
         Err(r) => return r,
     };
     let status = if group.get("status").and_then(Value::as_str) == Some("resolved") { "resolved" } else { "firing" };
-    let channel = if app.cfg.platform_alert_channel.is_empty() { app.cfg.alert_channel.clone() } else { app.cfg.platform_alert_channel.clone() };
+    let channel =
+        if app.cfg.platform_alert_channel.is_empty() { app.cfg.alert_channel.clone() } else { app.cfg.platform_alert_channel.clone() };
     if channel.is_empty() {
         return detail(StatusCode::BAD_REQUEST, "PLATFORM_ALERT_CHANNEL/ALERT_CHANNEL 이 없습니다");
     }
@@ -373,7 +374,9 @@ async fn repo_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
     if let Err(r) = require_token(&app, &headers, "repos") {
         return r;
     }
-    let Some(broker) = app.broker() else { return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다") };
+    let Some(broker) = app.broker() else {
+        return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다");
+    };
     let probe = app.repo_probe.read().map(|p| p.clone()).unwrap_or_default();
     let mut conns = Map::new();
     for c in &broker.connections {
@@ -398,7 +401,9 @@ async fn repo_call(
     if let Err(r) = require_token(&app, &headers, "repos") {
         return r;
     }
-    let Some(broker) = app.broker() else { return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다") };
+    let Some(broker) = app.broker() else {
+        return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다");
+    };
     let method = method.as_str();
     let Some(conn) = broker.get(&name) else {
         Metrics::inc(&app.metrics.repo_calls, &["unknown", method, "no_connection"]);

@@ -51,11 +51,20 @@ fn run(name: &str, eval: impl Fn(&str, &Value) -> Option<Value>) {
         seen += 1;
         let want = c.get("out").cloned().unwrap_or(Value::Null);
         if got != want {
-            bad.push(format!("{f}({})\n  기대: {want}\n  실제: {got}", py::take(&c.get("args").map(Value::to_string).unwrap_or_default(), 400)));
+            bad.push(format!(
+                "{f}({})\n  기대: {want}\n  실제: {got}",
+                py::take(&c.get("args").map(Value::to_string).unwrap_or_default(), 400)
+            ));
         }
     }
     assert!(seen == all.len(), "{name}: 처리하지 않은 fn 이 있다 ({seen}/{})", all.len());
-    assert!(bad.is_empty(), "{name}: {}/{} 사례가 다르다\n{}", bad.len(), all.len(), bad.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{name}: {}/{} 사례가 다르다\n{}",
+        bad.len(),
+        all.len(),
+        bad.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
 }
 
 #[test]
@@ -98,7 +107,9 @@ fn slack_and_kubescope_match_python() {
                 let meta = if arg(c, 0).is_null() { None } else { kubescope::Meta::parse(arg(c, 0)).ok() };
                 match meta {
                     None => json!("invalid"),
-                    Some(m) => kubescope::payload(&m, s(arg(c, 1)), blocks(arg(c, 2)), s(arg(c, 3)), Some(arg(c, 4)).filter(|w| !w.is_null())),
+                    Some(m) => {
+                        kubescope::payload(&m, s(arg(c, 1)), blocks(arg(c, 2)), s(arg(c, 3)), Some(arg(c, 4)).filter(|w| !w.is_null()))
+                    }
                 }
             }
             "update" => kubescope::update(s(arg(c, 0)), s(arg(c, 1)), blocks(arg(c, 2)), arg(c, 3).clone()),

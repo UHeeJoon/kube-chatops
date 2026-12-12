@@ -160,7 +160,10 @@ mod tests {
     #[test]
     fn rejects_what_slack_rejects() {
         // 12-13 00:19: 격리된 파드 둘의 지우기 버튼이 한 블록에
-        let dup = vec![section(":red_circle: *격리*"), json!({"type": "actions", "elements": [button("sec_delete_pod", "지우기 a"), button("sec_delete_pod", "지우기 b")]})];
+        let dup = vec![
+            section(":red_circle: *격리*"),
+            json!({"type": "actions", "elements": [button("sec_delete_pod", "지우기 a"), button("sec_delete_pod", "지우기 b")]}),
+        ];
         let err = check("t", Some(dup.as_slice())).err().unwrap_or_default();
         assert!(err.contains("2번째 블록(actions)") && err.contains("sec_delete_pod"), "{err}");
         assert!(!ok("", vec![]));
@@ -188,7 +191,10 @@ mod tests {
         // 같은 action_id 라도 다른 블록이면 된다 (#10 에서 둘째 지우기 버튼을 다른 블록으로 옮긴 모양)
         assert!(ok(
             "t",
-            vec![json!({"type": "actions", "elements": [button("sec_delete_pod", "a")]}), json!({"type": "actions", "elements": [button("sec_delete_pod", "b")]})]
+            vec![
+                json!({"type": "actions", "elements": [button("sec_delete_pod", "a")]}),
+                json!({"type": "actions", "elements": [button("sec_delete_pod", "b")]})
+            ]
         ));
         assert!(ok("t", vec![json!({"type": "actions", "elements": [button("a", &"x".repeat(75)), button("b", "y")]})]));
         assert!(ok("t", vec![json!({"type": "divider"}), json!({"type": "image", "image_url": "https://x", "alt_text": "y"})]));
@@ -196,6 +202,11 @@ mod tests {
         let fields: Vec<Value> = (0..10).map(|i| json!({"type": "mrkdwn", "text": format!("f{i}")})).collect();
         assert!(ok("t", vec![json!({"type": "section", "fields": fields})]));
         assert!(ok("t", vec![json!({"type": "context", "elements": [{"type": "mrkdwn", "text": "x"}]})]));
-        assert!(ok("t", vec![json!({"type": "actions", "elements": [{"type": "button", "action_id": "alert_x", "url": "https://x", "text": {"type": "plain_text", "text": "열기"}}]})]));
+        assert!(ok(
+            "t",
+            vec![
+                json!({"type": "actions", "elements": [{"type": "button", "action_id": "alert_x", "url": "https://x", "text": {"type": "plain_text", "text": "열기"}}]})
+            ]
+        ));
     }
 }

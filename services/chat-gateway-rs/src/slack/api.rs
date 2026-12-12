@@ -62,7 +62,8 @@ impl Slack {
             let resp = req.send().await.map_err(|e| SlackError(format!("{method}: {}", without_url(&e))))?;
             let status = resp.status();
             if status.as_u16() == 429 && attempt == 0 {
-                let wait = resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1);
+                let wait =
+                    resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1);
                 tokio::time::sleep(Duration::from_secs(wait.clamp(1, 30))).await;
                 continue;
             }
@@ -91,7 +92,10 @@ impl Slack {
     /// Socket Mode 로 붙을 wss 주소 (앱 토큰).
     pub async fn connections_open(&self) -> Result<String, SlackError> {
         let data = self.call("apps.connections.open", &self.app_token, Body::Form(vec![])).await?;
-        data.get("url").and_then(Value::as_str).map(str::to_string).ok_or_else(|| SlackError("apps.connections.open: url 이 없습니다".into()))
+        data.get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| SlackError("apps.connections.open: url 이 없습니다".into()))
     }
 
     pub async fn post_message(&self, args: Value) -> Result<Value, SlackError> {

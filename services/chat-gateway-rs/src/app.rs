@@ -115,7 +115,14 @@ impl App {
     }
 
     /// KubeScope 질문의 스레드에 답을 넣는다 (같은 key 면 고친다).
-    pub async fn kubescope_answer(&self, reply_to: u64, key: &str, text: &str, blocks: Option<&[Value]>, run: Option<Value>) -> Result<(), String> {
+    pub async fn kubescope_answer(
+        &self,
+        reply_to: u64,
+        key: &str,
+        text: &str,
+        blocks: Option<&[Value]>,
+        run: Option<Value>,
+    ) -> Result<(), String> {
         // run(실행 내역)은 KubeScope c694248 부터 받는다. 그 전 KubeScope 는 모르는 필드라 답 전체를 거절한다 (배포 순서: KubeScope 먼저).
         self.hook_post(&kubescope::answer(reply_to, key, text, blocks, run)).await
     }

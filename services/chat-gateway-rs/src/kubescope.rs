@@ -95,7 +95,13 @@ impl Meta {
             Some(Value::Object(m)) if m.values().all(Value::is_string) => m.clone(),
             Some(_) => return Err("labels: 글 값만 받는 객체여야 합니다".into()),
         };
-        Ok(Self { kind, title: text("title", None, 300)?, thread: text("thread", Some(""), 100)?, severity: text("severity", Some(""), 30)?, labels })
+        Ok(Self {
+            kind,
+            title: text("title", None, 300)?,
+            thread: text("thread", Some(""), 100)?,
+            severity: text("severity", Some(""), 30)?,
+            labels,
+        })
     }
 }
 
@@ -307,7 +313,11 @@ pub fn actions(blocks: Option<&[Value]>) -> Vec<Value> {
         }
         for e in b.get("elements").and_then(Value::as_array).into_iter().flatten() {
             let id = e.get("action_id").map(py::pystr).unwrap_or_default();
-            if !e.is_object() || e.get("type").and_then(Value::as_str) != Some("button") || !matches(&ACTION, &id) || py::truthy(e.get("url")) {
+            if !e.is_object()
+                || e.get("type").and_then(Value::as_str) != Some("button")
+                || !matches(&ACTION, &id)
+                || py::truthy(e.get("url"))
+            {
                 continue;
             }
             let value = e.get("value").map(py::pystr).unwrap_or_default();
@@ -318,7 +328,10 @@ pub fn actions(blocks: Option<&[Value]>) -> Vec<Value> {
             let mut a = Map::new();
             a.insert("id".into(), e.get("action_id").cloned().unwrap_or(Value::Null));
             a.insert("value".into(), Value::String(value));
-            a.insert("label".into(), if label.is_empty() { e.get("action_id").cloned().unwrap_or(Value::Null) } else { Value::String(label) });
+            a.insert(
+                "label".into(),
+                if label.is_empty() { e.get("action_id").cloned().unwrap_or(Value::Null) } else { Value::String(label) },
+            );
             if let Some(style) = e.get("style").filter(|s| *s == "primary" || *s == "danger") {
                 a.insert("style".into(), style.clone());
             }

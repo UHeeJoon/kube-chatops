@@ -37,7 +37,12 @@ impl Metrics {
             mirrors: vec(&registry, "gateway_kubescope_posts_total", "KubeScope 채널로 함께 보낸 글", &["status"])?,
             questions: vec(&registry, "gateway_kubescope_questions_total", "KubeScope 채널에서 온 질문", &["status"])?,
             actions: vec(&registry, "gateway_kubescope_actions_total", "KubeScope 채널에서 누른 버튼", &["status"])?,
-            repo_calls: vec(&registry, "gateway_repo_calls_total", "저장소 연결로 들어온 GitHub 호출", &["connection", "method", "result"])?,
+            repo_calls: vec(
+                &registry,
+                "gateway_repo_calls_total",
+                "저장소 연결로 들어온 GitHub 호출",
+                &["connection", "method", "result"],
+            )?,
             platform: vec(&registry, "gateway_platform_alerts_total", "Alertmanager 에서 받은 플랫폼 알림 묶음", &["status", "result"])?,
             answers: vec(&registry, "gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", &["method", "status"])?,
             auth_failures: vec(&registry, "gateway_auth_failures_total", "토큰이 틀리거나 없는 호출", &["route"])?,

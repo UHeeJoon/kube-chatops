@@ -66,14 +66,8 @@ impl Broker {
                 Err(e) => (None, Some(e)),
             }
         };
-        let broker = Self {
-            connections,
-            app,
-            api: api.to_string(),
-            http,
-            installs: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
-        };
+        let broker =
+            Self { connections, app, api: api.to_string(), http, installs: Mutex::new(HashMap::new()), tokens: Mutex::new(HashMap::new()) };
         (broker, err)
     }
 
@@ -92,7 +86,8 @@ impl Broker {
         let claims = URL_SAFE_NO_PAD.encode(json!({"iat": now.saturating_sub(30), "exp": now + 540, "iss": app_id}).to_string());
         let signing = format!("{header}.{claims}");
         let mut sig = vec![0u8; key.public().modulus_len()];
-        key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| "JWT 서명에 실패했습니다".to_string())?;
+        key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), signing.as_bytes(), &mut sig)
+            .map_err(|_| "JWT 서명에 실패했습니다".to_string())?;
         Ok(format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig)))
     }
 
@@ -142,7 +137,11 @@ impl Broker {
             .await
             .map_err(|e| Unreachable(without_url(&e)))?;
         let status = r.status().as_u16();
-        let token = if status == 201 { r.json::<Value>().await.ok().and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_string)) } else { None };
+        let token = if status == 201 {
+            r.json::<Value>().await.ok().and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_string))
+        } else {
+            None
+        };
         let Some(token) = token else {
             if let Ok(mut i) = self.installs.lock() {
                 i.remove(&conn.repo);

@@ -359,7 +359,8 @@ pub fn describe(alert: &Value) -> Described {
         d if !d.is_empty() => d,
         _ => ann_text("summary"),
     };
-    let original = if has_hangul(s(ann, "description")) && py::truthy(ann.get("title")) { String::new() } else { one_line(&desc_or_summary, 240) };
+    let original =
+        if has_hangul(s(ann, "description")) && py::truthy(ann.get("title")) { String::new() } else { one_line(&desc_or_summary, 240) };
     let summary_or_desc = match ann_text("summary") {
         d if !d.is_empty() => d,
         _ => ann_text("description"),
@@ -485,14 +486,17 @@ pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: DateTi
 
     let mut buttons = Vec::new();
     if d.runbook.starts_with("http") {
-        buttons.push(json!({"type": "button", "action_id": "alert_runbook", "url": d.runbook, "text": {"type": "plain_text", "text": "대응 문서"}}));
+        buttons.push(
+            json!({"type": "button", "action_id": "alert_runbook", "url": d.runbook, "text": {"type": "plain_text", "text": "대응 문서"}}),
+        );
     }
     if !kubescope_url.is_empty() {
         buttons.push(json!({"type": "button", "action_id": "alert_kubescope", "url": kubescope_url, "text": {"type": "plain_text", "text": "KubeScope"}}));
     }
     if !grafana_url.is_empty() {
         let url = format!("{}/alerting/list?search={}", grafana_url.trim_end_matches('/'), py::quote(&d.name));
-        buttons.push(json!({"type": "button", "action_id": "alert_grafana", "url": url, "text": {"type": "plain_text", "text": "Grafana"}}));
+        buttons
+            .push(json!({"type": "button", "action_id": "alert_grafana", "url": url, "text": {"type": "plain_text", "text": "Grafana"}}));
     }
     if !buttons.is_empty() && !resolved {
         blocks.push(json!({"type": "actions", "elements": buttons}));

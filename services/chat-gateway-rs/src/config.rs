@@ -81,7 +81,8 @@ impl Config {
             grafana_url: or("GRAFANA_URL", ""),
             kubescope_url: or("KUBESCOPE_URL", ""),
             metrics_port: number("METRICS_PORT", 9090)?,
-            forward_timeout: Duration::try_from_secs_f64(timeout).map_err(|_| "FORWARD_TIMEOUT_SECONDS 가 올바르지 않습니다".to_string())?,
+            forward_timeout: Duration::try_from_secs_f64(timeout)
+                .map_err(|_| "FORWARD_TIMEOUT_SECONDS 가 올바르지 않습니다".to_string())?,
             forward_retry_seconds: number("FORWARD_RETRY_SECONDS", 90.0)?,
             slack_api_url: or("SLACK_API_URL", "https://slack.com/api").trim_end_matches('/').to_string(),
         })

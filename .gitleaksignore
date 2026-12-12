@@ -1,0 +1,4 @@
+# chat-gateway-rs 고정 사례의 KubeScope 답 key(ks-7-...) 를 API 키로 오인. 시험용 값이고, 뒤 커밋에서 엔트로피 낮은 값으로 바꿨다
+8cc8e078cf9397d651590f60ef5361f0046df479:services/chat-gateway-rs/tests/golden/slack.json:generic-api-key:127
+8cc8e078cf9397d651590f60ef5361f0046df479:services/chat-gateway-rs/tests/golden/slack.json:generic-api-key:129
+8cc8e078cf9397d651590f60ef5361f0046df479:services/chat-gateway-rs/tests/golden/slack.json:generic-api-key:131

@@ -40,4 +40,3 @@ fn into_map(v: Value) -> Map<String, Value> {
         _ => Map::new(),
     }
 }
-
