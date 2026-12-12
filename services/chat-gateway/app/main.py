@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
-from . import alerts, kubescope, repos
+from . import alerts, kubescope, layout, repos
 from .config import settings
 
 
@@ -149,7 +149,7 @@ async def on_action(ack, body, client):
         "thread_id": msg.get("thread_ts") or msg.get("ts"),
         "message_ts": msg.get("ts"),
         # 버튼이 달린 글의 내용. n8n 이 버튼을 누른 뒤 그 글을 고칠 때(승격 진행·완료 표시) 원래 블록이 필요하다
-        "message": {"text": msg.get("text"), "blocks": msg.get("blocks")},
+        "message": {"text": msg.get("text"), "blocks": layout.from_slack(msg)},
         "action": {"id": action.get("action_id"), "value": action.get("value")},
     }
     if not await _forward(payload) and channel:
@@ -426,8 +426,9 @@ async def slack_post(body: PostIn):
     if not channel:
         raise HTTPException(status_code=400, detail="channel 이 없고 ALERT_CHANNEL 도 설정되지 않았습니다")
     try:
-        resp = await bolt.client.chat_postMessage(channel=channel, thread_ts=body.thread_ts, text=body.text,
-                                                  blocks=body.blocks, unfurl_links=False, unfurl_media=False)
+        blocks, attachments = layout.to_slack(body.blocks)
+        resp = await bolt.client.chat_postMessage(channel=channel, thread_ts=body.thread_ts, text=body.text, blocks=blocks,
+                                                  attachments=attachments or None, unfurl_links=False, unfurl_media=False)
     except Exception as e:  # noqa: BLE001
         POSTS.labels("post", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
@@ -451,7 +452,8 @@ async def slack_update(body: UpdateIn):
         ANSWERS.labels("update", "ok").inc()
         return {"ok": True, "channel": kubescope.CHANNEL, "ts": body.ts}
     try:
-        resp = await bolt.client.chat_update(channel=body.channel, ts=body.ts, text=body.text, blocks=body.blocks)
+        blocks, attachments = layout.to_slack(body.blocks)
+        resp = await bolt.client.chat_update(channel=body.channel, ts=body.ts, text=body.text, blocks=blocks, attachments=attachments)
     except Exception as e:  # noqa: BLE001
         POSTS.labels("update", "error").inc()
         raise HTTPException(status_code=502, detail=f"slack: {e}") from e
@@ -507,16 +509,17 @@ async def platform_alert(request: Request):
     gid = _group_id(group)
     where = _alert_posts.get(gid) or await _find_alert_post(channel, gid)
     metadata = {"event_type": "platform_alert", "event_payload": {"group": gid, "status": status}}
+    blocks, attachments = layout.to_slack(msg["blocks"])
     try:
         if where:
-            await bolt.client.chat_update(channel=where["channel"], ts=where["ts"], text=msg["text"], blocks=msg["blocks"], metadata=metadata)
+            await bolt.client.chat_update(channel=where["channel"], ts=where["ts"], text=msg["text"], blocks=blocks, attachments=attachments, metadata=metadata)
             fired = [a.get("fingerprint") for a in group.get("alerts") or [] if a.get("status") == "firing"]
             if status == "resolved" or where.get("fired") != ",".join(sorted(map(str, fired))):
                 await bolt.client.chat_postMessage(channel=where["channel"], thread_ts=where["ts"], text=alerts.thread_note(group))
             where = {**where, "fired": ",".join(sorted(map(str, fired)))}
             result = "updated"
         else:
-            resp = await bolt.client.chat_postMessage(channel=channel, text=msg["text"], blocks=msg["blocks"], metadata=metadata,
+            resp = await bolt.client.chat_postMessage(channel=channel, text=msg["text"], blocks=blocks, attachments=attachments or None, metadata=metadata,
                                                       unfurl_links=False, unfurl_media=False)
             fired = [a.get("fingerprint") for a in group.get("alerts") or [] if a.get("status") == "firing"]
             where = {"channel": resp["channel"], "ts": resp["ts"], "fired": ",".join(sorted(map(str, fired)))}
