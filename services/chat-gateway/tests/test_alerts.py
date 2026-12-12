@@ -96,3 +96,36 @@ def test_value_splits_into_evidence_fields():
     assert alerts.value_fields("18:17 부터 3회") == [("지금 값", "18:17 부터 3회")]
     assert len(alerts.value_fields("a: 1 | b: 2 | c: 3 | d: 4 | e: 5")) == 4
     assert alerts.value_fields("") == []
+
+
+def windowed(status="firing"):
+    return {"status": status, "groupKey": "w", "alerts": [{"status": status, "fingerprint": "w1",
+            "labels": {"alertname": "AiopsSlackForwardFailing", "severity": "warning"},
+            "annotations": {"title": "Slack 멘션·버튼을 n8n 으로 넘기지 못함 (15분에 3건)", "impact": "봇에게 한 질문과 누른 버튼이 처리되지 않습니다.",
+                            "action": "n8n 이 떠 있는지, chat-gateway 로그를 확인", "window": "15m",
+                            "description": "멘션이나 버튼 클릭이 처리되지 않았다. n8n 상태와 chat-gateway 로그를 본다."},
+            "startsAt": "2026-12-12T10:35:00Z", "endsAt": "2026-12-12T10:50:00Z" if status == "resolved" else "0001-01-01T00:00:00Z"}]}
+
+
+def test_own_rule_has_no_thread_details_and_tail_does_not_promise_one():
+    assert alerts.details(windowed()) == ""
+    g = windowed()
+    g["alerts"][0]["annotations"]["description"] = "확인 명령: kubectl -n aiops logs deploy/chat-gateway"
+    assert "kubectl -n aiops logs" in alerts.details(g)
+    tail = alerts.render(windowed(), now=NOW)["blocks"][-1]["elements"][0]["text"]
+    assert "스레드에" not in tail
+
+
+def test_windowed_count_alert_does_not_claim_duration():
+    m = alerts.render(windowed("resolved"), now=NOW)
+    assert m["blocks"][0]["text"]["text"].endswith("· 19:50 해소*")
+    note = alerts.thread_note(windowed("resolved"), now=NOW)
+    assert note == ":large_green_circle: 12월 12일 19:50 해소 · 15분 동안 새로 생기지 않았습니다"
+    assert "이어졌습니다" not in note
+
+
+def test_own_rule_lists_targets_only_when_head_cannot_show_them():
+    many = {"status": "firing", "alerts": [{"status": "firing", "labels": {"alertname": "X", "namespace": "demo", "pod": f"p{i}"},
+                                            "annotations": {"title": "t", "description": "d"}} for i in range(5)]}
+    d = alerts.details(many)
+    assert d.startswith("*자세히*") and "파드 demo/p4" in d and "• d" not in d

@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
-from . import alerts, kubescope, layout, repos
+from . import alerts, forward, kubescope, layout, repos
 from .config import settings
 
 
@@ -79,21 +79,43 @@ def _clean_text(text: str) -> str:
     return re.sub(r"<@[A-Z0-9]+>", "", text or "").strip()
 
 
+class _Retry(Exception):
+    """n8n 이 아직 받을 수 없다 (연결 안 됨, 503). 같은 요청을 다시 보내도 두 번 처리되지 않는 경우만."""
+
+
 async def _forward(payload: dict[str, Any]) -> bool:
+    """Slack 이벤트를 n8n 으로. n8n 이 재시작 중이라 닿지 않으면(연결 거절·경로 없음·502/503) 잠시 뒤 다시 보낸다.
+
+    시간 초과는 다시 보내지 않는다: n8n 이 이미 받아 처리 중일 수 있어서 두 번 처리될 수 있다.
+    끝내 못 넘긴 것만 실패로 센다 (알림 AiopsSlackForwardFailing). 배포로 n8n 이 잠깐 내려가는 것은 실패가 아니다.
+    """
     headers = {"Authorization": f"Bearer {settings.n8n_webhook_token.get_secret_value()}"}
-    try:
-        async with state["session"].post(
-            settings.n8n_webhook_url, json=payload, headers=headers,
-            timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
-        ) as resp:
-            if resp.status >= 300:
-                raise RuntimeError(f"n8n 응답 {resp.status}")
-        log.info("forwarded", extra={"fields": {k: payload.get(k) for k in ("type", "user_id", "channel_id", "thread_id")}})
-        return True
-    except Exception as e:  # noqa: BLE001 — 실패하면 사용자에게 알리고 계속 동작
+    what = {k: payload.get(k) for k in ("type", "source", "user_id", "channel_id", "thread_id")} | {"action": (payload.get("action") or {}).get("id")}
+    delays = forward.delays(settings.forward_retry_seconds)
+    for attempt in range(len(delays) + 1):
+        try:
+            async with state["session"].post(
+                settings.n8n_webhook_url, json=payload, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=settings.forward_timeout_seconds),
+            ) as resp:
+                if resp.status in (502, 503, 504):
+                    raise _Retry(f"n8n 응답 {resp.status}")
+                if resp.status >= 300:
+                    raise RuntimeError(f"n8n 응답 {resp.status}")
+            log.info("forwarded", extra={"fields": what | {"attempts": attempt + 1}})
+            return True
+        except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, _Retry) as e:
+            if attempt < len(delays):
+                log.warning("forward retry", extra={"fields": what | {"attempt": attempt + 1, "error": f"{type(e).__name__}: {e}"}})
+                await asyncio.sleep(delays[attempt])
+                continue
+            err = e
+        except Exception as e:  # noqa: BLE001 — 실패하면 사용자에게 알리고 계속 동작
+            err = e
         FORWARD_FAILURES.inc()
-        log.error("forward failed", extra={"fields": {"error": f"{type(e).__name__}: {e}"}})
+        log.error("forward failed", extra={"fields": what | {"attempts": attempt + 1, "error": f"{type(err).__name__}: {err}"}})
         return False
+    return False
 
 
 async def _handle_message(event: dict[str, Any], client, kind: str) -> None:
@@ -138,6 +160,10 @@ async def on_message(event, client):
 async def on_action(ack, body, client):
     await ack()
     action = (body.get("actions") or [{}])[0]
+    # 링크 버튼(대응 문서, KubeScope, Grafana, MLflow)은 Slack 이 주소를 열어 준다. 받았다는 응답만 하고 n8n 에 넘기지 않는다
+    if action.get("url") or forward.is_link(str(action.get("action_id") or "")):
+        EVENTS.labels("link_click").inc()
+        return
     msg = body.get("message") or {}
     channel = (body.get("channel") or {}).get("id")
     EVENTS.labels("button_click").inc()
