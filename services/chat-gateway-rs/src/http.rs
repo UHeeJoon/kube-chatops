@@ -16,7 +16,6 @@ use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use chrono::Utc;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tower::limit::GlobalConcurrencyLimitLayer;
@@ -301,7 +300,7 @@ async fn platform_alert(State(app): State<Arc<App>>, headers: HeaderMap, body: B
     if channel.is_empty() {
         return detail(StatusCode::BAD_REQUEST, "PLATFORM_ALERT_CHANNEL/ALERT_CHANNEL 이 없습니다");
     }
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let msg = alerts::render(&group, &app.cfg.grafana_url, &app.cfg.kubescope_url, now);
     let gid = alerts::group_id(&group);
     let cached = app.alert_posts.lock().ok().and_then(|p| p.get(&gid).cloned());

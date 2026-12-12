@@ -13,7 +13,8 @@ pub mod catalog;
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use jiff::Timestamp;
+use jiff::tz::{Offset, TimeZone};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -170,24 +171,19 @@ pub fn one_line(v: &str, n: usize) -> String {
     if py::char_len(s) <= n { s.to_string() } else { format!("{}…", py::take(s, n.saturating_sub(1))) }
 }
 
-static FRACTION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(\.\d{6})\d+").ok());
+/// 시각은 마이크로초(유닉스 시간)로 다룬다. Python 의 datetime 이 마이크로초까지만 보는 것과 같다.
+pub type Micros = i64;
 
-pub fn parse_time(t: &str) -> Option<DateTime<FixedOffset>> {
+pub fn parse_time(t: &str) -> Option<Micros> {
     if t.is_empty() || t.starts_with("0001-") {
         return None;
     }
-    let t = t.replace('Z', "+00:00");
-    let t = match FRACTION.as_ref() {
-        Some(re) => re.replace(&t, "$1").into_owned(),
-        None => t,
-    };
-    let d = DateTime::parse_from_rfc3339(&t).ok()?;
-    // Python 은 마이크로초까지만 본다
-    d.with_nanosecond(d.nanosecond() / 1000 * 1000)
+    t.parse::<Timestamp>().ok().map(Timestamp::as_microsecond)
 }
 
-fn kst_of(d: &DateTime<FixedOffset>, with_date: bool) -> String {
-    let k = d.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap_or(*d.offset()));
+fn kst_of(us: Micros, with_date: bool) -> String {
+    let Ok(ts) = Timestamp::from_microsecond(us) else { return String::new() };
+    let k = ts.to_zoned_datetime(TimeZone::fixed(Offset::constant(9)));
     if with_date {
         format!("{}월 {}일 {:02}:{:02}", k.month(), k.day(), k.hour(), k.minute())
     } else {
@@ -196,14 +192,12 @@ fn kst_of(d: &DateTime<FixedOffset>, with_date: bool) -> String {
 }
 
 pub fn kst(t: Option<&str>, with_date: bool) -> String {
-    t.and_then(parse_time).map(|d| kst_of(&d, with_date)).unwrap_or_default()
+    t.and_then(parse_time).map(|d| kst_of(d, with_date)).unwrap_or_default()
 }
 
-fn duration(start: Option<DateTime<FixedOffset>>, end: Option<DateTime<FixedOffset>>) -> String {
+fn duration(start: Option<Micros>, end: Option<Micros>) -> String {
     let (Some(start), Some(end)) = (start, end) else { return String::new() };
-    let d = end.signed_duration_since(start);
-    let micros = d.num_microseconds().unwrap_or_else(|| d.num_seconds().saturating_mul(1_000_000));
-    let m = micros.div_euclid(60_000_000).max(0);
+    let m = end.saturating_sub(start).div_euclid(60_000_000).max(0);
     if m < 60 {
         return format!("{m}분");
     }
@@ -389,17 +383,17 @@ fn status_of(a: &Value) -> &str {
     a.get("status").and_then(Value::as_str).unwrap_or("")
 }
 
-fn times(alerts: &[&Value], key: &str) -> Vec<DateTime<FixedOffset>> {
+fn times(alerts: &[&Value], key: &str) -> Vec<Micros> {
     alerts.iter().filter_map(|a| a.get(key).and_then(Value::as_str).and_then(parse_time)).collect()
 }
 
-fn utc(now: DateTime<Utc>) -> DateTime<FixedOffset> {
-    now.fixed_offset()
+fn micros(now: Timestamp) -> Micros {
+    now.as_microsecond()
 }
 
 /// Alertmanager 묶음 하나 → {text, blocks}. 해소면 머리만 바꾼 같은 모양 (원래 글을 고칠 때 쓴다).
-pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: DateTime<Utc>) -> Value {
-    let now = utc(now);
+pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: Timestamp) -> Value {
+    let now = micros(now);
     let alerts = alerts_of(group);
     let resolved = group.get("status").and_then(Value::as_str) == Some("resolved");
     let mut firing: Vec<&Value> = alerts.iter().copied().filter(|a| status_of(a) == "firing").collect();
@@ -448,7 +442,7 @@ pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: DateTi
     }
     let window = window_of(&alerts);
     if resolved {
-        head.push_str(&format!(" · {} 해소", kst_of(&group_end(&alerts, now), false)));
+        head.push_str(&format!(" · {} 해소", kst_of(group_end(&alerts, now), false)));
         if window.is_empty() {
             head.push_str(&format!(" ({})", duration(start, Some(end))));
         }
@@ -473,9 +467,9 @@ pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: DateTi
     }
     if let Some(st) = start {
         let when = if !resolved && window.is_empty() {
-            format!("{} · {}째", kst_of(&st, true), duration(Some(st), Some(end)))
+            format!("{} · {}째", kst_of(st, true), duration(Some(st), Some(end)))
         } else {
-            kst_of(&st, true)
+            kst_of(st, true)
         };
         fields.push(("시작".into(), when));
     }
@@ -515,7 +509,7 @@ pub fn render(group: &Value, grafana_url: &str, kubescope_url: &str, now: DateTi
     json!({"text": format!("{word} · {}", one_line(&title, 150)), "blocks": blocks})
 }
 
-fn group_end(alerts: &[&Value], now: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
+fn group_end(alerts: &[&Value], now: Micros) -> Micros {
     times(alerts, "endsAt").into_iter().max().unwrap_or(now)
 }
 
@@ -536,20 +530,20 @@ fn window_of(alerts: &[&Value]) -> String {
 }
 
 /// 원래 글의 스레드에 남기는 한 줄 (해소 시각, 대상 수 변화).
-pub fn thread_note(group: &Value, now: DateTime<Utc>) -> String {
-    let now = utc(now);
+pub fn thread_note(group: &Value, now: Timestamp) -> String {
+    let now = micros(now);
     let alerts = alerts_of(group);
     if group.get("status").and_then(Value::as_str) == Some("resolved") {
         let end = group_end(&alerts, now);
         let window = window_of(&alerts);
         if !window.is_empty() {
-            return format!(":large_green_circle: {} 해소 · {window} 동안 새로 생기지 않았습니다", kst_of(&end, true));
+            return format!(":large_green_circle: {} 해소 · {window} 동안 새로 생기지 않았습니다", kst_of(end, true));
         }
         let start = times(&alerts, "startsAt").into_iter().min();
-        return format!(":large_green_circle: {} 해소 · {} 동안 이어졌습니다", kst_of(&end, true), duration(start, Some(end)));
+        return format!(":large_green_circle: {} 해소 · {} 동안 이어졌습니다", kst_of(end, true), duration(start, Some(end)));
     }
     let firing = alerts.iter().filter(|a| status_of(a) == "firing").count();
-    format!(":large_orange_circle: 아직 계속됨 · 대상 {firing}개 · {} 기준", kst_of(&now, false))
+    format!(":large_orange_circle: 아직 계속됨 · 대상 {firing}개 · {} 기준", kst_of(now, false))
 }
 
 /// 설명에 확인 명령이 있는지 (우리 규칙은 이런 설명만 스레드에 둔다).

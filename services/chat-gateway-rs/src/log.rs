@@ -7,7 +7,9 @@ use serde_json::{Map, Value};
 
 fn emit(level: &str, logger: &str, msg: &str, fields: Map<String, Value>) {
     let mut out = Map::new();
-    out.insert("ts".into(), Value::String(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S,%3f").to_string()));
+    // Python logging 의 기본 시각 모양 (UTC): 2026-12-13 02:31:00,123
+    let now = jiff::Timestamp::now();
+    out.insert("ts".into(), Value::String(format!("{},{:03}", now.strftime("%Y-%m-%d %H:%M:%S"), now.subsec_millisecond())));
     out.insert("level".into(), Value::String(level.into()));
     out.insert("logger".into(), Value::String(logger.into()));
     out.insert("msg".into(), Value::String(msg.into()));

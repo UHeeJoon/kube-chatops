@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chat_gateway::{alerts, forward, kubescope, py, repos::check as repos, slack::layout};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
 fn cases(name: &str) -> Vec<Value> {
@@ -28,8 +28,8 @@ fn blocks(v: &Value) -> Option<&[Value]> {
     v.as_array().map(Vec::as_slice)
 }
 
-fn time(v: &Value) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s(v)).map(|d| d.with_timezone(&Utc)).unwrap_or_default()
+fn time(v: &Value) -> Timestamp {
+    s(v).parse().unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 fn obj(v: &Value) -> Map<String, Value> {
