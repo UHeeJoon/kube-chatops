@@ -142,6 +142,13 @@ const merged = run(codeOf(inv, '격리 반영'), null, { '알림 정리': preppe
   { namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '격리된 파드가 이미 3개라 자동 격리를 멈춤' }])[0].json;
 assert(/공격 의심 · demo 파드 1개를 격리했습니다\*/.test(flat(merged)) && /\*격리한 파드\*\n`demo-app-abc-2`/.test(flat(merged)) && /격리 못 함 `demo-app-abc-1`: 격리된 파드가 이미 3개/.test(flat(merged)), '격리 반영: 된 것과 못 한 것을 모두 글에');
 assert(/\*할 일:\*/.test(flat(merged)) && /서비스에서 빠지고 새 파드가 대신/.test(flat(merged)), '격리 글: 할 일과 서비스 영향');
+// 두 파드를 모두 격리: 지우기 버튼이 둘이어도 한 actions 블록 안에서 action_id 가 겹치지 않는다 (Slack 이 글을 거부한다)
+{ const both = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [
+    { namespace: 'demo', pod: 'demo-app-abc-2', done: true, note: '격리함' }, { namespace: 'demo', pod: 'demo-app-abc-1', done: true, note: '격리함' }])[0].json;
+  const acts = both.blocks.filter(b => b.type === 'actions');
+  const dels = acts.flatMap(b => b.elements).filter(e => e.action_id === 'sec_delete_pod').map(e => e.value);
+  assert(acts.every(b => new Set(b.elements.map(e => e.action_id)).size === b.elements.length) && dels.join() === 'demo/demo-app-abc-2,demo/demo-app-abc-1',
+    '격리 반영: 두 파드의 지우기 버튼이 블록마다 action_id 하나씩'); }
 const onlyBad = run(codeOf(inv, '격리 반영'), null, { '알림 정리': prepped }, [{ namespace: 'demo', pod: 'demo-app-abc-1', done: false, note: '파드가 이미 없어졌습니다' }])[0].json;
 assert(/자동으로 격리하지 못했습니다/.test(flat(onlyBad)) && /직접 격리할지/.test(flat(onlyBad)), '격리를 하나도 못 하면 그렇게 머리에');
 assert(/demo-app-abc-2 를 이미 격리/.test(merged.question) && /실패한 파드: demo-app-abc-1/.test(merged.question), '격리 반영: 조사 질문에도');
@@ -587,8 +594,9 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(/^`DemoWebshellRepeated` · demo · 원래 라벨은 어노테이션에 보관$/.test(one.blocks[one.blocks.length - 1].elements[0].text), '격리 글 꼬리');
   const many = run(codeOf(inv7, '격리 반영'), null, { '알림 정리': prep7 }, [
     { namespace: 'demo', pod: 'a-1-x1', app: 'a', done: true }, { namespace: 'demo', pod: 'b-1-y2', app: 'b', done: true }])[0].json;
-  const mb = many.blocks.find(x => x.type === 'actions').elements;
-  assert(mb[0].url === 'https://scope.ascode.click/security' && mb[1].text.text === 'x1 지우기' && mb[2].text.text === 'y2 지우기', '여러 파드: 파드마다 지우기, uid 없으면 보안 화면');
+  const mb = many.blocks.filter(x => x.type === 'actions').map(x => x.elements);
+  assert(mb.length === 2 && mb[0][0].url === 'https://scope.ascode.click/security' && mb[0][1].text.text === 'x1 지우기' && mb[1].length === 1 && mb[1][0].text.text === 'y2 지우기',
+    '여러 파드: 파드마다 지우기 (둘째부터 줄을 따로, action_id 가 한 블록에 겹치지 않게), uid 없으면 보안 화면');
   const wf05 = load('wf-05-quarantine.json');
   const pr7 = { statusCode: 200, body: { metadata: { uid: 'u-9', labels: {}, ownerReferences: [] }, spec: {} } };
   const pl7 = run(codeOf(wf05, '격리 계획'), { statusCode: 200, body: { items: [] } }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'p', reason: 'x' }, '파드 조회': pr7 })[0].json;

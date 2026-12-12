@@ -437,7 +437,10 @@ if (ok.length) {
   blocks = [sec(headLine(':red_circle:', '공격 의심', `${ok[0].app ?? ok[0].namespace} 파드 ${ok.length}개를 격리했습니다`)),
     sec(`${whatLine}\n*서비스:* ${SERVICE_DEFAULT}\n*할 일:* 30~60초 뒤 이 스레드에 오는 조사 결과 확인 → 끝나면 [격리 파드 지우기]` + badLines),
     fields([['격리한 파드', ok.map(r => `\`${r.pod}\``).join('\n')], ['격리 상태', '통신 전부 차단 · 증거로 보존 중']]),
-    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', ks), ...shown.map(r => delBtn(r, shown.length > 1))] },
+    // Slack 은 한 블록 안의 action_id 가 겹치면 글 전체를 거부한다(invalid_attachments). 지우기 버튼은 이름이 같으므로
+    // 둘째 파드부터는 줄(actions 블록)을 따로 둔다 (12-13 00:19 java·php 두 파드 격리 글이 거부됨)
+    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', ks), delBtn(shown[0], shown.length > 1)] },
+    ...shown.slice(1).map(r => ({ type: 'actions', elements: [delBtn(r, true)] })),
     tail];
 } else if (bad.length) {
   text = '공격 의심 · 파드를 자동으로 격리하지 못했습니다';
