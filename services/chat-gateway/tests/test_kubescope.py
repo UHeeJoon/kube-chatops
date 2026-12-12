@@ -68,7 +68,7 @@ def test_actions_names_and_payload_key():
     uid = "00000000-0000-0000-0000-000000000001"
     assert names(f":white_check_mark: 재시작 · <@kubescope:{uid}> 승인", {uid: "김서연"}) == ":white_check_mark: 재시작 · *김서연* (KubeScope) 승인"
     assert rename([{"text": {"text": f"<@kubescope:{uid}>"}}], {})[0]["text"]["text"] == "*KubeScope 사용자* (KubeScope)"
-    assert names("<@U0B330BGTJA> 승인", {uid: "x"}) == "<@U0B330BGTJA> 승인"
+    assert names("<@U0TESTUSER1> 승인", {uid: "x"}) == "<@U0TESTUSER1> 승인"
 
 
 def test_slack_autolinks_stay_text():

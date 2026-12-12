@@ -335,8 +335,9 @@ const withRun = cards({ status: 'Succeeded', workflow: 'w', mlflow: { experiment
 const runLink = withRun.blocks.at(-2).elements.find(e => e.action_id === 'policy_link').url;
 assert(/#\/experiments\/7\/runs\/a{32}$/.test(runLink), '정책 카드: MLflow 버튼은 그 학습 run 으로');
 const planned = run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: 'exec-deny', values: ['shred'], user_id: 'kubescope:00000000-0000-0000-0000-000000000001', message: { blocks: withRun.blocks } })[0].json.plan;
-assert(/\*\*기록에서 본 것\*\*/.test(planned.body) && /지난 기록에 걸어 보면/.test(planned.body) && planned.body.includes(runLink) && /decision\.abcdef012345/.test(planned.body) && /KubeScope 사용자/.test(planned.body),
-  'PR 본문: 카드의 근거·시뮬레이션, MLflow 링크, 번호가 이어지는 곳, 승인한 사람');
+assert(/\*\*기록에서 본 것\*\*/.test(planned.body) && /지난 기록에 걸어 보면/.test(planned.body) && planned.body.includes(runLink) && /decision\.abcdef012345/.test(planned.body) && /KubeScope 에서 승인/.test(planned.body) && !/kubescope:/.test(planned.body + planned.doc),
+  'PR 본문: 카드의 근거·시뮬레이션, MLflow 링크, 번호가 이어지는 곳, 승인한 곳 (사용자 ID 없이)');
+{ const s = plan6('exec-deny', ['shred']).plan; assert(/Slack 승인/.test(s.doc) && !/\bU1\b/.test(s.doc + s.body + s.title), '정책 파일·PR: Slack 사용자 ID 를 남기지 않는다'); }
 assert(planned.doc.includes('policy/abcdef012345') && planned.doc.includes(runLink), '정책 파일 머리말: 근거가 있는 곳');
 assert(!/<@|<script/.test(planned.body), 'PR 본문: Slack 표기·HTML 없음');
 let pl = plan6('exec-deny', ['shred', 'dd']).plan;

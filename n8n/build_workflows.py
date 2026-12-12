@@ -1031,10 +1031,10 @@ if ($json.statusCode !== 200) throw new Error(`GitHub 파일 읽기 실패 ${$js
 const src = Buffer.from($json.body.content, 'base64').toString('utf8');
 const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });
 let out = src.replace(/(- name: STORAGE_URI\\n\\s*value: )\\S+/, `$1${p.storage_uri}`);
-out = out.replace(/^#   지금: .*$/m, `#   지금: demo-anomaly v${p.version} (MLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}, ${kst} Slack 승인 ${p.user_id})`);
+out = out.replace(/^#   지금: .*$/m, `#   지금: demo-anomaly v${p.version} (MLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}, ${kst} Slack 승인)`);
 if (out === src) throw new Error('파일이 바뀌지 않았다 (이미 이 버전이거나 STORAGE_URI 줄을 못 찾음)');
 if (!out.includes(p.storage_uri)) throw new Error('STORAGE_URI 줄을 못 찾았다');
-return [{ json: { ...p, put: { message: `mlops: demo-anomaly v${p.version} 승격 (Slack 승인 ${p.user_id})\\n\\nMLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}\\nSTORAGE_URI ${p.storage_uri}`,
+return [{ json: { ...p, put: { message: `mlops: demo-anomaly v${p.version} 승격 (Slack 승인)\\n\\nMLflow model ${p.model_id}, 평가 F1 ${p.f1 ?? '-'}\\nSTORAGE_URI ${p.storage_uri}`,
   content: Buffer.from(out, 'utf8').toString('base64'), sha: $json.body.sha, branch: '@default' } } }];
 """
 COMMITTED = """
@@ -1262,10 +1262,11 @@ POLICY_PLAN = POLICY_LIB + r"""
 // 승인된 제안 → 어느 저장소의 어느 파일을 어떻게 고칠지. 내용은 틀에서 만든다.
 const p = $json;
 const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });
-const who = String(p.user_id ?? '').startsWith('kubescope:') ? 'KubeScope 사용자' : `Slack 사용자 ${clean(p.user_id, 20)}`;
+// 저장소(파일·커밋·PR)에는 승인한 곳만 적는다. 누가 눌렀는지(사용자 ID)는 감사 기록(WF-99 → Loki)과 승인 카드에 남는다.
+const via = String(p.user_id ?? '').startsWith('kubescope:') ? 'KubeScope' : 'Slack';
 // 승인한 카드(Slack 또는 KubeScope 에서 누른 글)의 근거를 PR 에 그대로 옮긴다: PR 만 봐도 왜 이 정책인지 알 수 있게.
 // mrkdwn → GitHub 마크다운: *굵게* → **굵게**, <주소|이름> → [이름](주소). 글은 길이를 줄이고 HTML 은 넣지 않는다.
-const md = t => String(t ?? '').replace(/<(https?:\/\/[^|>\s]+)\|([^>]+)>/g, '[$2]($1)').replace(/<@([A-Z0-9:a-f-]+)>/g, '$1')
+const md = t => String(t ?? '').replace(/<(https?:\/\/[^|>\s]+)\|([^>]+)>/g, '[$2]($1)').replace(/<@([A-Z0-9:a-f-]+)>/g, '사용자')
   .replace(/(^|\s)\*([^*\n]+)\*/g, '$1**$2**').replace(/[<>]/g, ' ').slice(0, 1500);
 const blocks = Array.isArray(p.message?.blocks) ? p.message.blocks : [];
 const sectionStarting = head => md(blocks.find(b => b?.type === 'section' && String(b.text?.text ?? '').startsWith(head))?.text?.text ?? '');
@@ -1295,14 +1296,14 @@ if (p.template === 'label-enforce') {
       + `        - matchArgs:\n            - index: 0\n              operator: Prefix\n              values: ${under}\n${act}`;
     kprobes = hook('security_path_unlink') + hook('security_path_rmdir');
   }
-  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, ${who} 승인, ${kst}). 값: ${p.values.join(' ')}\n`
+  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, ${via} 승인, ${kst}). 값: ${p.values.join(' ')}\n`
             + `# 제안 번호는 틀과 값의 지문이다. 근거(공격 기록·지난 기록에 걸어 본 결과)와 승인은 브랜치 policy/${p.proposal} 의 PR 본문에, 학습 기록은 ${card.mlflow}\n`
             + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: ${name}\nspec:\n${selector}  kprobes:\n${kprobes}`;
   // 제안마다 파일 하나 (연결의 file 이 learned-{name}.yaml 꼴): PR 이 여럿 열려도 서로 충돌하지 않고, 되돌리기는 파일 지우기다
   plan = { repo: POLICY, path: `@file:${p.proposal}`, mode: 'create', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values.join(', ')})` };
 }
 plan.branch = `policy/${p.proposal}`;
-plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 ${who} 가 승인해 올린 PR 입니다.\n\n`
+plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 ${via} 에서 승인해 올린 PR 입니다.\n\n`
   + `### 제안 \`${p.proposal}\` · ${TEMPLATE_KO[p.template]} · \`${p.values.join('`, `')}\`\n`
   + `제안 번호는 틀과 값으로 만든 지문(sha1 앞 12자리)이라 같은 제안이면 늘 같습니다. 이 번호로 다음이 모두 이어집니다: `
   + `브랜치 \`policy/${p.proposal}\`, 파일 \`learned-${p.proposal}.yaml\`, 정책 \`runtime-guard-learned-${p.proposal}-block\`, `
@@ -1341,7 +1342,8 @@ if (p.plan.mode === 'label') {
   const head = '# 정책 제안 학습이 낸 제안 가운데 사람이 승인한 것 (n8n WF-06 이 제안마다 파일 하나로 올린다). 손으로 쓴 정책은 runtime-guard.yaml 에 둔다.\\n# 되돌리기: 이 파일을 지우는 PR.\\n';
   out = head + p.plan.doc;
 }
-const put = { message: p.plan.title + `\\n\\nSlack 승인 ${p.user_id}, 제안 ${p.proposal}`, content: Buffer.from(out, 'utf8').toString('base64'), branch: p.plan.branch };
+const via = String(p.user_id ?? '').startsWith('kubescope:') ? 'KubeScope' : 'Slack'; // 사용자 ID 는 커밋에 남기지 않는다
+const put = { message: p.plan.title + `\\n\\n${via} 승인, 제안 ${p.proposal}`, content: Buffer.from(out, 'utf8').toString('base64'), branch: p.plan.branch };
 if (found) put.sha = $json.body.sha;
 return [{ json: { ...p, ok: true, put, pr: { title: p.plan.title, head: p.plan.branch, base: '@default', body: p.plan.body } } }];
 """
@@ -1579,7 +1581,7 @@ if (req.op === 'scale') {
   parts[at] = doc.replace(spec, spec.replace(m[0], `${m[1]}${n + 1}`));
   out = parts.join('');
   what = `replicas ${n} → ${n + 1}`;
-  message = `${req.namespace}: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인 ${req.user_id})`;
+  message = `${req.namespace}: ${req.deploy} replicas ${n} → ${n + 1} (Slack 승인)`;
 } else {
   // 롤백: 파일을 직전 커밋의 내용으로 되돌린다 (이미지든 설정이든 마지막 변경 하나를 취소). 무엇을 되돌리는지 커밋 제목을 보여 준다.
   const prev = $json;
@@ -1601,7 +1603,7 @@ if (req.op === 'scale') {
   const re = /image: \S+@sha256:([0-9a-f]{12})/;
   const img = (src.match(re)?.[1] ?? '') !== (out.match(re)?.[1] ?? '') ? ` (이미지 ${src.match(re)?.[1]} → ${out.match(re)?.[1]})` : ' (이미지는 그대로, 설정 변경 취소)';
   what = `마지막 변경 취소: "${pick.last_title}"${img}`;
-  message = `${req.namespace}: ${req.deploy} 직전 상태로 롤백 (Slack 승인 ${req.user_id})\n\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\n되돌아간 상태 ${pick.prev_sha}`;
+  message = `${req.namespace}: ${req.deploy} 직전 상태로 롤백 (Slack 승인)\n\n되돌린 커밋 ${pick.last_sha}: ${pick.last_title}\n되돌아간 상태 ${pick.prev_sha}`;
 }
 return [{ json: { ...req, ok: true, what, put: { message, content: Buffer.from(out, 'utf8').toString('base64'), sha: cur.body.sha, branch: '@default' } } }];
 """
