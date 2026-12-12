@@ -4,47 +4,51 @@ Slack에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인�
 
 AI는 조사와 제안만 합니다. 에이전트가 쓰는 도구는 모두 읽기 전용이고, 클러스터나 저장소를 바꾸는 일은 사람이 버튼으로 승인한 뒤 n8n만 합니다.
 
+> 📖 **[위키](https://github.com/UHeeJoon/kube-chatops/wiki)** 에 기능마다 만든 배경, 동작 그림, 측정 결과, 겪은 문제를 정리해 두었습니다.
+> [에이전트](https://github.com/UHeeJoon/kube-chatops/wiki/에이전트) · [MCP 서버](https://github.com/UHeeJoon/kube-chatops/wiki/MCP-서버) · [알림 글 형식](https://github.com/UHeeJoon/kube-chatops/wiki/알림-글-형식) · [보안 탐지와 차단](https://github.com/UHeeJoon/kube-chatops/wiki/보안-탐지와-차단) · [런타임 이상 판단](https://github.com/UHeeJoon/kube-chatops/wiki/런타임-이상-판단) · [조치 승인과 방어](https://github.com/UHeeJoon/kube-chatops/wiki/조치-승인과-방어) · [정책 제안 학습](https://github.com/UHeeJoon/kube-chatops/wiki/정책-제안-학습) · [이상 탐지 모델](https://github.com/UHeeJoon/kube-chatops/wiki/이상-탐지-모델) · [LLM 비용 최적화](https://github.com/UHeeJoon/kube-chatops/wiki/LLM-비용-최적화) · [진행 기록](https://github.com/UHeeJoon/kube-chatops/wiki/진행-기록)
+
 ## 한 번의 흐름
 
 ```mermaid
 flowchart LR
-  AM[Alertmanager<br/>알림] --> N8N
+  AM[Alertmanager<br/>알림] -->|demo·보안| N8N
+  AM -->|플랫폼| GW
   U([운영자]) <-->|Slack| GW[chat-gateway]
   KS([KubeScope 채널]) <--> GW
   GW <--> N8N[n8n<br/>워크플로 · 승인 버튼]
   N8N -->|"/route · /jobs"| AG[agent<br/>LangGraph · 작업 대기열]
   AG -->|결과 webhook| N8N
-  AG -->|읽기만| MCP[MCP 서버<br/>prometheus · loki · k8s<br/>anomaly · runbook]
+  AG -->|읽기만| MCP[MCP 서버<br/>observe: k8s · prometheus · loki<br/>anomaly · runbook]
   N8N ==>|operator 승인 뒤에만| ACT[재시작 · 증설 · 롤백<br/>격리 파드 삭제 · 정책 PR]
   PL[ml/policy-learn<br/>매일 학습] -->|정책 제안| N8N
+  RJ[runtime-judge<br/>1분마다 세션 판단] -->|위험 세션 알림| AM
 ```
 
 1. **들어오는 길**: 알림(Alertmanager)이 울리거나, 사람이 Slack에서 봇을 멘션하거나, KubeScope 채널에서 묻습니다. Slack과 KubeScope 쪽 연결은 `chat-gateway`가 맡고, 모두 n8n의 webhook으로 모입니다.
 2. **n8n**: 권한을 확인하고(WF-01) 조사를 에이전트의 작업 대기열에 넣습니다(WF-02). 반복된 침해 알림이면 조사보다 먼저 파드를 격리합니다(WF-05).
 3. **agent**: Claude가 MCP 도구를 골라 지표·로그·파드 상태·이상 탐지 결과·런북·과거 사건을 읽고 보고서를 씁니다. 비용·호출 수·시간 상한이 코드에 걸려 있습니다.
-4. **보고**: 결과가 webhook으로 n8n에 돌아와 Slack 스레드(알림 조사는 KubeScope 채널에도)에 달립니다. 보고서의 조치 제안은 승인 버튼이 됩니다.
+4. **보고**: 결과가 webhook으로 n8n에 돌아와, 알림 글 스레드의 "조사 중" 글이 보고서로 바뀝니다(알림 조사는 KubeScope 채널에도). 보고서의 조치 제안은 승인 버튼이 됩니다. 플랫폼 알림(노드·스토리지·Argo CD 등)은 조사 없이 chat-gateway 가 바로 올리고, 해소되면 원래 글을 고칩니다.
 5. **조치**: operator가 버튼을 누르면 n8n이 정해진 조치만 실행합니다(WF-03). 재시작은 쿠버네티스 API PATCH, 증설과 롤백은 배포 저장소 커밋입니다. 버튼 값은 에이전트에 등록된 제안 id 하나뿐이고, 한 번만·1시간 안에만 통합니다.
 
-자세한 설계, 측정 결과, 겪은 문제는 [위키](https://github.com/UHeeJoon/kube-chatops/wiki)에 있습니다.
 
 ## 디렉터리
 
 | 경로 | 내용 | 언어 |
 |---|---|---|
-| `services/chat-gateway` | Slack Socket Mode 수신과 글 올리기, KubeScope 채널 연결(질문·버튼 가져오기, 조사 결과 보내기), 감사 기록, 저장소 연결(GitHub 호출을 연결 목록이 허용한 만큼만 대신 함) | Python |
+| `services/chat-gateway` | Slack Socket Mode 수신과 글 올리기(색 띠 레이아웃), 플랫폼 알림 받기(`/alerts/platform`), n8n 이 재시작하는 동안 멘션·버튼을 90초까지 다시 넘기기, KubeScope 채널 연결(질문·버튼 가져오기, 조사 결과 보내기), 감사 기록, 저장소 연결(GitHub 호출을 연결 목록이 허용한 만큼만 대신 함) | Python |
 | `services/agent` | LangGraph 에이전트. `/route`(의도 분류), `/jobs`(작업 대기열), `/investigate`, `/incidents`(사건 기록), `/proposals`(승인 제안) | Python |
 | `services/mcp-observe` | 쿠버네티스(파드·이벤트·롤아웃), Prometheus(PromQL 범위 검사, 최근 24시간까지), Loki(로그 24시간, Tetragon 보안 이벤트·WAF 차단 7일까지) 조회 MCP 서버. 엔드포인트 `/k8s/mcp`·`/prometheus/mcp`·`/loki/mcp` | Rust |
 | `services/mcp-anomaly` | 이상 탐지 모델(KServe) 호출 MCP 서버, 1분마다 판정 지표 | Python |
 | `services/mcp-runbook` | 런북과 과거 사건 검색 (RAG, pgvector) | Rust |
-| `services/mcp-runbook/runbooks` | 장애 대응 런북 19개. 이미지에 들어가고 서버가 뜰 때 색인한다 | Markdown |
-| `services/mcp-common` | Python MCP 서버가 함께 쓰는 패키지 (인증, Host 검사, 결과 자르기, 범위 시험 도구). 이미지는 아니다 | Python |
+| `services/mcp-runbook/runbooks` | 장애 대응 런북 20개. 이미지에 들어가고 서버가 뜰 때 색인한다 | Markdown |
+| `services/mcp-common` | Python MCP 서버(mcp-anomaly)가 함께 쓰는 패키지 (인증, Host 검사, 결과 자르기, 범위 시험 도구). 이미지는 아니다 | Python |
 | `services/mlflow` | MLflow 서버 이미지 (PostgreSQL, S3 드라이버 포함) | |
 | `demo/demo-app` | 장애 주입용 앱 (`/chaos/*`) | Python |
 | `demo/load-gen` | 부하 생성기 | Python |
 | `demo/waf` | demo 앞단 웹 방화벽 이미지 (Caddy + Coraza, 요청 수 제한) | Caddyfile |
 | `ml/anomaly-train` | 이상 탐지 학습 파이프라인 단계 (extract → train → evaluate → register) | Python |
 | `ml/anomaly-serve` | KServe 커스텀 예측 서버 (MLflow pyfunc 모델) | Python |
-| `ml/policy-learn` | Tetragon 기록에서 공격과 평소 실행을 나눠 런타임 차단 정책을 제안 (`python -m policylearn run`) | Python |
+| `ml/policy-learn` | Tetragon 기록에서 공격과 평소 실행을 나눠 런타임 차단 정책을 제안 (`python -m policylearn run`), 런타임 이상 판단 서비스 (`python -m policylearn judge`) | Python |
 | `n8n/build_workflows.py` | n8n 워크플로 생성기. `n8n/workflows/*.json` 은 이 파일이 만든 결과다 (손으로 고치지 않는다) | Python |
 | `n8n/test_workflows.js` | 워크플로의 Code 노드를 꺼내 가짜 입력으로 돌리는 시험 | JavaScript |
 | `scenarios` | 장애 시나리오와 주입 시각 기록 자리 (아직 비어 있음) | |
@@ -78,12 +82,21 @@ Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이
 
 워크플로를 고칠 때는 `n8n/build_workflows.py` 를 고치고 `python3 n8n/build_workflows.py` 로 JSON 을 다시 만듭니다. CI 가 생성 결과와 커밋된 JSON 이 같은지, `node n8n/test_workflows.js n8n/workflows` 가 통과하는지 봅니다.
 
+## 알림 글
+
+모든 알림 글은 같은 틀을 씁니다: 왼쪽 색 띠(심각도), 굵은 머리 한 줄(`경고 · 무슨 일`), 영향과 할 일, 근거 칸(지금 값과 평소 값), 버튼(대응 문서·KubeScope·Grafana), 꼬리(대상·네임스페이스). 머리와 영향·할 일은 Prometheus 규칙의 어노테이션 `title`·`impact`·`action` 에서, 근거 칸은 `value`(`이름: 값 (비교)` 를 `|` 로 이어 최대 4개)에서 옵니다. 건수를 세는 규칙은 `window` 를 적어 해소 글이 "15분 동안 새로 생기지 않았습니다" 처럼 나오게 합니다.
+
+- n8n 이 쓰는 글(demo·보안 알림, 격리, 조사 보고서, 학습·정책 카드)은 `n8n/build_workflows.py` 의 공통 틀 `FMT` 로 만듭니다.
+- 플랫폼 알림은 `services/chat-gateway/app/alerts.py` 가 같은 규칙으로 만듭니다.
+- 색 띠는 `services/chat-gateway/app/layout.py` 가 머리 아래 블록을 Slack attachment 로 옮겨 붙입니다.
+
 ## 런타임 보호와 정책 제안
 
-런타임 차단 정책(Tetragon TracingPolicy)은 이 저장소가 아니라 플랫폼 저장소에 있고, 네임스페이스가 아니라 파드 라벨 `kube-chatops.io/runtime-guard: enforce | audit` 로 대상을 고릅니다. 이 저장소가 맡는 부분은 두 가지입니다.
+런타임 차단 정책(Tetragon TracingPolicy)은 이 저장소가 아니라 플랫폼 저장소에 있고, 네임스페이스가 아니라 파드 라벨 `kube-chatops.io/runtime-guard: enforce | audit` 로 대상을 고릅니다. 이 저장소가 맡는 부분은 세 가지입니다.
 
 - `ml/policy-learn`: Loki 의 Tetragon 기록(7일)과 MinIO 에 날짜별로 쌓아 둔 기록(28일)을 읽어, 정해진 틀 3개(`label-enforce`, `exec-deny`, `path-delete-deny`) 안에서만 정책을 제안합니다. 지난 기록에 걸어 평소 실행이 0건일 때만 냅니다.
-- WF-06: 제안을 Slack 카드로 보여 주고, operator 가 승인하면 버튼 값을 다시 검사한 뒤 틀에서 YAML 을 만들어 PR 을 올립니다. 승인과 무시는 MLflow 등록 모델 `tetragon-policy` 의 태그에 남아 같은 제안이 다시 나오지 않습니다.
+- WF-06: 제안을 Slack 카드로 보여 주고, operator 가 승인하면 버튼 값을 다시 검사한 뒤 틀에서 YAML 을 만들어 PR 을 올립니다. 승인과 무시는 MLflow 등록 모델 `tetragon-policy` 의 태그에 남아 같은 제안이 다시 나오지 않습니다. 승인된 정책은 제안마다 파일 하나(`learned-<제안 id>.yaml`)가 되어, 되돌릴 때 그 파일만 지우면 됩니다.
+- `runtime-judge`(`python -m policylearn judge`): 1분마다 Tetragon 기록을 세션(밖에서 들어온 셸, 웹 서버가 띄운 셸)으로 묶어 한 일(정찰·권한 상승·역방향 셸·감싼 명령·시그널 등)로 위험도(0~1)를 매깁니다. 0.5 이상은 `RuntimeSessionAnomalous`, 0.8 이상은 `RuntimeSessionCritical` 알림이 되고, 에이전트는 판단 기록을 읽어 보안 권고 넷 가운데 하나를 고릅니다.
 
 ## 배포
 
