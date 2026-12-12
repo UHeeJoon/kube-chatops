@@ -1,5 +1,7 @@
 # kube-chatops
 
+[![최신 릴리스](https://img.shields.io/github/v/release/UHeeJoon/kube-chatops?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4)](https://github.com/UHeeJoon/kube-chatops/releases) [![위키](https://img.shields.io/badge/%EC%9C%84%ED%82%A4-%EB%AC%B8%EC%84%9C-blue)](https://github.com/UHeeJoon/kube-chatops/wiki)
+
 Slack에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 프로젝트입니다.
 
 AI는 조사와 제안만 합니다. 에이전트가 쓰는 도구는 모두 읽기 전용이고, 클러스터나 저장소를 바꾸는 일은 사람이 버튼으로 승인한 뒤 n8n만 합니다.
