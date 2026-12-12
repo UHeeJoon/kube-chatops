@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn dumps_matches_python() {
         let v = serde_json::json!({"b": [1, 2.0, "가\n\"", null, true], "a": {"y": 1e16}});
-        assert_eq!(dumps(&v, true, true), r#"{"a": {"y": 1e+16}, "b": [1, 2.0, "가\n\"", null, true]}"#);
+        assert_eq!(dumps(&v, true, true), "{\"a\": {\"y\": 1e+16}, \"b\": [1, 2.0, \"\\uac00\\n\\\"\", null, true]}");
         assert_eq!(dumps(&v, false, false), "{\"b\": [1, 2.0, \"가\\n\\\"\", null, true], \"a\": {\"y\": 1e+16}}");
     }
 
