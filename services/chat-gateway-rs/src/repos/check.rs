@@ -90,6 +90,16 @@ impl Connection {
         v
     }
 
+    pub fn allows_path(&self, path: &str) -> bool {
+        if !is(&PATH, path) || path.split('/').any(|p| p == "..") {
+            return false;
+        }
+        if self.deny_res.iter().any(|r| r.is_match(path)) {
+            return false;
+        }
+        self.path_res.iter().any(|r| r.is_match(path))
+    }
+
     /// 기본 브랜치에 PR 규칙이 있어야 agent 가 쓸 수 있는가: 앱 코드, 그리고 기본 브랜치에 바로 커밋하지 않는 설정 저장소.
     /// (바로 커밋하는 설정 저장소는 롤백·증설 조치가 main 에 쓰므로 규칙 대신 agent 토큰의 범위가 main 을 지킨다)
     pub fn needs_pr_rule(&self) -> bool {
