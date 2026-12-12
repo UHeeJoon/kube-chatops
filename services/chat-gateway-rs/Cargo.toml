@@ -19,6 +19,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2"] }
 # GitHub App JWT(RS256) 서명. jsonwebtoken 은 rsa 크레이트(RUSTSEC-2023-0071)를 끌어와 ring 으로 직접 서명한다
 ring = "0.17"
+# 암호 공급자는 ring 하나만 켠다 (rustls 가 기능을 보고 ring 을 스스로 고른다. aws-lc 는 넣지 않는다)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
