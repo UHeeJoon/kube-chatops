@@ -264,7 +264,8 @@ fn write_str(out: &mut String, s: &str, ascii: bool) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (ascii && (c as u32) > 0x7f) => {
+            c if (c as u32) < 0x20 || (ascii && (c as u32) > 0x7e) => {
+                // Python: 공백~`~` 밖은 모두 (\x7f 포함)
                 let mut buf = [0u16; 2];
                 for unit in c.encode_utf16(&mut buf) {
                     out.push_str(&format!("\\u{unit:04x}"));
