@@ -1,7 +1,7 @@
 //! 지표. 이름과 라벨은 Python 판과 같다 (대시보드·알림 AiopsSlackForwardFailing 이 그대로 읽는다).
-//! 더한 것: gateway_auth_failures_total{route} (토큰이 틀린 호출).
+//! 더한 것: gateway_auth_failures_total{route} (토큰이 틀린 호출), gateway_repo_agent_enabled{connection}.
 
-use prometheus::{Encoder, IntCounter, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
 
 pub struct Metrics {
     pub registry: Registry,
@@ -16,6 +16,7 @@ pub struct Metrics {
     pub platform: IntCounterVec,
     pub answers: IntCounterVec,
     pub auth_failures: IntCounterVec,
+    pub repo_agent: IntGaugeVec,
 }
 
 fn vec(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> prometheus::Result<IntCounterVec> {
@@ -46,6 +47,14 @@ impl Metrics {
             platform: vec(&registry, "gateway_platform_alerts_total", "Alertmanager 에서 받은 플랫폼 알림 묶음", &["status", "result"])?,
             answers: vec(&registry, "gateway_kubescope_answers_total", "KubeScope 질문에 보낸 답", &["method", "status"])?,
             auth_failures: vec(&registry, "gateway_auth_failures_total", "토큰이 틀리거나 없는 호출", &["route"])?,
+            repo_agent: {
+                let g = IntGaugeVec::new(
+                    Opts::new("gateway_repo_agent_enabled", "수정안 루프가 이 연결을 쓸 수 있는가 (1 예, 0 아니오: 규칙·권한·enabled)"),
+                    &["connection"],
+                )?;
+                registry.register(Box::new(g.clone()))?;
+                g
+            },
             registry,
         })
     }

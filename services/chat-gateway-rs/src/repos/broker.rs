@@ -15,7 +15,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Map, Value, json};
 
-use super::check::{Connection, permissions};
+use super::check::{Connection, permissions, rule_problem};
 use crate::slack::api::without_url;
 
 /// GitHub 이 준 응답 (코드, 본문).
@@ -147,8 +147,9 @@ impl Broker {
                 i.remove(&conn.repo);
             }
             return Ok(Err(format!(
-                "저장소 {} 의 토큰을 받지 못했습니다 (GitHub {status}). 앱 권한(Contents, Pull requests)을 확인하세요",
-                conn.repo
+                "저장소 {} 의 토큰({}) 을 받지 못했습니다 (GitHub {status}). 앱 권한을 확인하세요",
+                conn.repo,
+                crate::py::dumps(perms, true, true)
             )));
         };
         if let Ok(mut t) = self.tokens.lock() {
@@ -197,6 +198,79 @@ impl Broker {
         Ok((status, data))
     }
 
+    /// CI job 로그의 끝부분 (agent 가 실패 이유를 모델에 돌려줄 때). GitHub 은 서명된 주소로 넘겨주므로(302) 그 주소를
+    /// 토큰 없이 한 번 더 받는다. 주소는 https 이고 GitHub 이 로그를 두는 곳일 때만 따라간다. 받는 양은 max_download 까지,
+    /// 돌려주는 것은 끝 tail 바이트.
+    pub async fn log_tail(&self, conn: &Connection, job_id: u64, tail: usize) -> Result<Reply, Unreachable> {
+        const MAX_DOWNLOAD: usize = 16 * 1024 * 1024;
+        if self.app.is_none() {
+            return Ok((503, json!({"message": "GitHub 인증이 설정되지 않았습니다 (GitHub App)"})));
+        }
+        let rest = format!("actions/jobs/{job_id}/logs");
+        let token = match self.app_token(conn, &permissions("GET", &rest)).await? {
+            Ok(t) => t,
+            Err(e) => return Ok((502, json!({"message": e}))),
+        };
+        let r = self
+            .http
+            .get(format!("{}/repos/{}/{rest}", self.api, conn.repo))
+            .headers(headers(&token))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| Unreachable(without_url(&e)))?;
+        let status = r.status().as_u16();
+        if status != 302 {
+            return Ok((status, json!({"message": format!("GitHub 이 로그 주소를 주지 않았습니다 ({status})")})));
+        }
+        let Some(location) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string) else {
+            return Ok((502, json!({"message": "로그 주소가 비어 있습니다"})));
+        };
+        if !log_host_ok(&location) {
+            return Ok((502, json!({"message": "로그 주소가 GitHub 의 저장소가 아닙니다"})));
+        }
+        let mut r = self.http.get(&location).timeout(Duration::from_secs(60)).send().await.map_err(|e| Unreachable(without_url(&e)))?;
+        if !r.status().is_success() {
+            return Ok((502, json!({"message": format!("로그를 받지 못했습니다 ({})", r.status().as_u16())})));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut total = 0usize;
+        while let Some(chunk) = r.chunk().await.map_err(|e| Unreachable(without_url(&e)))? {
+            total += chunk.len();
+            buf.extend_from_slice(&chunk);
+            if buf.len() > tail * 2 {
+                buf.drain(..buf.len() - tail);
+            }
+            if total > MAX_DOWNLOAD {
+                break;
+            }
+        }
+        let cut = buf.len().saturating_sub(tail);
+        let text = String::from_utf8_lossy(buf.get(cut..).unwrap_or_default()).into_owned();
+        Ok((200, json!({"job_id": job_id, "tail": text, "truncated": total > tail, "bytes": total})))
+    }
+
+    /// agent 가 이 연결을 써도 되는 상태인가: 기본 브랜치 규칙과 앱 권한(Checks·Actions 읽기). 되면 None, 아니면 이유.
+    pub async fn agent_problem(&self, conn: &Connection) -> Option<String> {
+        if self.app.is_none() {
+            return Some("GitHub App 이 설정되지 않았습니다".into());
+        }
+        match self.call(conn, "GET", &format!("rules/branches/{}", conn.branch), &Map::new(), None).await {
+            Ok((200, rules)) => {
+                if let Some(why) = rule_problem(conn, &rules) {
+                    return Some(why);
+                }
+            }
+            Ok((status, _)) => return Some(format!("{} 의 브랜치 규칙을 읽지 못했습니다 (GitHub {status})", conn.repo)),
+            Err(e) => return Some(format!("GitHub 에 닿지 못했습니다: {}", e.0)),
+        }
+        match self.app_token(conn, &json!({"checks": "read", "actions": "read"})).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(_)) => Some(format!("앱이 {} 의 CI 결과를 읽을 권한(Checks·Actions 읽기)이 없습니다", conn.repo)),
+            Err(e) => Some(format!("GitHub 에 닿지 못했습니다: {}", e.0)),
+        }
+    }
+
     /// 뜰 때 한 번: 연결마다 기본 브랜치를 읽어 본다 (읽기만). 결과는 로그와 /repos 에 보인다. 닿지 않으면 0.
     pub async fn probe(&self) -> HashMap<String, u16> {
         let mut out = HashMap::new();
@@ -208,5 +282,31 @@ impl Broker {
             out.insert(conn.name.clone(), code);
         }
         out
+    }
+}
+
+/// job 로그를 받으러 따라가도 되는 주소: https 이고 GitHub 이 로그를 두는 곳.
+fn log_host_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.contains('@') || host.contains(':') {
+        return false;
+    }
+    [".actions.githubusercontent.com", ".blob.core.windows.net", ".githubusercontent.com"].iter().any(|s| host.ends_with(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_host_ok;
+
+    #[test]
+    fn job_logs_are_fetched_only_from_github_storage() {
+        assert!(log_host_ok("https://productionresultssa1.blob.core.windows.net/actions-results/x?sig=y"));
+        assert!(log_host_ok("https://pipelines.actions.githubusercontent.com/a/b"));
+        assert!(!log_host_ok("http://pipelines.actions.githubusercontent.com/a"));
+        assert!(!log_host_ok("https://evil.example/x.blob.core.windows.net"));
+        assert!(!log_host_ok("https://user@x.blob.core.windows.net/a"));
+        assert!(!log_host_ok("https://x.blob.core.windows.net:8443/a"));
+        assert!(!log_host_ok("https://blob.core.windows.net.evil.example/a"));
     }
 }

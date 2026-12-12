@@ -43,7 +43,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/slack/update", post(slack_update).layer(DefaultBodyLimit::max(SLACK_BODY)))
         .route("/alerts/platform", post(platform_alert).layer(DefaultBodyLimit::max(ALERT_BODY)))
         .route("/repos", get(repo_list))
-        .route("/repos/{name}/github/{*rest}", get(repo_call).put(repo_call).post(repo_call).layer(DefaultBodyLimit::max(REPO_BODY)))
+        .route(
+            "/repos/{name}/github/{*rest}",
+            get(repo_call).put(repo_call).post(repo_call).delete(repo_call).layer(DefaultBodyLimit::max(REPO_BODY)),
+        )
         .route("/audit", post(audit).layer(DefaultBodyLimit::max(AUDIT_BODY)))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(60)))
         .layer(GlobalConcurrencyLimitLayer::new(64))
@@ -80,6 +83,38 @@ fn require_token(app: &App, headers: &HeaderMap, route: &str) -> Result<(), Resp
     Metrics::inc(&app.metrics.auth_failures, &[route]);
     Err(detail(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
+
+/// /repos 를 부른 쪽. 토큰으로 가린다: n8n(API_TOKEN) 과 agent(AGENT_REPO_TOKEN) 는 범위가 다르다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    N8n,
+    Agent,
+}
+
+impl Caller {
+    fn name(self) -> &'static str {
+        match self {
+            Self::N8n => "n8n",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+fn repo_caller(app: &App, headers: &HeaderMap) -> Result<Caller, Response> {
+    if bearer_ok(headers, &app.cfg.api_token) {
+        return Ok(Caller::N8n);
+    }
+    if let Some(t) = &app.cfg.agent_repo_token
+        && bearer_ok(headers, t)
+    {
+        return Ok(Caller::Agent);
+    }
+    Metrics::inc(&app.metrics.auth_failures, &["repos"]);
+    Err(detail(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+/// 로그 끝부분으로 돌려주는 양 (실패한 job 의 마지막 출력)
+const LOG_TAIL: usize = 64 * 1024;
 
 fn json_body(body: &Bytes) -> Result<Value, Response> {
     serde_json::from_slice(body).map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "본문은 JSON 이어야 합니다"))
@@ -371,22 +406,38 @@ async fn platform_alert(State(app): State<Arc<App>>, headers: HeaderMap, body: B
 // ---- 저장소 연결 ----
 
 async fn repo_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(r) = require_token(&app, &headers, "repos") {
+    if let Err(r) = repo_caller(&app, &headers) {
         return r;
     }
     let Some(broker) = app.broker() else {
         return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다");
     };
     let probe = app.repo_probe.read().map(|p| p.clone()).unwrap_or_default();
+    let agent = app.repo_agent.read().map(|p| p.clone()).unwrap_or_default();
     let mut conns = Map::new();
     for c in &broker.connections {
         let mut p = c.public();
         if let Some(o) = p.as_object_mut() {
             o.insert("probe".into(), probe.get(&c.name).map_or(Value::Null, |code| json!(code)));
+            if c.role.is_some() {
+                let why = agent_block(c, &agent);
+                o.insert("agent".into(), json!({"usable": why.is_none(), "reason": why}));
+            }
         }
         conns.insert(c.name.clone(), p);
     }
     axum::Json(json!({"auth": broker.mode(), "connections": conns})).into_response()
+}
+
+/// agent 가 이 연결을 쓸 수 없는 이유 (꺼짐, 아직 확인 전, 규칙·권한 문제).
+fn agent_block(c: &repos::Connection, checked: &std::collections::HashMap<String, Option<String>>) -> Option<String> {
+    if !c.enabled {
+        return Some("연결이 꺼져 있습니다 (enabled false)".into());
+    }
+    match checked.get(&c.name) {
+        None => Some("기본 브랜치 규칙과 앱 권한을 아직 확인하지 못했습니다".into()),
+        Some(why) => why.clone(),
+    }
 }
 
 /// GitHub 응답 코드와 본문을 그대로 돌려준다. 연결이 허용하지 않는 호출은 403 과 이유.
@@ -398,9 +449,10 @@ async fn repo_call(
     RawQuery(raw_query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = require_token(&app, &headers, "repos") {
-        return r;
-    }
+    let caller = match repo_caller(&app, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let Some(broker) = app.broker() else {
         return detail(StatusCode::SERVICE_UNAVAILABLE, "저장소 연결을 아직 읽지 못했습니다");
     };
@@ -422,13 +474,21 @@ async fn repo_call(
         }
     };
     let (rest, query, body) = repos::resolve(conn, &rest, query, body);
-    if let Some(why) = repos::check(conn, method, &rest, &query, body.as_ref()) {
+    let denied = match caller {
+        Caller::N8n => repos::check(conn, method, &rest, &query, body.as_ref()),
+        Caller::Agent => repos::check_agent(conn, method, &rest, &query, body.as_ref()).or_else(|| {
+            let checked = app.repo_agent.read().map(|p| p.clone()).unwrap_or_default();
+            agent_block(conn, &checked)
+        }),
+    };
+    if let Some(why) = denied {
         Metrics::inc(&app.metrics.repo_calls, &[name.as_str(), method, "denied"]);
         let mut fields = Map::new();
         for (k, v) in [
             ("audit", json!(true)),
             ("flow", json!("gateway-repos")),
             ("result", json!("denied")),
+            ("caller", json!(caller.name())),
             ("connection", json!(name)),
             ("repo", json!(conn.repo)),
             ("method", json!(method)),
@@ -440,7 +500,12 @@ async fn repo_call(
         log::audit(fields);
         return message(403, format!("저장소 연결 '{name}' 이 허용하지 않습니다: {why}"));
     }
-    let (status, data) = match broker.call(conn, method, &rest, &query, body.as_ref()).await {
+    let job = if caller == Caller::Agent && method == "GET" { repos::job_log(&rest) } else { None };
+    let result = match job {
+        Some(id) => broker.log_tail(conn, id, LOG_TAIL).await,
+        None => broker.call(conn, method, &rest, &query, body.as_ref()).await,
+    };
+    let (status, data) = match result {
         Ok(r) => r,
         Err(e) => {
             Metrics::inc(&app.metrics.repo_calls, &[name.as_str(), method, "error"]);
@@ -460,6 +525,7 @@ async fn repo_call(
             ("audit", json!(true)),
             ("flow", json!("gateway-repos")),
             ("result", json!(format!("github:{status}"))),
+            ("caller", json!(caller.name())),
             ("connection", json!(name)),
             ("repo", json!(conn.repo)),
             ("method", json!(method)),

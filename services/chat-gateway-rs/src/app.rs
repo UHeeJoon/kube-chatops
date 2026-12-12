@@ -38,6 +38,8 @@ pub struct App {
     pub alert_posts: Mutex<IndexMap<String, AlertPost>>,
     pub repos: RwLock<Option<Arc<Broker>>>,
     pub repo_probe: RwLock<HashMap<String, u16>>,
+    /// 연결마다 agent 가 쓸 수 없는 이유 (기본 브랜치 규칙, 앱 권한). 없으면 쓸 수 있다. 뜰 때와 1시간마다 다시 본다
+    pub repo_agent: RwLock<HashMap<String, Option<String>>>,
 }
 
 const SEEN_MAX: usize = 500;
@@ -57,6 +59,7 @@ impl App {
             alert_posts: Mutex::new(IndexMap::new()),
             repos: RwLock::new(None),
             repo_probe: RwLock::new(HashMap::new()),
+            repo_agent: RwLock::new(HashMap::new()),
         }
     }
 

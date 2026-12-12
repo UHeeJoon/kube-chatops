@@ -32,6 +32,7 @@ fn config(n8n: &str, slack: &str) -> Config {
         n8n_webhook_url: n8n.into(),
         n8n_webhook_token: "n".repeat(32),
         api_token: "a".repeat(32),
+        agent_repo_token: Some("g".repeat(32)),
         alert_channel: String::new(),
         kubescope_hook_url: String::new(),
         kubescope_hook_token: String::new(),
@@ -183,6 +184,11 @@ async fn api_checks_token_body_and_blocks() {
     assert_eq!(call(&router, "POST", "/audit", Some(&token), r#"{"flow": "wf-01", "result": "ok"}"#).await.0, StatusCode::OK);
     // 저장소 연결 목록을 아직 읽지 않았으면 503
     assert_eq!(call(&router, "GET", "/repos", Some(&token), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    // agent 토큰은 /repos 만 (Slack·감사에는 쓰지 못한다)
+    let agent = "g".repeat(32);
+    assert_eq!(call(&router, "GET", "/repos", Some(&agent), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call(&router, "POST", "/slack/post", Some(&agent), r#"{"channel": "C1", "text": "t"}"#).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&router, "POST", "/audit", Some(&agent), r#"{"flow": "x"}"#).await.0, StatusCode::UNAUTHORIZED);
 }
 
 /// 가짜 Slack: Web API(apps.connections.open, reactions.add, chat.postMessage)와 wss.

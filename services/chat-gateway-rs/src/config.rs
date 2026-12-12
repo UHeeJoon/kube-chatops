@@ -12,6 +12,8 @@ pub struct Config {
     pub n8n_webhook_token: String,
     /// n8n → gateway: /slack/post, /repos, /audit 호출에 쓰는 Bearer 토큰
     pub api_token: String,
+    /// agent(수정안 루프) → gateway: /repos 만. 범위는 n8n 과 다르다 (fix/ 브랜치만, 기본 브랜치에 쓰지 못함). 없으면 agent 호출을 받지 않는다
+    pub agent_repo_token: Option<String>,
     /// 알림처럼 채널이 정해지지 않은 메시지를 보낼 기본 채널 (채널 ID)
     pub alert_channel: String,
     /// KubeScope 채널로 함께 보내기와 질문 가져오기. 토큰이 비면 끈다.
@@ -68,6 +70,10 @@ impl Config {
             n8n_webhook_url: or("N8N_WEBHOOK_URL", "http://n8n.aiops.svc:5678/webhook/chat"),
             n8n_webhook_token: required("N8N_WEBHOOK_TOKEN", 32)?,
             api_token: required("API_TOKEN", 32)?,
+            agent_repo_token: match get("AGENT_REPO_TOKEN").filter(|t| !t.is_empty()) {
+                Some(t) if t.chars().count() < 32 => return Err("AGENT_REPO_TOKEN 는 32자 이상이어야 합니다".into()),
+                t => t,
+            },
             alert_channel: or("ALERT_CHANNEL", ""),
             kubescope_hook_url: or("KUBESCOPE_HOOK_URL", "http://backend.kubescope.svc:8080/hooks/messages"),
             kubescope_hook_token: or("KUBESCOPE_HOOK_TOKEN", ""),
