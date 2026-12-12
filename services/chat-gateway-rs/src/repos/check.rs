@@ -71,21 +71,23 @@ pub struct Connection {
 
 impl Connection {
     pub fn public(&self) -> Value {
-        let images: Map<String, Value> = self.images.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        json!({"name": self.name, "repo": self.repo, "branch": self.branch, "paths": self.paths, "file": self.file,
-               "direct_commit": self.direct_commit, "pull_request": self.pull_request, "branch_prefix": self.branch_prefix,
-               "role": self.role, "scope": self.scope, "enabled": self.enabled, "llm_allowed": self.llm_allowed,
-               "checks": self.checks, "images": images})
-    }
-
-    pub fn allows_path(&self, path: &str) -> bool {
-        if !is(&PATH, path) || path.split('/').any(|p| p == "..") {
-            return false;
+        let mut v = json!({"name": self.name, "repo": self.repo, "branch": self.branch, "paths": self.paths, "file": self.file,
+                           "direct_commit": self.direct_commit, "pull_request": self.pull_request, "branch_prefix": self.branch_prefix});
+        // 수정안 루프 항목은 그 연결(role 있음)에만 보인다. 없는 연결은 Python 판과 같은 모양 그대로
+        if let (Some(role), Some(o)) = (&self.role, v.as_object_mut()) {
+            let images: Map<String, Value> = self.images.iter().map(|(k, p)| (k.clone(), json!(p))).collect();
+            for (k, x) in [
+                ("role", json!(role)),
+                ("scope", json!(self.scope)),
+                ("enabled", json!(self.enabled)),
+                ("llm_allowed", json!(self.llm_allowed)),
+                ("checks", json!(self.checks)),
+                ("images", Value::Object(images)),
+            ] {
+                o.insert(k.into(), x);
+            }
         }
-        if self.deny_res.iter().any(|r| r.is_match(path)) {
-            return false;
-        }
-        self.path_res.iter().any(|r| r.is_match(path))
+        v
     }
 
     /// 기본 브랜치에 PR 규칙이 있어야 agent 가 쓸 수 있는가: 앱 코드, 그리고 기본 브랜치에 바로 커밋하지 않는 설정 저장소.
