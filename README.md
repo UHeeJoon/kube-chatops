@@ -23,7 +23,7 @@ flowchart LR
   AG -->|읽기만| MCP[MCP 서버<br/>observe: k8s · prometheus · loki<br/>anomaly · runbook]
   N8N ==>|operator 승인 뒤에만| ACT[재시작 · 증설 · 롤백<br/>격리 파드 삭제 · 정책 PR]
   PL[ml/policy-learn<br/>매일 학습] -->|정책 제안| N8N
-  RJ[runtime-judge<br/>1분마다 세션 판단] -->|위험 세션 알림| AM
+  RJ[runtime-judge<br/>1분마다 세션 판단] -->|위험도 지표 → 알림 규칙| AM
 ```
 
 1. **들어오는 길**: 알림(Alertmanager)이 울리거나, 사람이 Slack에서 봇을 멘션하거나, KubeScope 채널에서 묻습니다. Slack과 KubeScope 쪽 연결은 `chat-gateway`가 맡고, 모두 n8n의 webhook으로 모입니다.
@@ -31,7 +31,6 @@ flowchart LR
 3. **agent**: Claude가 MCP 도구를 골라 지표·로그·파드 상태·이상 탐지 결과·런북·과거 사건을 읽고 보고서를 씁니다. 비용·호출 수·시간 상한이 코드에 걸려 있습니다.
 4. **보고**: 결과가 webhook으로 n8n에 돌아와, 알림 글 스레드의 "조사 중" 글이 보고서로 바뀝니다(알림 조사는 KubeScope 채널에도). 보고서의 조치 제안은 승인 버튼이 됩니다. 플랫폼 알림(노드·스토리지·Argo CD 등)은 조사 없이 chat-gateway 가 바로 올리고, 해소되면 원래 글을 고칩니다.
 5. **조치**: operator가 버튼을 누르면 n8n이 정해진 조치만 실행합니다(WF-03). 재시작은 쿠버네티스 API PATCH, 증설과 롤백은 배포 저장소 커밋입니다. 버튼 값은 에이전트에 등록된 제안 id 하나뿐이고, 한 번만·1시간 안에만 통합니다.
-
 
 ## 디렉터리
 
@@ -86,7 +85,7 @@ Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이
 
 ## 알림 글
 
-모든 알림 글은 같은 틀을 씁니다: 왼쪽 색 띠(심각도), 굵은 머리 한 줄(`경고 · 무슨 일`), 영향과 할 일, 근거 칸(지금 값과 평소 값), 버튼(대응 문서·KubeScope·Grafana), 꼬리(대상·네임스페이스). 머리와 영향·할 일은 Prometheus 규칙의 어노테이션 `title`·`impact`·`action` 에서, 근거 칸은 `value`(`이름: 값 (비교)` 를 `|` 로 이어 최대 4개)에서 옵니다. 건수를 세는 규칙은 `window` 를 적어 해소 글이 "15분 동안 새로 생기지 않았습니다" 처럼 나오게 합니다.
+모든 알림 글은 같은 틀을 씁니다: 왼쪽 색 띠(심각도), 굵은 머리 한 줄(`경고 · 무슨 일`), 영향과 할 일, 근거 칸(지금 값과 평소 값), 버튼(대응 문서·KubeScope·Grafana), 꼬리(대상·네임스페이스). 머리와 영향·할 일은 Prometheus 규칙의 어노테이션 `title`·`impact`·`action` 에서, 근거 칸은 `value`(`이름: 값 (비교)` 를 줄바꿈이나 ` | `(앞뒤 공백)로 이어 최대 4개)에서 옵니다. 플랫폼 알림에서는 건수를 세는 규칙에 `window` 를 적어 해소 글이 "15분 동안 새로 생기지 않았습니다" 처럼 나오게 합니다.
 
 - n8n 이 쓰는 글(demo·보안 알림, 격리, 조사 보고서, 학습·정책 카드)은 `n8n/build_workflows.py` 의 공통 틀 `FMT` 로 만듭니다.
 - 플랫폼 알림은 `services/chat-gateway/app/alerts.py` 가 같은 규칙으로 만듭니다.
