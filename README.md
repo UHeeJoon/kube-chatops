@@ -33,9 +33,7 @@ flowchart LR
 |---|---|---|
 | `services/chat-gateway` | Slack Socket Mode 수신과 글 올리기, KubeScope 채널 연결(질문·버튼 가져오기, 조사 결과 보내기), 감사 기록, 저장소 연결(GitHub 호출을 연결 목록이 허용한 만큼만 대신 함) | Python |
 | `services/agent` | LangGraph 에이전트. `/route`(의도 분류), `/jobs`(작업 대기열), `/investigate`, `/incidents`(사건 기록), `/proposals`(승인 제안) | Python |
-| `services/mcp-prometheus` | 지표 조회 MCP 서버 (PromQL 범위 검사, 최근 24시간까지) | Python |
-| `services/mcp-loki` | 로그 검색 MCP 서버 (로그 24시간, Tetragon 보안 이벤트·WAF 차단 7일까지) | Python |
-| `services/mcp-k8s` | 파드, 이벤트, 롤아웃 조회 MCP 서버 | Python |
+| `services/mcp-observe` | 쿠버네티스(파드·이벤트·롤아웃), Prometheus(PromQL 범위 검사, 최근 24시간까지), Loki(로그 24시간, Tetragon 보안 이벤트·WAF 차단 7일까지) 조회 MCP 서버. 엔드포인트 `/k8s/mcp`·`/prometheus/mcp`·`/loki/mcp` | Rust |
 | `services/mcp-anomaly` | 이상 탐지 모델(KServe) 호출 MCP 서버, 1분마다 판정 지표 | Python |
 | `services/mcp-runbook` | 런북과 과거 사건 검색 (RAG, pgvector) | Rust |
 | `services/mcp-runbook/runbooks` | 장애 대응 런북 19개. 이미지에 들어가고 서버가 뜰 때 색인한다 | Markdown |

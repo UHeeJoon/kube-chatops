@@ -54,9 +54,9 @@ class Settings(BaseSettings):
 
     # MCP 서버: 이름=URL, 토큰은 MCP_TOKEN_<이름 대문자>
     mcp_servers: str = (
-        "prometheus=http://mcp-prometheus.mcp.svc:8080/mcp,"
-        "loki=http://mcp-loki.mcp.svc:8080/mcp,"
-        "k8s=http://mcp-k8s.mcp.svc:8080/mcp"
+        "prometheus=http://mcp-observe.mcp.svc:8080/prometheus/mcp,"
+        "loki=http://mcp-observe.mcp.svc:8080/loki/mcp,"
+        "k8s=http://mcp-observe.mcp.svc:8080/k8s/mcp"
     )
     mcp_token_prometheus: SecretStr | None = None
     mcp_token_loki: SecretStr | None = None

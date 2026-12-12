@@ -29,9 +29,9 @@ class Delegation(BaseModel):
     scope: AgentScope = Field(default_factory=AgentScope)
 
 
-# MCP 서버가 namespace 를 생략하면 쓰는 값 (mcp-k8s, mcp-loki 의 기본값과 같다)
+# MCP 서버가 namespace 를 생략하면 쓰는 값 (mcp-observe 의 k8s·loki 기본값과 같다)
 DEFAULT_NAMESPACE = "demo"
-# 네임스페이스를 받지 않고 이 네임스페이스만 읽는 도구 (mcp-loki 의 WAF, mcp-anomaly 의 대상 앱)
+# 네임스페이스를 받지 않고 이 네임스페이스만 읽는 도구 (mcp-observe 의 WAF, mcp-anomaly 의 대상 앱)
 FIXED = {
     "loki__waf_blocks": ("logs", "demo"),
     "anomaly__detect_anomalies": ("metrics", "demo"),
