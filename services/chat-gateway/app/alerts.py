@@ -235,8 +235,9 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     title = esc(one_line(title, 200))
     # 머리 한 줄 전체를 굵게 (title 은 esc 로 * 를 바꿔 두어 굵게가 중간에 끊기지 않는다)
     head = f"{word} · {title}" + (f" ({esc(ns)})" if ns and ns not in title else "")
+    window = window_of(alerts)
     if resolved:
-        head += f" · {kst(group_end(alerts, now), with_date=False)} 해소 ({duration(start, end)})"
+        head += f" · {kst(group_end(alerts, now), with_date=False)} 해소" + ("" if window else f" ({duration(start, end)})")
     head = f"{icon} *{head}*"
     blocks: list[dict[str, Any]] = [{"type": "section", "text": {"type": "mrkdwn", "text": head}}]
 
@@ -252,7 +253,7 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     if targets:
         fields.append(("대상", esc(", ".join(targets[:3]) + (f" 외 {len(targets) - 3}개" if len(targets) > 3 else ""))))
     if start:
-        fields.append(("시작", f"{kst(start.isoformat())} · {duration(start, end)}째" if not resolved else kst(start.isoformat())))
+        fields.append(("시작", f"{kst(start.isoformat())} · {duration(start, end)}째" if not resolved and not window else kst(start.isoformat())))
     if fields:
         blocks.append({"type": "section", "fields": [{"type": "mrkdwn", "text": f"*{k}*\n{v}"} for k, v in fields[:10]]})
 
@@ -267,7 +268,7 @@ def render(group: dict[str, Any], *, grafana_url: str = "", kubescope_url: str =
     if buttons and not resolved:
         blocks.append({"type": "actions", "elements": buttons})
     tail = f"`{esc(d['name'])}`" + (f" · {esc(d['family'])}" if d["family"] else "")
-    tail += " · 원문과 확인 명령은 스레드에" if d["known"] else ""
+    tail += " · 원문과 확인 명령은 스레드에" if d["known"] and details(group) else ""
     if not d["known"]:
         tail += " · 아직 한국어 설명이 없는 알림입니다"
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": tail[:2900]}]})
@@ -280,24 +281,54 @@ def group_end(alerts: list[dict[str, Any]], now: datetime) -> str:
     return (max(ends) if ends else now).isoformat()
 
 
+def window_of(alerts: list[dict[str, Any]]) -> str:
+    """"지난 N분 동안 몇 건" 을 세는 규칙의 창 (어노테이션 window, 예: 15분). 이런 알림은 한 번 생기면 창만큼 울려 있다가
+    풀리므로, 울린 시간을 문제가 이어진 시간으로 쓰지 않는다."""
+    for a in alerts:
+        w = str((a.get("annotations") or {}).get("window") or "").strip()
+        m = re.fullmatch(r"(\d+)\s*(m|h|분|시간)", w)
+        if m:
+            return f"{m.group(1)}{'분' if m.group(2) in ('m', '분') else '시간'}"
+    return ""
+
+
 def thread_note(group: dict[str, Any], now: datetime | None = None) -> str:
     """원래 글의 스레드에 남기는 한 줄 (해소 시각, 대상 수 변화)."""
     now = now or datetime.now(timezone.utc)
     alerts = group.get("alerts") or []
     if group.get("status") == "resolved":
+        if window := window_of(alerts):
+            return f":large_green_circle: {kst(group_end(alerts, now))} 해소 · {window} 동안 새로 생기지 않았습니다"
         starts = [s for s in (parse_time(a.get("startsAt")) for a in alerts) if s]
         return f":large_green_circle: {kst(group_end(alerts, now))} 해소 · {duration(min(starts) if starts else None, parse_time(group_end(alerts, now)))} 동안 이어졌습니다"
     firing = [a for a in alerts if a.get("status") == "firing"]
     return f":large_orange_circle: 아직 계속됨 · 대상 {len(firing)}개 · {kst(now.isoformat(), with_date=False)} 기준"
 
 
+# 설명에 확인 명령이 있는지 (우리 규칙은 이런 설명만 스레드에 둔다)
+COMMAND = re.compile(r"\b(kubectl|curl|vault|argocd|promtool)\b|`")
+
+
 def details(group: dict[str, Any]) -> str:
-    """처음 올린 글의 스레드 댓글: 규칙의 설명(확인 명령 등)과 대상별 라벨. 본문에는 사람 말만 남기고 기술 정보는 여기로."""
+    """처음 올린 글의 스레드 댓글: 본문에 없는 정보만. 더할 것이 없으면 빈 문자열 (댓글을 달지 않는다).
+
+    - 기본 규칙(영어): 규칙의 설명(확인 명령 등)과 대상별 라벨.
+    - 우리 규칙(title 이 있는 것): 영향·할 일이 이미 본문에 있으므로 description 은 확인 명령이 있을 때만.
+      대상이 머리에 다 보이지 않을 때(4개 이상)만 대상 목록.
+    """
     out: list[str] = []
     seen: set[str] = set()
-    for a in (group.get("alerts") or [])[:10]:
+    alerts = (group.get("alerts") or [])[:10]
+    for a in alerts:
         ann, lab = a.get("annotations") or {}, a.get("labels") or {}
         desc = one_line(ann.get("description"), 600)
+        if ann.get("title"):
+            if len(alerts) > 3 and (t := target(lab)):
+                out.append(f"• {esc(t)}")
+            if desc and COMMAND.search(desc) and desc not in seen:  # 확인 명령이 있는 설명만 (영향·할 일을 되풀이하는 글은 뺀다)
+                seen.add(desc)
+                out.insert(0, f"• {esc(desc)}")
+            continue
         if desc and desc not in seen:
             seen.add(desc)
             out.append(f"• {esc(desc)}")

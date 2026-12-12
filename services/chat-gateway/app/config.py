@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     kubescope_url: str = ""
     metrics_port: int = 9090
     forward_timeout_seconds: float = 5.0
+    # n8n 이 재시작하는 동안(Recreate, 1~2분) 연결이 안 되면 이 시간까지 간격을 늘려 가며 다시 넘긴다
+    forward_retry_seconds: float = 90.0
 
 
 settings = Settings()
