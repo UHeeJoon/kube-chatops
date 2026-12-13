@@ -27,34 +27,35 @@ _SECRETISH = re.compile(
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b")
 
-HANDOFF_SCHEMA = {
-    "anyOf": [
-        {"type": "null"},
-        {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["category", "targets", "hypothesis", "evidence", "frames", "done_when"],
-            "properties": {
-                "category": {"type": "string", "enum": [*CATEGORIES, "unknown"]},
-                "targets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["kind", "namespace", "name"],
-                                                       "properties": {"kind": {"type": "string"}, "namespace": {"type": "string"}, "name": {"type": "string"}}}},
-                "hypothesis": {"type": "string"},
-                "evidence": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["source", "summary", "at"],
-                                                        "properties": {"source": {"type": "string"}, "summary": {"type": "string"}, "at": {"type": "string"}}}},
-                "frames": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["file", "line", "function"],
-                                                      "properties": {"file": {"type": "string"}, "line": {"type": "integer"}, "function": {"type": "string"}}}},
-                "done_when": {"type": "object", "additionalProperties": False, "required": ["language", "query", "op", "threshold", "window"],
-                              "properties": {"language": {"type": "string", "enum": ["promql", "logql"]}, "query": {"type": "string"},
-                                             "op": {"type": "string", "enum": ["<", "<=", ">", ">="]}, "threshold": {"type": "number"},
-                                             "window": {"type": "string", "description": "예: 15m, 1h"}}},
-            },
+# 인계서는 보고서와 따로, strict 가 아닌 도구로 받는다. 보고서 도구(strict)에 붙이면 MCP 도구와 함께 보낼 때
+# "compiled grammar is too large" 로 조사 호출이 모두 400 이었다 (12-13). 모양·값 검사는 build() 가 한다.
+HANDOFF_TOOL = {
+    "name": "submit_handoff",
+    "description": "수정 인계서를 낸다. 원인이 설정이나 코드에 있고 고치면 풀린다고 볼 근거가 있을 때만, submit_report 와 같은 응답에서 함께 부른다.",
+    "input_schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["category", "targets", "hypothesis", "evidence", "frames", "done_when"],
+        "properties": {
+            "category": {"type": "string", "enum": list(CATEGORIES)},
+            "targets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["kind", "namespace", "name"],
+                                                   "properties": {"kind": {"type": "string"}, "namespace": {"type": "string"}, "name": {"type": "string"}}}},
+            "hypothesis": {"type": "string"},
+            "evidence": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["source", "summary", "at"],
+                                                    "properties": {"source": {"type": "string"}, "summary": {"type": "string"}, "at": {"type": "string"}}}},
+            "frames": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["file", "line", "function"],
+                                                  "properties": {"file": {"type": "string"}, "line": {"type": "integer"}, "function": {"type": "string"}}}},
+            "done_when": {"type": "object", "additionalProperties": False, "required": ["language", "query", "op", "threshold", "window"],
+                          "properties": {"language": {"type": "string", "enum": ["promql", "logql"]}, "query": {"type": "string"},
+                                         "op": {"type": "string", "enum": ["<", "<=", ">", ">="]}, "threshold": {"type": "number"},
+                                         "window": {"type": "string", "description": "예: 15m, 1h"}}},
         },
-    ],
+    },
 }
 
 PROMPT = """\
-- handoff: 원인이 설정(매니페스트·values) 또는 코드(백엔드·프론트엔드)에 있고 고치면 풀린다고 볼 근거가 있을 때만 씁니다. 아니면 null.
-  보안 사건(공격·침해·주입 의심), 원인을 모를 때, 노드·스토리지·외부 서비스 문제면 null 입니다.
+- submit_handoff: 원인이 설정(매니페스트·values) 또는 코드(백엔드·프론트엔드)에 있고 고치면 풀린다고 볼 근거가 있을 때만, submit_report 와 같은 응답에서 함께 부릅니다.
+  보안 사건(공격·침해·주입 의심), 원인을 모를 때, 노드·스토리지·외부 서비스 문제면 부르지 않습니다.
   - category: config | backend | frontend. targets: 조사에서 실제로 본 리소스 (kind, namespace, name).
   - hypothesis: 한 문장 (예: "평소 사용 870Mi 가 한도 1Gi 의 85%"). evidence: 숫자·요약만, 로그 원문을 옮기지 않습니다 (source 는 도구 이름, at 은 KST HH:MM).
   - frames: 코드면 스택 추적에서 본 파일·줄·함수 (본 것만). 설정이면 빈 배열.

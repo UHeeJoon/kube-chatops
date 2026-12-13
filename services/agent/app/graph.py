@@ -45,7 +45,7 @@ from .budget import Ledger, Usage
 from .config import settings
 from .safety import clean, guard_tool_text, verify_references
 from . import handoff as _handoff
-from .prompts import FINISH_NOTE, INVESTIGATE_SYSTEM, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM, with_handoff
+from .prompts import FINISH_NOTE, INVESTIGATE_SYSTEM, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM
 from .toolbox import Toolbox
 from .prefetch import prefetch as _prefetch
 from .models import choose as _choose, sticky as _sticky
@@ -70,26 +70,28 @@ FALLBACK = {"betas": ["server-side-fallback-2026-07-01", "thinking-binding-contr
 # 시스템 프롬프트 끝에 캐시 지점 고정 (도구 + 시스템을 모든 요청이 공유)
 # 도구 정의와 시스템 프롬프트는 요청마다 같다 → 여기까지를 길게(기본 1시간) 캐시한다. 대화 쪽 자동 캐시(5분)보다 앞에 있어야 한다.
 SYSTEM_CACHE = {"type": "ephemeral", "ttl": "1h"} if settings.system_cache_ttl == "1h" else {"type": "ephemeral"}
-# 수정안 루프를 켜면 보고서에 인계서를 함께 쓰게 한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
+# 수정안 루프를 켜면 인계서 도구(submit_handoff, strict 아님)를 더한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
 # API 가 받는지는 뜰 때 enable_handoff() 가 작은 호출로 확인한 뒤에만 바꾼다 (12-13: 켜자마자 모든 조사가 400 이던 일).
 SYSTEM_BLOCKS = [{"type": "text", "text": INVESTIGATE_SYSTEM, "cache_control": SYSTEM_CACHE}]
 REPORT = REPORT_TOOL["name"]
-BASE_REPORT_TOOL, BASE_SYSTEM_BLOCKS = REPORT_TOOL, SYSTEM_BLOCKS
+HANDOFF = _handoff.HANDOFF_TOOL["name"]
+EXTRA_TOOLS: list[dict[str, Any]] = []
+BASE_SYSTEM_BLOCKS = SYSTEM_BLOCKS
 
 
 async def enable_handoff() -> str | None:
-    """보고서 도구에 인계서 칸, 시스템 프롬프트에 인계서 안내를 더해 API 에 한 번 보내 본다 (조사 모델, effort low, 짧은 답).
+    """인계서 도구와 시스템 프롬프트의 인계서 안내를 더해 API 에 한 번 보내 본다 (조사 모델, effort low, 짧은 답).
     받으면 바꾸고 None, 거절하면 지금 도구 그대로 두고 그 이유."""
-    global REPORT_TOOL, SYSTEM_BLOCKS
-    tool = with_handoff(REPORT_TOOL, _handoff.HANDOFF_SCHEMA)
+    global EXTRA_TOOLS, SYSTEM_BLOCKS
+    tool = _handoff.HANDOFF_TOOL
     blocks = [{"type": "text", "text": INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT, "cache_control": SYSTEM_CACHE}]
     try:
-        await client.beta.messages.create(model=settings.model, max_tokens=64, system=blocks, tools=[tool],
+        await client.beta.messages.create(model=settings.model, max_tokens=64, system=blocks, tools=[REPORT_TOOL, tool],
                                           messages=[{"role": "user", "content": "연결 확인입니다. 도구를 부르지 말고 '확인' 이라고만 답하세요."}],
                                           output_config={"effort": "low"}, **FALLBACK)
     except anthropic.BadRequestError as e:
-        return f"API 가 인계서를 붙인 보고서 도구를 거절함: {e.message[:300]}"
-    REPORT_TOOL, SYSTEM_BLOCKS = tool, blocks
+        return f"API 가 인계서 도구를 거절함: {e.message[:300]}"
+    EXTRA_TOOLS, SYSTEM_BLOCKS = [tool], blocks
     return None
 
 
@@ -217,18 +219,18 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
 
 
 async def investigate(state: State, runtime: Runtime[Ctx]) -> dict:
-    global REPORT_TOOL, SYSTEM_BLOCKS
+    global EXTRA_TOOLS, SYSTEM_BLOCKS
     ctx = runtime.context
     call = dict(endpoint="answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model,
                 effort=state.get("effort") or settings.investigate_effort, messages=state["messages"])
     try:
-        resp = await _llm(ctx, call.pop("endpoint"), system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL], **call)
+        resp = await _llm(ctx, call.pop("endpoint"), system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL] + EXTRA_TOOLS, **call)
     except anthropic.BadRequestError:
-        if REPORT_TOOL is BASE_REPORT_TOOL:
+        if not EXTRA_TOOLS:
             raise
         # 뜰 때 시험은 통과해도 MCP 도구와 함께 보내면 거절될 수 있다 (12-13). 이 프로세스에서는 인계서를 끄고 원래 도구로 다시 보낸다.
-        log.error("인계서를 붙인 보고서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
-        REPORT_TOOL, SYSTEM_BLOCKS = BASE_REPORT_TOOL, BASE_SYSTEM_BLOCKS
+        log.error("인계서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
+        EXTRA_TOOLS, SYSTEM_BLOCKS = [], BASE_SYSTEM_BLOCKS
         endpoint = "answer" if _is_answer(state) else "investigate"
         resp = await _llm(ctx, endpoint, system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL], **call)
     update: dict[str, Any] = {
@@ -248,6 +250,8 @@ async def tools(state: State, runtime: Runtime[Ctx]) -> dict:
     seen = len(ctx.toolbox.suspicious)
 
     async def run(i: int, block: dict) -> dict:
+        if block["name"] == HANDOFF:  # 보고서 없이 먼저 낸 인계서: 실행할 것은 없고 finish 가 대화에서 찾아 쓴다
+            return {"type": "tool_result", "tool_use_id": block["id"], "content": HANDOFF_ACK, "is_error": False}
         if i >= allowed:
             text, err = "도구 호출 상한에 도달해 실행하지 않았습니다.", True
         else:
@@ -271,9 +275,12 @@ async def finish(state: State, runtime: Runtime[Ctx]) -> dict:
     last = state["messages"][-1]
     uses = _tool_uses(last)
     report = next((b.get("input") for b in uses if b["name"] == REPORT), None)
+    handoff = _last_handoff(state["messages"]) if isinstance(report, dict) else None
     text = "".join(b.get("text", "") for b in last["content"] if b.get("type") == "text").strip() if isinstance(last["content"], list) else ""
     # Slack 으로 나가는 글: 전체 호출, 멘션, 글자와 주소가 다른 링크를 풀어 쓴다
     report, text = clean(report), clean(text)
+    if isinstance(report, dict) and handoff is not None:
+        report["handoff"] = clean(handoff)  # main 이 handoff.build 로 다시 검사한다
     if isinstance(report, dict):
         # 참고 항목이 이번 대화에서 실제로 받은 런북·사건인지 대조한다. 아니면 지우지 않고 표시한다
         report["references"], unverified = verify_references(report.get("references"), state["messages"])
@@ -284,10 +291,28 @@ async def finish(state: State, runtime: Runtime[Ctx]) -> dict:
     if uses:
         # 다음 턴(같은 스레드 후속 질문)이 이어질 수 있게 tool_use 마다 결과를 주고 assistant 로 닫는다
         results = [{"type": "tool_result", "tool_use_id": b["id"],
-                    "content": "보고서를 전달했습니다." if b["name"] == REPORT else "실행하지 않았습니다 (조사 종료)."} for b in uses]
+                    "content": "보고서를 전달했습니다." if b["name"] == REPORT else HANDOFF_ACK if b["name"] == HANDOFF
+                    else "실행하지 않았습니다 (조사 종료)."} for b in uses]
         out["messages"] = [{"role": "user", "content": results},
                            {"role": "assistant", "content": [{"type": "text", "text": "보고를 마쳤습니다."}]}]
     return out
+
+
+HANDOFF_ACK = "인계서를 받았습니다."
+
+
+def _last_handoff(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """이번 조사에서 낸 인계서 (마지막 것). 앞 턴(도구 호출 없이 끝난 assistant 응답)까지는 거슬러 가지 않는다."""
+    for i, m in enumerate(reversed(messages)):
+        if m.get("role") != "assistant":
+            continue
+        uses = _tool_uses(m)
+        if not uses and i > 0:
+            return None
+        found = next((b.get("input") for b in reversed(uses) if b["name"] == HANDOFF), None)
+        if isinstance(found, dict):
+            return found
+    return None
 
 
 async def refused(state: State, runtime: Runtime[Ctx]) -> dict:

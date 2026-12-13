@@ -35,11 +35,10 @@ def test_secrets_mails_and_ips_are_masked_and_paths_checked():
     assert h["frames"] == [{"file": "app/db.py", "line": 42, "function": "Repo.get"}]
 
 
-def test_report_tool_gets_handoff_only_when_asked():
-    from app.handoff import HANDOFF_SCHEMA
-    from app.prompts import REPORT_TOOL, with_handoff
+def test_handoff_is_a_separate_non_strict_tool():
+    from app.handoff import HANDOFF_TOOL
+    from app.prompts import REPORT_TOOL
 
-    assert "handoff" not in REPORT_TOOL["input_schema"]["properties"]  # 꺼져 있을 때의 도구는 그대로
-    t = with_handoff(REPORT_TOOL, HANDOFF_SCHEMA)
-    assert "handoff" in t["input_schema"]["required"] and t["strict"] is True
-    assert "handoff" not in REPORT_TOOL["input_schema"]["required"]  # 원본을 바꾸지 않는다
+    assert "handoff" not in REPORT_TOOL["input_schema"]["properties"]  # 보고서 도구(strict)는 그대로
+    assert not HANDOFF_TOOL.get("strict")  # strict 문법이 커지면 MCP 도구와 함께 400 (12-13)
+    assert set(HANDOFF_TOOL["input_schema"]["required"]) == set(HANDOFF_TOOL["input_schema"]["properties"])
