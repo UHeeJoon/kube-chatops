@@ -104,3 +104,19 @@ async def test_an_old_pr_is_reminded_once_without_closing(f, pool):
     assert await f.overdue() == []
     row = await f.get(a["id"])
     assert row["state"] == "pr_open" and row["error"] and row["notified_state"] is None
+
+
+@with_fixes
+async def test_work_is_kept_updated_and_priced(f, pool):
+    a = await f.create(incident_id=3, kind="config", handoff=H, place=PLACE, user="U1")
+    await f.move(a["id"], "locating", expect="queued")
+    w = {"app": "loki", "source": {"kind": "values"}, "cost_usd": 0.25}
+    row = await f.move(a["id"], "writing", expect="locating", repo="o/h", path="v.yaml", work=w)
+    assert row["work"] == w
+    assert (await f.update(a["id"], expect="writing", attempts=2, work={**w, "cost_usd": 0.5}))["attempts"] == 2
+    assert await f.update(a["id"], expect="checking", attempts=3) is None  # 상태가 다르면 바꾸지 않음
+    assert await f.spent_today("Asia/Seoul") == pytest.approx(0.5)
+    row = await f.move(a["id"], "checking", expect="writing", patch="--- a\n+++ b\n", work={**w, "cost_usd": 0.5, "commit": "c2"})
+    from app import progress
+    d = progress.event(row)["detail"]
+    assert d["app"] == "loki" and d["commit"] == "c2" and d["diff"].startswith("--- a")

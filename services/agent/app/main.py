@@ -16,7 +16,9 @@ GET  /healthz      인증 없음
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
+import json
 import logging
 import time
 import weakref
@@ -39,16 +41,17 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
 from . import handoff as fixhandoff  # noqa: E402
-from . import progress  # noqa: E402
+from . import fixwork, progress  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
 from .fixruns import Invalid as FixInvalid  # noqa: E402
-from .argocd import ArgoCD  # noqa: E402
+from .argocd import ArgoCD, Source  # noqa: E402
 from .argocd import Unavailable as ArgoUnavailable  # noqa: E402
 from .dryrun import DryRun  # noqa: E402
 from .dryrun import Unavailable as ApiUnavailable  # noqa: E402
 from .gateway import Gateway  # noqa: E402
+from .gateway import Denied as GatewayDenied  # noqa: E402
 from .gateway import Unavailable as GatewayUnavailable  # noqa: E402
 from .jobs import Defer, Jobs  # noqa: E402
 from .locate import NotTarget, locate  # noqa: E402
@@ -222,22 +225,103 @@ async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]
         raise
 
 
-async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway] | None, str | None]:
-    """수정 모드가 쓸 바깥 수단과, 못 쓰면 그 이유. dry-run 계정이 dry-run 만 되는지 먼저 본다 (아니면 수정 모드를 쓰지 않는다)."""
+async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway, DryRun] | None, str | None]:
+    """수정 모드가 쓸 바깥 수단과, 못 쓰면 그 이유. dry-run 계정이 dry-run 만 되는지, Argo CD·gateway 에 닿는지 본다."""
     if not settings.argocd_token or not settings.agent_repo_token:
         return None, "ARGOCD_TOKEN·AGENT_REPO_TOKEN 이 없습니다"
+    dry = DryRun()
+    argo = ArgoCD(settings.argocd_url, settings.argocd_token.get_secret_value())
+    gw = Gateway(settings.gateway_url, settings.agent_repo_token.get_secret_value())
     try:
-        problem = await DryRun().self_check(settings.fix_dryrun_check_namespace)
-    except ApiUnavailable as e:
+        problem = await dry.self_check(settings.fix_dryrun_check_namespace)
+        if not problem:
+            apps, conns = len(await argo.apps()), await gw.connections()
+            log.info("수정안 바깥 수단: Argo CD 앱 %d개, agent 가 쓸 수 있는 연결 %s", apps, sorted(conns))
+    except (ApiUnavailable, ArgoUnavailable, GatewayUnavailable) as e:
         problem = str(e)
     if problem:
         return None, problem
-    return (ArgoCD(settings.argocd_url, settings.argocd_token.get_secret_value()),
-            Gateway(settings.gateway_url, settings.agent_repo_token.get_secret_value())), None
+    return (argo, gw, dry), None
+
+
+def _source(w: dict[str, Any]) -> Source:
+    return Source(**w["source"])
+
+
+async def _fix_fail(state: Any, run: dict[str, Any], error: str, **fields: Any) -> None:
+    """끝내고 fix/ 브랜치를 지운다 (만들었으면)."""
+    await state.fixes.move(run["id"], "failed", expect=run["state"], error=error[:1000], **fields)
+    w = fields.get("work") or run.get("work") or {}
+    if w.get("commit") and state.fix_tools:
+        await fixwork.discard_branch(state.fix_tools[1], run["connection"], run["branch"])
+
+
+async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
+    """writing: 모델이 바꿀 부분을 내고, 코드가 적용·파일 검사, 통과하면 fix/ 브랜치에 커밋 → checking.
+    검사에 걸리면 이유를 돌려 다시 쓴다 (attempts 까지)."""
+    fixes: FixRuns = state.fixes
+    _, gw, _ = state.fix_tools
+    w = dict(run.get("work") or {})
+    budget = settings.daily_budget_usd
+    if await state.ledger.spent_today() >= budget or await fixes.spent_today(settings.budget_timezone) >= budget * settings.fix_budget_share:
+        await _fix_fail(state, run, "오늘 수정안에 쓸 LLM 예산을 다 썼습니다")
+        return None
+    got = await gw.read(run["connection"], run["path"], w["base_branch"])
+    if not got:
+        await _fix_fail(state, run, f"{run['path']} 를 읽지 못했습니다 (지워졌거나 옮겨짐)")
+        return None
+    text, sha = got
+    ctx = g.Ctx(toolbox=None, ledger=state.ledger, usage=Usage())  # type: ignore[arg-type]
+    feedback, attempts = run.get("error"), run["attempts"]
+    try:
+        while attempts < settings.fix_max_attempts:
+            attempts += 1
+            resp = await g._llm(ctx, "fix_write", model=settings.fix_model, effort=settings.fix_effort, system=fixwork.WRITE_SYSTEM,
+                                messages=[{"role": "user", "content": fixwork.prompt(run["handoff"], run["path"], w["source"]["kind"],
+                                                                                      w.get("app", ""), text, feedback)}],
+                                output_config={"format": {"type": "json_schema", "schema": fixwork.WRITE_SCHEMA}})
+            if resp.stop_reason == "refusal":
+                feedback = "모델이 이 수정안을 쓰지 않았습니다"
+                break
+            out = json.loads(g._text(resp))
+            if out.get("not_fixable"):
+                feedback = f"이 파일로는 고칠 수 없습니다: {out['not_fixable']}"
+                break
+            try:
+                proposed = fixwork.apply_edits(text, out.get("edits") or [])
+            except fixwork.EditError as e:
+                feedback = str(e)
+                continue
+            r = fixwork.check_file(w["source"]["kind"], text, proposed)
+            if not r.ok:
+                feedback = r.feedback()
+                continue
+            reason = " ".join(str(out.get("reason") or "").split())[:200]
+            base_commit, commit = await fixwork.commit(gw, run["connection"], w["base_branch"], run["branch"], run["path"], proposed,
+                                                       f"fix: {reason} (kube-chatops 수정안 {run['id']})")
+            w.update(reason=reason, changes=[c.text() for c in r.changes], impact=r.impact, base_commit=base_commit, commit=commit,
+                     cost_usd=round(float(w.get("cost_usd") or 0) + ctx.usage.cost_usd, 6))
+            return await fixes.move(run["id"], "checking", expect="writing", note=f"시도 {attempts}", attempts=attempts, base_sha=sha,
+                                    patch=r.diff[:60000], content_hash=hashlib.sha256(proposed.encode()).hexdigest(), work=w)
+    finally:
+        if ctx.usage.cost_usd and "commit" not in w:
+            w["cost_usd"] = round(float(w.get("cost_usd") or 0) + ctx.usage.cost_usd, 6)
+            await fixes.update(run["id"], expect="writing", work=w, attempts=attempts)
+    await _fix_fail(state, run, feedback or "수정안을 쓰지 못했습니다", attempts=attempts, work=w)
+    return None
+
+
+async def _fix_retry(state: Any, run: dict[str, Any], why: str) -> dict[str, Any] | None:
+    """검사·CI 실패: 시도가 남았으면 이유를 들고 writing 으로, 아니면 끝."""
+    if run["attempts"] >= settings.fix_max_attempts:
+        await _fix_fail(state, run, why)
+        return None
+    return await state.fixes.move(run["id"], "writing", expect=run["state"], error=why[:4000], note="검사 실패 → 다시 쓰기")
 
 
 async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
-    """수정 작업 하나를 한 단계씩 진행한다 (4단계 첫 묶음: 대상 찾기까지). 바깥 수단에 닿지 못하면 미뤘다가 다시 (단계 제한 시간을 넘으면 진행기가 끝낸다).
+    """수정 작업 하나를 진행할 수 있는 데까지 진행한다 (설정 수정: 대상 찾기 → 쓰기 → 렌더·dry-run → CI → 준비됨).
+    바깥 수단에 닿지 못하거나 CI 를 기다리면 미뤘다 다시 (단계 제한 시간을 넘으면 진행기가 끝낸다).
     결과는 진행 이벤트로 나가므로 작업 결과는 전달하지 않는다."""
     fixes: FixRuns = state.fixes
     run = await fixes.get(fix_id)
@@ -246,30 +330,61 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
     if not settings.fix_enabled or state.fix_blocked or state.fix_tools is None:
         await fixes.move(fix_id, "stopped", expect=run["state"], note=state.fix_blocked or "수정 기능이 꺼짐")
         return 200, {"fix_run": fix_id, "state": "stopped"}
-    argo, gw = state.fix_tools
-    if run["state"] == "queued":
-        run = await fixes.move(fix_id, "locating", expect="queued") or run
-    if run["state"] == "locating":
-        if run["kind"] != "config":
-            await fixes.move(fix_id, "not_target", expect="locating", error="코드 수정은 아직 준비되지 않았습니다")
-            return 200, {"fix_run": fix_id, "state": "not_target"}
-        try:
-            found = await locate(run["handoff"], argo, gw)
-        except NotTarget as e:
-            await fixes.move(fix_id, "not_target", expect="locating", error=str(e))
-            return 200, {"fix_run": fix_id, "state": "not_target"}
-        except (ArgoUnavailable, GatewayUnavailable) as e:
-            log.warning("대상 찾기 미룸 fix=%s: %s", fix_id, e)
-            raise Defer(60) from e
-        try:
-            run = await fixes.move(fix_id, "writing", expect="locating", note=f"{found.owner.app} → {found.repo}/{found.path}",
-                                   connection=found.connection, repo=found.repo, path=found.path, base_sha=found.base_sha,
-                                   branch=f"fix/{fix_id}") or run
-        except Busy:
-            await fixes.move(fix_id, "failed", expect="locating", error=f"{found.repo}/{found.path} 에 진행 중인 다른 수정안이 있습니다")
-            return 200, {"fix_run": fix_id, "state": "failed"}
-    if run["state"] == "writing":
-        await fixes.move(fix_id, "failed", expect="writing", error="수정안 쓰기가 아직 준비되지 않았습니다")
+    argo, gw, dry = state.fix_tools
+    try:
+        for _ in range(4 * settings.fix_max_attempts + 4):  # 한 작업에서 갈 수 있는 상태 수의 상한
+            if run is None or run["state"] in progress.TERMINAL or run["state"] == "ready":
+                break
+            st = run["state"]
+            if st == "queued":
+                run = await fixes.move(fix_id, "locating", expect="queued")
+            elif st == "locating":
+                if run["kind"] != "config":
+                    await fixes.move(fix_id, "not_target", expect="locating", error="코드 수정은 아직 준비되지 않았습니다")
+                    break
+                try:
+                    found = await locate(run["handoff"], argo, gw)
+                except NotTarget as e:
+                    await fixes.move(fix_id, "not_target", expect="locating", error=str(e))
+                    break
+                s = found.source
+                work = {"app": found.owner.app, "base_branch": found.branch,
+                        "source": {"kind": s.kind, "repo": s.repo, "path": s.path, "revision": s.revision, "position": s.position}}
+                try:
+                    run = await fixes.move(fix_id, "writing", expect="locating", note=f"{found.owner.app} → {found.repo}/{found.path}",
+                                           connection=found.connection, repo=found.repo, path=found.path, base_sha=found.base_sha,
+                                           branch=f"fix/{fix_id}", work=work)
+                except Busy:
+                    await fixes.move(fix_id, "failed", expect="locating", error=f"{found.repo}/{found.path} 에 진행 중인 다른 수정안이 있습니다")
+                    break
+            elif st == "writing":
+                run = await _fix_write(state, run)
+            elif st == "checking":
+                w = run["work"]
+                r = await fixwork.render_check(argo, dry, w["app"], _source(w), w["base_commit"], w["commit"])
+                if not r.ok:
+                    run = await _fix_retry(state, run, r.feedback())
+                    continue
+                w = {**w, "changes": [c.text() for c in r.changes] or w.get("changes"), "impact": r.impact or w.get("impact")}
+                run = await fixes.move(fix_id, "waiting_ci", expect="checking", work=w)
+            elif st == "waiting_ci":
+                checks = ((await gw.connections()).get(run["connection"]) or {}).get("checks") or []
+                result, why = await fixwork.ci_result(gw, run["connection"], run["work"]["commit"], checks)
+                if result == "pending":
+                    raise Defer(progress.next_poll("waiting_ci") or 60)
+                if result == "failure":
+                    run = await _fix_retry(state, run, why)
+                    continue
+                run = await fixes.move(fix_id, "ready", expect="waiting_ci", note="판정 검사 통과")
+            else:
+                break
+    except (ArgoUnavailable, GatewayUnavailable, ApiUnavailable) as e:
+        log.warning("수정안 미룸 fix=%s: %s", fix_id, e)
+        raise Defer(60) from e
+    except GatewayDenied as e:
+        cur = await fixes.get(fix_id)
+        if cur and cur["state"] not in progress.TERMINAL:
+            await _fix_fail(state, cur, f"저장소 연결이 거절했습니다: {e}")
     return 200, {"fix_run": fix_id}
 
 
