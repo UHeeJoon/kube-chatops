@@ -105,7 +105,10 @@ def check_place(place: Any) -> dict[str, str]:
     ch, ts = str(place.get("channel") or ""), str(place.get("ts") or "")
     if not _CHANNEL.match(ch) or not _TS.match(ts):
         raise Invalid("Slack 채널 또는 글 ts 형식이 틀렸습니다")
-    return {"channel": ch, "ts": ts}
+    thread = str(place.get("thread_ts") or "")  # 진행 글이 스레드 댓글이면 그 스레드 (diff 를 같은 스레드에 단다)
+    if thread and not _TS.match(thread):
+        raise Invalid("Slack 스레드 ts 형식이 틀렸습니다")
+    return {"channel": ch, "ts": ts, **({"thread_ts": thread} if thread else {})}
 
 
 def check_id(fix_id: Any) -> str:

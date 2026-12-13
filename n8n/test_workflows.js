@@ -622,3 +622,28 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(!/sec_delete_pod/.test(JSON.stringify(r7.blocks)) && /맨 위 알림 글의 \[격리 파드 지우기\]/.test(all), '보고서: 지우기 버튼은 알림 글에만');
   assert(/\*영향\*\n• 18:17 웹 요청으로 셸 실행/.test(r7.followup.text), '보고서: 나머지 영향은 스레드');
 }
+
+// ── WF-07 수정안 ──
+{
+  const fx = load('wf-07-fix.json');
+  const req = c => run(codeOf(fx, '버튼 정리'), { platform: 'slack', role: 'operator', user_id: 'U1', channel_id: 'C1', thread_id: '1.1', action: c })[0].json;
+  assert(req({ id: 'fix_make', value: '72' }).op === 'make' && req({ id: 'fix_make', value: '72' }).incident_id === 72, '수정안 만들기: 사건 번호');
+  assert(req({ id: 'act_fix_pr', value: '0123456789ab' }).fix_run === '0123456789ab', '진행 글 버튼: 수정안 id');
+  assert(req({ id: 'act_fix_pr', value: '../x' }).op === 'deny', '수정안 id 형식');
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'slack', role: 'viewer', action: { id: 'fix_make', value: '1' } })[0].json.op === 'deny', 'viewer 는 못 누름');
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'kubescope', role: 'operator', action: { id: 'fix_make', value: '1' } })[0].json.op === 'deny', 'KubeScope 에서는 못 누름');
+  const ev = { fix_run: '0123456789ab', state: 'ready', label: '준비됨 · PR 을 올릴지 정해 주세요', attempts: 1, incident_id: 72,
+    place: { channel: 'C1', ts: '2.2', thread_ts: '1.1' }, error: null,
+    buttons: [{ action_id: 'act_fix_pr', text: 'PR 올리기', value: '0123456789ab' }, { action_id: 'act_fix_discard', text: '버리기', value: '0123456789ab' }],
+    detail: { path: 'components/observability/loki/values.yaml', reason: '메모리 한도 1Gi → 2Gi', branch: 'fix/0123456789ab',
+      changes: ['StatefulSet monitoring/loki · limits.memory: 1Gi → 2Gi'], more_changes: 0, impact: ['파드 1개가 다시 뜸'],
+      diff: '--- before\n+++ after\n-  memory: 1Gi\n+  memory: 2Gi\n```' } };
+  const o = run(codeOf(fx, '진행 글 그리기'), { body: ev })[0].json;
+  const t = flat(o);
+  assert(o.channel === 'C1' && o.ts === '2.2' && /준비됨/.test(t) && /limits.memory/.test(t) && /PR 올리기/.test(t), '진행 글: 상태·칸·버튼');
+  assert(o.diff && o.diff.thread_ts === '1.1' && /\+  memory: 2Gi/.test(o.diff.text) && (o.diff.text.match(/```/g) ?? []).length === 2, '준비됨 diff 는 스레드에, 코드 블록 깨지지 않음');
+  const f = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'failed', label: '수정안을 만들지 못함', buttons: [], error: '렌더 결과가 그대로입니다' } })[0].json;
+  assert(!f.diff && /렌더 결과가 그대로/.test(flat(f)) && !f.blocks.some(b => b.type === 'actions'), '실패: 이유, 버튼 없음');
+  const bad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, buttons: [{ action_id: 'sec_delete_pod', text: 'x', value: 'demo/p' }] } })[0].json;
+  assert(!bad.blocks.some(b => b.type === 'actions'), '수정안 버튼이 아닌 것은 그리지 않음');
+}

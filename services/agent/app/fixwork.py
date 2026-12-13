@@ -196,3 +196,42 @@ async def render_check(argo: ArgoCD, dry: DryRun, app: str, source: Any, base_co
             r.errors.append(f"{rid} 서버 dry-run 거절: {why}")
     r.ok = not r.errors
     return r
+
+
+# ── PR ─────────────────────────────────────────────────────────────
+
+def pr_title(run: dict[str, Any]) -> str:
+    w = run.get("work") or {}
+    return f"fix({w.get('app') or run.get('connection')}): {w.get('reason') or run.get('path')}"[:120]
+
+
+def pr_body(run: dict[str, Any], user: str) -> str:
+    """원인, 바뀌는 것, 영향, 검사 기록, 승인자, 되돌리기 (설계의 Diff 형식 · PR)."""
+    w, h = run.get("work") or {}, run.get("handoff") or {}
+    diff = run.get("patch") or ""
+    if diff.count("\n") > 200:
+        diff = "\n".join(diff.splitlines()[:200]) + "\n… (브랜치에서 전체 보기)"
+    lines = [
+        f"kube-chatops 수정안 `{run['id']}`" + (f" · 사건 #{run['incident_id']}" if run.get("incident_id") else ""),
+        "",
+        "## 원인",
+        mask(str(h.get("hypothesis") or "")),
+        "",
+        "## 바뀌는 것",
+        *[f"- `{mask(c)}`" for c in w.get("changes") or []],
+        "",
+        "## 영향",
+        *[f"- {i}" for i in w.get("impact") or ["(없음)"]],
+        "",
+        "## 검사",
+        f"- 파일 검사, Argo CD 렌더 비교, 서버 dry-run, 저장소 판정 검사 통과 (시도 {run.get('attempts', 0)}번)",
+        f"- 반영 확인: `{(h.get('done_when') or {}).get('query', '')}` {(h.get('done_when') or {}).get('op', '')} "
+        f"{(h.get('done_when') or {}).get('threshold', '')} ({(h.get('done_when') or {}).get('window', '')})",
+        "",
+        f"올리기 승인: Slack 사용자 `{user}` · 병합은 사람이 합니다. 되돌리려면 이 PR 을 revert 하세요.",
+        "",
+        "```diff",
+        mask(diff),
+        "```",
+    ]
+    return "\n".join(lines)[:60000]

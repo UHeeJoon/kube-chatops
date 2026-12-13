@@ -37,7 +37,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "// chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.\nconst ROLES = {\"U0B330BGTJA\": \"operator\"};\nconst ev = $json.body ?? {};\n// KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).\n// 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.\nconst role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');\nlet mode = 'route', reply = '';\nif (role === 'none') {\n  mode = 'reply';\n  reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${ev.user_id}\\` 등록을 요청하세요.`;\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {\n  mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {\n  mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)\n} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {\n  mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)\n} else if (ev.type === 'button_click') {\n  mode = 'reply';\n  reply = '승인 버튼 처리는 아직 준비 중입니다.';\n} else if ((t => t.length <= 20 && /^(사건|보고서|incidents?)(\\s|$)/i.test(t) && (/목록|기록|list|\\d/i.test(t) || /^\\S+$/.test(t)))((ev.text ?? '').trim())) {\n  // \"사건 목록\", \"사건 목록 조회\", \"사건 12 보여줘\" 처럼 뒤에 말이 붙거나 오타가 있어도 조회로 본다 (짧은 글만)\n  mode = 'incident';  // 사건 기록 조회 (agent DB, LLM 을 부르지 않는다)\n} else if (!(ev.text ?? '').trim()) {\n  mode = 'reply';\n  reply = '무엇을 도와드릴까요? 예: \"주문 조회가 느려졌어요, 원인 확인해줘\"';\n}\nreturn [{ json: { ...ev, role, mode, reply, started_at: Date.now() } }];"
+        "jsCode": "// chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.\nconst ROLES = {\"U0B330BGTJA\": \"operator\"};\nconst ev = $json.body ?? {};\n// KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).\n// 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.\nconst role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');\nlet mode = 'route', reply = '';\nif (role === 'none') {\n  mode = 'reply';\n  reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${ev.user_id}\\` 등록을 요청하세요.`;\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {\n  mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)\n} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {\n  mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)\n} else if (ev.type === 'button_click' && /^(fix_make$|act_fix_)/.test(String(ev.action?.id ?? ''))) {\n  mode = 'fix';  // 수정안 만들기·진행 글 버튼 → WF-07 (역할 확인은 WF-07 이 한다)\n} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {\n  mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)\n} else if (ev.type === 'button_click') {\n  mode = 'reply';\n  reply = '승인 버튼 처리는 아직 준비 중입니다.';\n} else if ((t => t.length <= 20 && /^(사건|보고서|incidents?)(\\s|$)/i.test(t) && (/목록|기록|list|\\d/i.test(t) || /^\\S+$/.test(t)))((ev.text ?? '').trim())) {\n  // \"사건 목록\", \"사건 목록 조회\", \"사건 12 보여줘\" 처럼 뒤에 말이 붙거나 오타가 있어도 조회로 본다 (짧은 글만)\n  mode = 'incident';  // 사건 기록 조회 (agent DB, LLM 을 부르지 않는다)\n} else if (!(ev.text ?? '').trim()) {\n  mode = 'reply';\n  reply = '무엇을 도와드릴까요? 예: \"주문 조회가 느려졌어요, 원인 확인해줘\"';\n}\nreturn [{ json: { ...ev, role, mode, reply, started_at: Date.now() } }];"
       }
     },
     {
@@ -150,6 +150,60 @@
       ],
       "parameters": {
         "jsCode": "// 사건 목록 또는 사건 하나(마크다운)를 Slack 글로\nconst ev = $('준비').item.json;\nconst res = $json;\nconst kst = t => new Date(t).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });\nconst toSlack = t => String(t ?? '').replace(/\\*\\*(.+?)\\*\\*/g, '*$1*').replace(/^#{1,6}\\s*(.+)$/gm, '*$1*').replace(/^\\s*- /gm, '• ');\nlet reply;\nif (res.statusCode === 404) reply = '그 번호의 사건이 없습니다. `사건 목록` 으로 번호를 확인하세요.';\nelse if (res.statusCode !== 200) reply = `사건 기록을 읽지 못했습니다 (agent ${res.statusCode ?? '연결 실패'}).`;\nelse if (res.body.markdown) {\n  const md = toSlack(res.body.markdown);\n  reply = md.length > 3800 ? md.slice(0, 3800) + '\\n…(길어서 줄임)' : md;\n} else {\n  const sev = { critical: ':red_circle:', warning: ':large_yellow_circle:', ok: ':large_green_circle:' };\n  const rows = (res.body.incidents ?? []).map(i =>\n    `${sev[i.severity] ?? ':white_circle:'} *#${i.id}* ${kst(i.opened_at)} · \\`${i.namespace}\\` · ${String(i.title).slice(0, 80)}\\n      ◦ ${(i.alert_names ?? []).join(', ') || 'Slack 질문'} · 조사 ${i.report_count}회 · $${Number(i.cost_usd).toFixed(2)}`);\n  reply = rows.length ? `*최근 사건* (자세히: \\`사건 번호\\`)\\n${rows.join('\\n')}` : '기록된 사건이 없습니다.';\n}\nreturn [{ json: { ...ev, reply, intent: 'incident' } }];"
+      }
+    },
+    {
+      "id": "8625325e-c768-5ed4-b0f7-cb348160a8c9",
+      "name": "수정안?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        1000
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "19544041-1fa1-5e12-bb51-a1f645d38966",
+              "leftValue": "={{ $json.mode === 'fix' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "39ba4037-ebc0-57fe-930d-f8d65d69dbff",
+      "name": "수정안 (WF-07)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        1000
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "kcwf07fixloop001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
       }
     },
     {
@@ -542,6 +596,24 @@
         [
           {
             "node": "사건 기록",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "수정안?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "수정안?": {
+      "main": [
+        [
+          {
+            "node": "수정안 (WF-07)",
             "type": "main",
             "index": 0
           }

@@ -127,3 +127,14 @@ def test_render_check_runs_dry_run_on_changed():
     assert not r.ok and "dry-run 거절" in r.feedback()
     r = asyncio.run(fixwork.render_check(FakeArgo([cm("1")], [cm("1")]), FakeDry(), "app", src, "b", "a"))
     assert not r.ok and "그대로" in r.feedback()
+
+
+def test_pr_text():
+    run = {"id": "0123456789ab", "incident_id": 72, "connection": "platform", "path": "v.yaml", "attempts": 2,
+           "patch": "--- before\n+++ after\n-  memory: 1Gi\n+  memory: 2Gi\n",
+           "handoff": {"hypothesis": "loki 가 OOMKilled (password: hunter2hunter2)", "done_when": {"query": "q", "op": "<", "threshold": 0.8, "window": "30m"}},
+           "work": {"app": "loki", "reason": "메모리 한도 1Gi → 2Gi", "changes": ["StatefulSet monitoring/loki · limits.memory: 1Gi → 2Gi"],
+                    "impact": ["파드 1개가 다시 뜸"]}}
+    assert fixwork.pr_title(run) == "fix(loki): 메모리 한도 1Gi → 2Gi"
+    body = fixwork.pr_body(run, "U1")
+    assert "사건 #72" in body and "limits.memory" in body and "+  memory: 2Gi" in body and "U1" in body and "hunter2" not in body
