@@ -116,7 +116,9 @@ async def test_work_is_kept_updated_and_priced(f, pool):
     assert (await f.update(a["id"], expect="writing", attempts=2, work={**w, "cost_usd": 0.5}))["attempts"] == 2
     assert await f.update(a["id"], expect="checking", attempts=3) is None  # 상태가 다르면 바꾸지 않음
     assert await f.spent_today("Asia/Seoul") == pytest.approx(0.5)
-    row = await f.move(a["id"], "checking", expect="writing", patch="--- a\n+++ b\n", work={**w, "cost_usd": 0.5, "commit": "c2"})
+    row = await f.move(a["id"], "checking", expect="writing", patch="--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n", work={**w, "cost_usd": 0.5, "commit": "c2"})
     from app import progress
     d = progress.event(row)["detail"]
-    assert d["app"] == "loki" and d["commit"] == "c2" and d["diff"].startswith("--- a")
+    # 보여 주는 diff 는 머리 줄 대신 주석 한 줄 (저장한 patch 는 그대로)
+    assert d["app"] == "loki" and d["commit"] == "c2" and d["diff"].splitlines()[1:] == ["-x", "+y"] and d["diff"].startswith("# ")
+    assert row["patch"].startswith("--- a")
