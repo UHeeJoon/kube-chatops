@@ -73,6 +73,11 @@ async fn session(app: &Arc<App>) -> Result<String, String> {
                             tokio::spawn(events::on_event(app.clone(), event));
                         }
                     }
+                    Some("slash_commands") => {
+                        if let Some(payload) = env.get("payload").cloned() {
+                            tokio::spawn(events::on_command(app.clone(), payload));
+                        }
+                    }
                     Some("interactive") => {
                         if let Some(payload) = env.get("payload").cloned() {
                             tokio::spawn(events::on_action(app.clone(), payload));

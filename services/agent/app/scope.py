@@ -193,7 +193,7 @@ def promql_outside(query: str, allowed: list[str]) -> str | None:
 def note_bot(scope: AgentScope) -> str:
     """봇 권한으로 묻는 질문 앞에 붙인다. 범위 밖이 필요하면 계정 연결을 안내하게 한다."""
     return (f"[조회 범위 — 봇 권한 (묻는 사람의 Slack 계정이 KubeScope 에 연결되지 않음). 리소스·로그·지표: {_list(scope.namespaces)}. "
-            "범위 밖이 필요하면 볼 권한이 없다고 답하고, Slack 에서 `@봇 계정 연결` 로 본인 권한을 쓸 수 있다고 안내한다.]")
+            "범위 밖이 필요하면 볼 권한이 없다고 답하고, Slack 에서 `/kube 연결` 로 KubeScope 계정을 연결하면 본인 권한으로 조회할 수 있다고 안내한다.]")
 
 
 def note(scope: AgentScope) -> str:
