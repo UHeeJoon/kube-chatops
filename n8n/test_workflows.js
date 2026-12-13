@@ -644,7 +644,13 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const o = run(codeOf(fx, '진행 글 그리기'), { body: ev })[0].json;
   const t = flat(o);
   assert(o.channel === 'C1' && o.ts === '2.2' && /준비됨/.test(t) && /limits.memory/.test(t) && /PR 올리기/.test(t), '진행 글: 상태·칸·버튼');
-  assert(o.diff && o.diff.thread_ts === '1.1' && /\+  memory: 2Gi/.test(o.diff.text) && (o.diff.text.match(/```/g) ?? []).length === 2, '준비됨 diff 는 스레드에, 코드 블록 깨지지 않음');
+  assert(!o.diff && /\+  memory: 2Gi/.test(t) && (t.match(/```/g) ?? []).length === 2, '짧은 diff 는 글 안에, 코드 블록 깨지지 않음, 스레드에 안 닮');
+  const chk = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'checking', label: '수정안을 검사하는 중',
+    buttons: [{ action_id: 'act_fix_discard', text: '버리기', value: '0123456789ab' }] } })[0].json;
+  assert(/\+  memory: 2Gi/.test(flat(chk)) && /검사 중/.test(flat(chk)) && /버리기/.test(flat(chk)) && !chk.blocks.some(b => (b.elements ?? []).some(x => x.action_id === 'act_fix_pr')) && !chk.diff, '검사 중: 바뀌는 줄과 [버리기] 를 바로');
+  const long = Array.from({ length: 45 }, (_, i) => `+ line ${i}`).join('\n');
+  const lg = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, detail: { ...ev.detail, diff: long } } })[0].json;
+  assert(/line 29/.test(flat(lg)) && !/line 30\b/.test(lg.blocks.map(b => b.text?.text ?? '').join('\n')) && lg.diff && /line 44/.test(lg.diff.text), '긴 diff: 글에 30줄, 준비됨에 스레드로 전부');
   const f = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'failed', label: '수정안을 만들지 못함', buttons: [], error: '렌더 결과가 그대로입니다' } })[0].json;
   assert(!f.diff && /렌더 결과가 그대로/.test(flat(f)) && !f.blocks.some(b => b.type === 'actions'), '실패: 이유, 버튼 없음');
   const bad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, buttons: [{ action_id: 'sec_delete_pod', text: 'x', value: 'demo/p' }] } })[0].json;

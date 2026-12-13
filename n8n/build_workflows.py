@@ -1971,6 +1971,21 @@ if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
 if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
 if (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* 저장소에서 PR #${e.pr_number} 을 검토·병합하세요.`);
 if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
+// 바뀌는 줄은 쓴 직후(검사 중)부터 글 안에 바로 보여 준다. 사람은 검사를 기다리지 않고 이 안으로 갈지 정한다.
+// 글에는 30줄까지. 더 길면 준비됨에서 스레드에 60줄까지 단다.
+const FENCE = '`'.repeat(3);
+const SHOW = ['checking', 'waiting_ci', 'ready', 'file_changed', 'pr_open'];
+const dl = d?.diff ? String(d.diff).split('\\n') : [];
+const fenced = ls => ls.join('\\n').split(FENCE).join('ʼʼʼ');
+let cut = false;
+if (dl.length && SHOW.includes(e.state)) {
+  let body = fenced(dl.slice(0, 30));
+  cut = dl.length > 30 || body.length > 2600;
+  if (body.length > 2600) body = body.slice(0, 2600);
+  const more = cut ? `\\n… (${dl.length > 30 ? `${dl.length - 30}줄 더, ` : ''}${e.state === 'ready' ? '스레드에' : '준비되면 스레드에'})` : '';
+  const note = ['checking', 'waiting_ci'].includes(e.state) ? ' · 검사 중 (통과하면 [PR 올리기] 가 붙습니다)' : '';
+  blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*바뀌는 줄*${note}\\n${FENCE}\\n${body}\\n${FENCE}${more}` } });
+}
 const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
   act_fix_discard: '이 수정안과 fix 브랜치를 버립니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
   act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };
@@ -1984,12 +1999,11 @@ const tail = [e.incident_id ? `사건 #${e.incident_id}` : null, `수정안 ${co
   d?.branch ? `브랜치 ${code(d.branch)}` : null].filter(Boolean).join(' · ');
 blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: tail }] });
 const place = e.place ?? {};
-// 준비됨: 줄 단위 diff 를 스레드에 (60줄까지, 넘으면 브랜치에서)
-const FENCE = '`'.repeat(3);
+// 준비됨이고 글에 다 못 넣었으면: 스레드에 60줄까지 (넘으면 브랜치에서)
 let diff = null;
-if (e.state === 'ready' && d?.diff && place.channel) {
-  const ls = String(d.diff).split('\\n');
-  const body = ls.slice(0, 60).join('\\n').split(FENCE).join('ʼʼʼ') + (ls.length > 60 ? `\\n… (${ls.length - 60}줄 더, 브랜치 ${d.branch} 에서)` : '');
+if (e.state === 'ready' && cut && place.channel) {
+  const ls = dl;
+  const body = fenced(ls.slice(0, 60)) + (ls.length > 60 ? `\\n… (${ls.length - 60}줄 더, 브랜치 ${d.branch} 에서)` : '');
   diff = { channel: place.channel, thread_ts: place.thread_ts ?? place.ts, text: `*${clip(d.path, 120)}* 바뀌는 줄\\n${FENCE}\\n${body}\\n${FENCE}` };
 }
 return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: head.replace(/[*:`]/g, ''), blocks, diff,
