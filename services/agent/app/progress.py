@@ -116,7 +116,7 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         "incident_id": run.get("incident_id"),
         "error": run.get("error"),
         "pr_number": run.get("pr_number"),
-        # 무엇을 왜 (준비됨부터 Slack 본문·스레드에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
+        # 바꾼 내용 (준비됨부터 Slack 본문·스레드에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
         "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in st.buttons],
     }

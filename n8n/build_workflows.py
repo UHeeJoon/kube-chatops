@@ -1953,7 +1953,7 @@ else if (op === 'use' && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '�
 return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' ? value : null } }];
 """
 FIX_RENDER = """
-// 진행 이벤트 → 진행 글 (머리 한 줄, 무엇을 왜, 칸 5줄, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
+// 진행 이벤트 → 진행 글 (머리 한 줄, 바꾼 내용 한 문장(머리말 없이), 바뀐 곳, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
 const e = $json.body ?? $json;
 const clip = (t, n) => { const x = String(t ?? '').replace(/[<>]/g, ' ').replace(/\\s+/g, ' ').trim(); return x.length > n ? x.slice(0, n - 1) + '…' : x; };
 const code = t => '`' + String(t ?? '').replace(/`/g, "'").slice(0, 160) + '`';
@@ -1964,7 +1964,7 @@ const d = e.detail ?? null;
 const head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${clip(e.label, 80)}` + (d?.path ? ` · ${code(d.path)}` : '');
 const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];
 const lines = [];
-if (d?.reason) lines.push(`*무엇을 왜* ${clip(d.reason, 200)}`);
+if (d?.reason) lines.push(clip(d.reason, 200));
 if (d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
 if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);
 if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
@@ -2048,6 +2048,9 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     if_true(W, "diff 있음?", (2200, 650), "={{ !!$('진행 글 그리기').item.json.diff }}"),
     http(W, "diff 올리기", (2420, 600), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify($('진행 글 그리기').item.json.diff) }}", "gateway"),
+    # 진행 이벤트는 흐름이 끝난 뒤 답한다(lastNode). diff 가 없으면 마지막 노드(IF 거짓)가 항목을 내지 않아
+    # n8n 이 "No item to return" 500 을 주던 것 (12-14 운영 시험) → 거짓 쪽도 항목을 내는 끝 노드로 보낸다.
+    node(W, "diff 없음", "n8n-nodes-base.noOp", 1, (2420, 700), {}),
     code(W, "감사 기록", (2420, 300), FIX_AUDIT),
     call_audit(W, "감사 (WF-99)", (2640, 300)),
 ], links(
@@ -2059,7 +2062,7 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     ("버튼 전달", "고르기 결과"), ("고르기 결과", "고름?"),
     ("고름?", "진행 글 그리기", 0), ("고름?", "고르기 실패 답장", 1), ("고르기 실패 답장", "감사 기록"),
     ("진행 이벤트", "진행 글 그리기"), ("진행 글 그리기", "진행 글 고치기"), ("진행 글 고치기", "diff 있음?"),
-    ("diff 있음?", "diff 올리기", 0), ("진행 글 그리기", "감사 기록"),
+    ("diff 있음?", "diff 올리기", 0), ("diff 있음?", "diff 없음", 1), ("진행 글 그리기", "감사 기록"),
     ("감사 기록", "감사 (WF-99)"),
 ))
 
