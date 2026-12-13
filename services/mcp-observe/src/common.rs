@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -116,29 +117,41 @@ impl Serialize for Counts {
 }
 
 /// 조회를 허용한 네임스페이스. 쿠버네티스 권한과 별개로 코드에서도 막는다 (이중 제한).
+/// 라벨로 정할 때(OBSERVE_NAMESPACE_LABEL)는 main 이 주기적으로 `replace` 한다. 복제본은 같은 목록을 본다.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    allowed: Vec<String>,
+    allowed: Arc<RwLock<Arc<Vec<String>>>>,
 }
 
 impl Scope {
     pub fn new(list: &str) -> Self {
-        Self { allowed: split_list(list) }
+        Self { allowed: Arc::new(RwLock::new(Arc::new(split_list(list)))) }
     }
 
-    pub fn list(&self) -> &[String] {
-        &self.allowed
+    /// 지금 목록. 잠금을 쥐지 않도록 목록 자체(Arc)를 돌려준다.
+    pub fn list(&self) -> Arc<Vec<String>> {
+        match self.allowed.read() {
+            Ok(g) => Arc::clone(&g),
+            Err(p) => Arc::clone(&p.into_inner()),
+        }
     }
 
-    pub fn contains(&self, ns: &str) -> bool {
-        self.allowed.iter().any(|a| a == ns)
+    pub fn replace(&self, mut list: Vec<String>) {
+        list.sort();
+        list.dedup();
+        let list = Arc::new(list);
+        match self.allowed.write() {
+            Ok(mut g) => *g = list,
+            Err(p) => *p.into_inner() = list,
+        }
     }
 
     pub fn check<'n>(&self, ns: &'n str) -> Result<&'n str, ToolError> {
-        if self.contains(ns) {
+        let list = self.list();
+        if list.iter().any(|a| a == ns) {
             Ok(ns)
         } else {
-            Err(ToolError::input(format!("namespace '{ns}' 는 조회할 수 없습니다. 허용: {}", self.allowed.join(", "))))
+            Err(ToolError::input(format!("namespace '{ns}' 는 조회할 수 없습니다. 허용: {}", list.join(", "))))
         }
     }
 }
@@ -257,6 +270,18 @@ pub mod tests {
     /// 범위 검사로 거절됐는지 (백엔드까지 가면 "도구 실행 실패" 가 된다).
     pub fn assert_scope_rejected(tool: &str, ns: &str, out: &str) {
         assert!(out.starts_with("입력 오류") && out.contains("조회할 수 없습니다"), "{tool}(namespace={ns:?}) 가 거절되지 않았다: {out}");
+    }
+
+    #[test]
+    fn scope_replace_is_seen_by_clones() {
+        let s = Scope::new("demo");
+        let c = s.clone();
+        assert!(c.check("demo").is_ok() && c.check("monitoring").is_err());
+        s.replace(vec!["monitoring".into(), "demo".into(), "demo".into()]);
+        assert_eq!(c.list().as_slice(), ["demo", "monitoring"]);
+        assert!(c.check("monitoring").is_ok());
+        s.replace(Vec::new());
+        assert!(c.check("demo").is_err());
     }
 
     #[test]

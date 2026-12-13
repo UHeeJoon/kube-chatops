@@ -657,6 +657,26 @@ fn query(pairs: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
 }
 
+#[derive(Deserialize)]
+struct NamespaceList {
+    items: Vec<NamespaceItem>,
+}
+
+#[derive(Deserialize)]
+struct NamespaceItem {
+    metadata: NamespaceMeta,
+}
+
+#[derive(Deserialize)]
+struct NamespaceMeta {
+    name: String,
+}
+
+fn namespace_names(body: &[u8]) -> Result<Vec<String>, ToolError> {
+    let list: NamespaceList = serde_json::from_slice(body).map_err(ToolError::backend)?;
+    Ok(list.items.into_iter().map(|i| i.metadata.name).collect())
+}
+
 #[tool_router]
 impl K8s {
     pub fn new(client: kube::Client, scope: Scope, metrics: Arc<Metrics>) -> Result<Self, regex::Error> {
@@ -675,6 +695,13 @@ impl K8s {
         } else {
             Err(ToolError::input(format!("{what} 은 쿠버네티스 리소스 이름 형식이어야 합니다 (소문자, 숫자, -, .)")))
         }
+    }
+
+    /// 라벨 선택자가 맞는 네임스페이스 이름 (조회 범위를 라벨로 정할 때). 권한: namespaces list.
+    pub async fn labeled_namespaces(&self, selector: &str) -> Result<Vec<String>, ToolError> {
+        let q: String = form_urlencoded::byte_serialize(selector.as_bytes()).collect();
+        let body = self.get(&format!("/api/v1/namespaces?labelSelector={q}")).await?;
+        namespace_names(&body)
     }
 
     async fn get(&self, path: &str) -> Result<Bytes, ToolError> {
@@ -779,6 +806,14 @@ impl ServerHandler for K8s {
 mod tests {
     use super::*;
     use crate::common::tests::{OUTSIDE, assert_scope_rejected};
+
+    #[test]
+    fn namespace_names_reads_items() {
+        let body =
+            br#"{"kind":"NamespaceList","items":[{"metadata":{"name":"demo","labels":{"a":"b"}}},{"metadata":{"name":"monitoring"}}]}"#;
+        assert_eq!(namespace_names(body).unwrap(), ["demo", "monitoring"]);
+        assert!(namespace_names(b"{}").is_err());
+    }
 
     /// API 서버는 닫힌 포트. 검사를 지나 API 까지 가면 "도구 실행 실패" 가 나서 시험이 실패한다.
     fn server() -> K8s {
