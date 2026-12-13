@@ -153,4 +153,4 @@ def test_bot_scope():
     assert usable("runbook__similar_incidents", bot_scope(""), bot=True)
     assert not usable("k8s__get_events", bot_scope(""), bot=True)
     assert check("nope__tool", {}, s, bot=True)  # 모르는 도구는 막는다
-    assert "계정 연결" in note_bot(s) and "demo, mlops" in note_bot(s)
+    assert "/kube 연결" in note_bot(s) and "demo, mlops" in note_bot(s)

@@ -58,7 +58,13 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
     let user = str_of(event, "user").unwrap_or("");
     let team = str_of(event, "team").or_else(|| str_of(event, "user_team")).unwrap_or("");
     if text == LINK || text == UNLINK {
-        link_command(app, channel, user, team, text == UNLINK).await;
+        let reply = format!(
+            "{}\n다음부터는 `/kube 연결`, `/kube 해제` 로 채널에 글을 남기지 않고 할 수 있습니다.",
+            link_text(app, user, team, text == UNLINK).await
+        );
+        if let Err(e) = app.slack.post_ephemeral(channel, user, &reply).await {
+            log::warn("link reply failed", json!({"error": e.to_string()}));
+        }
         return;
     }
     // 묻는 사람의 KubeScope 권한 (계정을 연결한 사람만). 없으면 n8n·agent 가 봇 권한으로 조회한다.
@@ -86,12 +92,67 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
 const LINK: &str = "계정 연결";
 const UNLINK: &str = "계정 연결 해제";
 
-/// `@봇 계정 연결`: KubeScope 가 만든 10분짜리 일회용 링크를 묻는 사람에게만 보이게 보낸다 (ephemeral).
+/// `/kube` 의 하위 명령.
+#[derive(Debug, PartialEq)]
+enum Command {
+    Link,
+    Unlink,
+    Status,
+    Help,
+    Unknown,
+}
+
+fn parse_command(text: &str) -> Command {
+    match py::strip(text).split_whitespace().next().unwrap_or("") {
+        "연결" | "link" => Command::Link,
+        "해제" | "연결해제" | "unlink" => Command::Unlink,
+        "권한" | "상태" | "whoami" | "status" => Command::Status,
+        "" | "도움" | "도움말" | "help" => Command::Help,
+        _ => Command::Unknown,
+    }
+}
+
+const HELP: &str = "*`/kube` 명령* (답은 본인에게만 보입니다)\n\
+    • `/kube 연결` — KubeScope 계정을 연결합니다. 연결하면 질문을 본인의 KubeScope 권한으로 조회합니다.\n\
+    • `/kube 해제` — 연결을 끊습니다. 질문은 봇 권한으로 조회합니다.\n\
+    • `/kube 권한` — 지금 질문에 쓰이는 권한을 보여 줍니다.\n\
+    질문과 조사는 지금처럼 `@봇 …` 으로 합니다.";
+
+/// Slack 의 slash_commands 하나. 답은 response_url 로 본인에게만 보이게 보낸다 (봇이 없는 채널·DM 에서도 된다).
+pub async fn on_command(app: Arc<App>, payload: Value) {
+    Metrics::inc(&app.metrics.events, &["command"]);
+    let user = str_of(&payload, "user_id").unwrap_or("");
+    let team = str_of(&payload, "team_id").unwrap_or("");
+    let text = match parse_command(str_of(&payload, "text").unwrap_or("")) {
+        Command::Link => link_text(&app, user, team, false).await,
+        Command::Unlink => link_text(&app, user, team, true).await,
+        Command::Status => status_text(&app, user, team).await,
+        Command::Help => HELP.to_string(),
+        Command::Unknown => format!("모르는 명령입니다.\n{HELP}"),
+    };
+    let Some(url) = str_of(&payload, "response_url").filter(|u| is_response_url(u)) else {
+        log::warn("command without response_url", json!({"command": str_of(&payload, "command")}));
+        return;
+    };
+    let body = json!({"response_type": "ephemeral", "text": text});
+    match app.http.post(url).timeout(app.cfg.forward_timeout).json(&body).send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => log::warn("command reply failed", json!({"status": r.status().as_u16()})),
+        Err(e) => log::warn("command reply failed", json!({"error": without_url(&e)})),
+    }
+}
+
+/// response_url 은 Slack 이 준 주소만 부른다.
+fn is_response_url(url: &str) -> bool {
+    url.starts_with("https://hooks.slack.com/")
+}
+
+/// 계정 연결·해제. KubeScope 가 만든 10분짜리 일회용 링크를 묻는 사람에게만 보이게 보낸다.
 /// 링크를 KubeScope 에 로그인한 브라우저에서 열어 확인하면 이 Slack 계정의 질문은 그 사람의 권한으로 조회한다.
 /// 링크는 Slack 사용자 ID 에 묶여 있고 본인에게만 보이므로, 다른 사람이 남의 Slack 계정을 자기 KubeScope 계정에 붙일 수 없다.
-async fn link_command(app: &App, channel: &str, user: &str, team: &str, remove: bool) {
+async fn link_text(app: &App, user: &str, team: &str, remove: bool) -> String {
     let body = json!({"provider": "slack", "team": team, "user": user});
-    let text = if user.is_empty() || team.is_empty() {
+    if user.is_empty() || team.is_empty() {
         "이 메시지에서 Slack 사용자 정보를 읽지 못해 계정 연결을 할 수 없습니다.".to_string()
     } else if remove {
         match app.hook_call(&format!("{}/remove", app.cfg.kubescope_chat_links_url), &body).await {
@@ -118,10 +179,52 @@ async fn link_command(app: &App, channel: &str, user: &str, team: &str, remove: 
                 "지금은 계정 연결을 할 수 없습니다. 잠시 후 다시 시도해 주세요.".to_string()
             }
         }
-    };
-    if let Err(e) = app.slack.post_ephemeral(channel, user, &text).await {
-        log::warn("link reply failed", json!({"error": e.to_string()}));
     }
+}
+
+/// `/kube 권한`: 이어진 KubeScope 사용자와 질문에 쓰일 범위. KubeScope 는 이 확인으로 토큰을 만들지 않는다.
+async fn status_text(app: &App, user: &str, team: &str) -> String {
+    if user.is_empty() || team.is_empty() {
+        return "이 요청에서 Slack 사용자 정보를 읽지 못했습니다.".to_string();
+    }
+    let body = json!({"provider": "slack", "team": team, "user": user});
+    match app.hook_call(&format!("{}/status", app.cfg.kubescope_chat_links_url), &body).await {
+        Ok(v) => describe_status(&v),
+        Err(e) => {
+            log::warn("kubescope link status failed", json!({"error": e}));
+            "지금은 권한을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.".to_string()
+        }
+    }
+}
+
+fn names(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn describe_status(v: &Value) -> String {
+    if v.get("linked") != Some(&Value::Bool(true)) {
+        return "연결된 KubeScope 계정이 없어 질문은 봇 권한으로 조회합니다. `/kube 연결` 로 연결하면 본인의 권한으로 조회합니다."
+            .to_string();
+    }
+    let who = str_of(v, "user").filter(|u| !u.is_empty()).unwrap_or("(이름 없음)");
+    let Some(scope) = v.get("scope").filter(|s| s.is_object()) else {
+        return format!(
+            "KubeScope 사용자 *{who}* 에 연결되어 있습니다. 지금은 조회 범위를 정하지 못해 질문에서 아무것도 조회하지 않습니다."
+        );
+    };
+    let list = |key: &str| {
+        let n = names(scope, key);
+        if n.is_empty() { "없음".to_string() } else { n.join(", ") }
+    };
+    format!(
+        "KubeScope 사용자 *{who}* 에 연결되어 있습니다. 질문은 이 사람의 권한으로 조회합니다.\n\
+         • 리소스·이벤트: {}\n• 로그: {}\n• 사용량: {}\n• 노드 같은 클러스터 리소스: {}\n\
+         실제 조회는 이 가운데 봇에게 열린 네임스페이스로 한 번 더 줄어듭니다.",
+        list("namespaces"),
+        list("logs"),
+        list("metrics"),
+        if scope.get("cluster") == Some(&Value::Bool(true)) { "볼 수 있음" } else { "볼 수 없음" },
+    )
 }
 
 /// Socket Mode 의 interactive(block_actions) 하나.
@@ -271,5 +374,43 @@ pub async fn poll_questions(app: Arc<App>) {
         for a in got.get("actions").and_then(Value::as_array).into_iter().flatten().filter(|a| a.is_object()) {
             act(&app, a).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands() {
+        assert_eq!(parse_command(""), Command::Help);
+        assert_eq!(parse_command("  연결 "), Command::Link);
+        assert_eq!(parse_command("link"), Command::Link);
+        assert_eq!(parse_command("해제"), Command::Unlink);
+        assert_eq!(parse_command("권한"), Command::Status);
+        assert_eq!(parse_command("whoami"), Command::Status);
+        assert_eq!(parse_command("도움"), Command::Help);
+        assert_eq!(parse_command("삭제 pod"), Command::Unknown);
+    }
+
+    #[test]
+    fn only_slack_response_urls() {
+        assert!(is_response_url("https://hooks.slack.com/commands/T1/1/abc"));
+        assert!(!is_response_url("http://hooks.slack.com/commands/T1/1/abc"));
+        assert!(!is_response_url("https://hooks.slack.com.evil.example/x"));
+        assert!(!is_response_url("http://backend.kubescope.svc:8080/hooks/delegations"));
+    }
+
+    #[test]
+    fn describes_status() {
+        assert!(describe_status(&json!({"linked": false})).contains("봇 권한"));
+        let none = describe_status(&json!({"linked": true, "user": "김개발"}));
+        assert!(none.contains("김개발") && none.contains("아무것도 조회하지 않습니다"));
+        let full = describe_status(&json!({"linked": true, "user": "김개발",
+            "scope": {"namespaces": ["demo", "monitoring"], "logs": ["demo"], "metrics": [], "cluster": true}}));
+        assert!(full.contains("리소스·이벤트: demo, monitoring"));
+        assert!(full.contains("로그: demo"));
+        assert!(full.contains("사용량: 없음"));
+        assert!(full.contains("클러스터 리소스: 볼 수 있음"));
     }
 }
