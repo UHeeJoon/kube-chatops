@@ -1972,7 +1972,11 @@ if (!showDiff && d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c
 if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);
 if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
 if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
-if (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* 저장소에서 PR #${e.pr_number} 을 검토·병합하세요.`);
+// PR 링크: 저장소 이름과 번호가 형식에 맞을 때만 (모델이 쓴 글이 아니라 agent 가 저장한 값)
+const prUrl = n => /^[A-Za-z0-9_.-]+[/][A-Za-z0-9_.-]+$/.test(String(d?.repo ?? '')) && Number.isInteger(Number(n)) && Number(n) > 0
+  ? `<https://github.com/${d.repo}/pull/${Number(n)}|PR #${Number(n)}>` : `PR #${n}`;
+if (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* ${prUrl(e.pr_number)} 을 검토·병합하세요.`);
+else if (e.pr_number) lines.push(prUrl(e.pr_number));
 // 바뀌는 줄은 쓴 직후(검사 중)부터 글 안에 바로 보여 준다. 사람은 검사를 기다리지 않고 이 안으로 갈지 정한다.
 // 글에는 30줄까지. 더 길면 준비됨에서 스레드에 60줄까지 단다.
 const FENCE = '`'.repeat(3);

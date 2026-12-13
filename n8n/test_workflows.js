@@ -651,6 +651,10 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const long = Array.from({ length: 45 }, (_, i) => `+ line ${i}`).join('\n');
   const lg = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, detail: { ...ev.detail, diff: long } } })[0].json;
   assert(/line 29/.test(flat(lg)) && !/line 30\b/.test(lg.blocks.map(b => b.text?.text ?? '').join('\n')) && lg.diff && /line 44/.test(lg.diff.text), '긴 diff: 글에 30줄, 준비됨에 스레드로 전부');
+  const pr = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'pr_open', pr_number: 27, buttons: [], detail: { ...ev.detail, repo: 'UHeeJoon/kube-chatops-deploy' } } })[0].json;
+  assert(/<https:\/\/github.com\/UHeeJoon\/kube-chatops-deploy\/pull\/27\|PR #27>/.test(flat(pr)), 'PR 올림: PR 링크');
+  const prBad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'pr_open', pr_number: 27, buttons: [], detail: { ...ev.detail, repo: 'x/y|evil>' } } })[0].json;
+  assert(!/github.com/.test(flat(prBad)) && /PR #27/.test(flat(prBad)), '저장소 이름이 이상하면 링크 없이');
   const f = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'failed', label: '수정안을 만들지 못함', buttons: [], error: '렌더 결과가 그대로입니다' } })[0].json;
   assert(!f.diff && /렌더 결과가 그대로/.test(flat(f)) && !f.blocks.some(b => b.type === 'actions'), '실패: 이유, 버튼 없음');
   const bad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, buttons: [{ action_id: 'sec_delete_pod', text: 'x', value: 'demo/p' }] } })[0].json;
