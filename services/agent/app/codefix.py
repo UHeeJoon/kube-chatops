@@ -54,13 +54,14 @@ def workload_images(manifests: list[dict[str, Any]], owner: Owner) -> list[str]:
 
 
 def code_connection(conns: dict[str, dict[str, Any]], image: str) -> tuple[str, dict[str, Any], str] | None:
-    """이미지 짝이 맞는 코드 연결: (이름, 연결, 경로)."""
+    """이미지 짝이 맞는 코드 연결: (이름, 연결, 경로). 짝의 이미지 이름은 전체 또는 끝부분 (kube-chatops/demo-app)."""
     want = image_name(image)
     for name, c in sorted(conns.items()):
         if c.get("role") != "code" or not (c.get("agent") or {}).get("usable", True):
             continue
         for img, path in (c.get("images") or {}).items():
-            if image_name(img) == want:
+            key = image_name(img)  # 전체 이름(ghcr.io/o/x) 또는 레지스트리를 뺀 끝부분(o/x)
+            if want == key or want.endswith("/" + key):
                 return name, c, str(path).strip("/")
     return None
 

@@ -24,6 +24,9 @@ def test_workload_images_and_connection():
     name, _, prefix = codefix.code_connection(conns, images[0])
     assert (name, prefix) == ("demo-code", "demo/demo-app")
     assert codefix.code_connection(conns, "ghcr.io/o/other@sha256:1") is None
+    short = {"demo-code": {"role": "code", "images": {"kube-chatops/demo-app": "demo/demo-app"}}}
+    assert codefix.code_connection(short, images[0])[2] == "demo/demo-app"
+    assert codefix.code_connection(short, "ghcr.io/x/not-kube-chatops/demo-app@sha256:1") is None
 
 
 def test_frames_and_pick():
