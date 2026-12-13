@@ -46,7 +46,7 @@ HANDOFF_TOOL = {
             "frames": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["file", "line", "function"],
                                                   "properties": {"file": {"type": "string"}, "line": {"type": "integer"}, "function": {"type": "string"}}}},
             "done_when": {"type": "object", "additionalProperties": False, "required": ["language", "query", "op", "threshold", "window"],
-                          "properties": {"language": {"type": "string", "enum": ["promql", "logql"]}, "query": {"type": "string"},
+                          "properties": {"language": {"type": "string", "enum": ["promql"]}, "query": {"type": "string"},
                                          "op": {"type": "string", "enum": ["<", "<=", ">", ">="]}, "threshold": {"type": "number"},
                                          "window": {"type": "string", "description": "예: 15m, 1h"}}},
         },
@@ -59,7 +59,8 @@ PROMPT = """\
   - category: config | backend | frontend. targets: 조사에서 실제로 본 리소스 (kind, namespace, name).
   - hypothesis: 한 문장 (예: "평소 사용 870Mi 가 한도 1Gi 의 85%"). evidence: 숫자·요약만, 로그 원문을 옮기지 않습니다 (source 는 도구 이름, at 은 KST HH:MM).
   - frames: 코드면 스택 추적에서 본 파일·줄·함수 (본 것만). 설정이면 빈 배열.
-  - done_when: 고친 뒤 나아졌는지 볼 질의 하나와 기준 (예: promql, 메모리 사용률 질의, "<", 0.8, "30m").
+  - done_when: 고친 뒤 나아졌는지 볼 PromQL 하나와 기준 (예: promql, 메모리 사용률 질의, "<", 0.8, "30m"). 값이 하나로 나오는 질의로,
+    지표마다 대상 네임스페이스 조건을 넣습니다 (범위 선택 [5m] 은 rate() 같은 함수 안에서만). 창은 60m 까지 봅니다.
 """
 
 
@@ -94,7 +95,7 @@ def build(raw: Any, *, security: bool) -> dict[str, Any] | None:
                 frames.append({"file": f["file"], "line": f["line"], "function": fn if _FUNC.match(fn) else ""})
     dw = raw.get("done_when")
     done_when = None
-    if (isinstance(dw, dict) and dw.get("language") in ("promql", "logql") and dw.get("op") in ("<", "<=", ">", ">=")
+    if (isinstance(dw, dict) and dw.get("language") == "promql" and dw.get("op") in ("<", "<=", ">", ">=")
             and isinstance(dw.get("threshold"), (int, float)) and _WINDOW.match(str(dw.get("window", ""))) and 0 < len(str(dw.get("query", ""))) <= 500):
         done_when = {"language": dw["language"], "query": str(dw["query"]), "op": dw["op"], "threshold": float(dw["threshold"]), "window": dw["window"]}
     if done_when is None:  # 반영 확인 기준이 없으면 끝을 판정할 수 없다
