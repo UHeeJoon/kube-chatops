@@ -71,12 +71,14 @@ SCHEMA = (
     f"create unique index if not exists fix_runs_one_per_file on fix_runs (repo, path) where repo is not null and state not in {_TERMINAL_SQL}",
     f"create index if not exists fix_runs_open on fix_runs (state_at) where state not in {_TERMINAL_SQL}",
     "create index if not exists fix_runs_unnotified on fix_runs (id) where notified_state is distinct from state",
+    # 수정안 만들기의 진행 정보 (앱·소스, 기준·수정 커밋, 이유, 바뀌는 칸, 영향, 비용)
+    "alter table fix_runs add column if not exists work jsonb not null default '{}'",
 )
 
 COLUMNS = ("id, incident_id, kind, state, state_at, handoff, place, created_by, connection, repo, path, base_sha, branch, attempts, "
-           "content_hash, ci_run_id, pr_number, error, history, notified_state, created_at")
+           "patch, content_hash, ci_run_id, pr_number, error, history, notified_state, created_at, work")
 # 상태 이동 때 함께 바꿀 수 있는 칸
-FIELDS = frozenset({"connection", "repo", "path", "base_sha", "branch", "attempts", "patch", "content_hash", "ci_run_id", "pr_number", "error"})
+FIELDS = frozenset({"connection", "repo", "path", "base_sha", "branch", "attempts", "patch", "content_hash", "ci_run_id", "pr_number", "error", "work"})
 
 
 class Invalid(ValueError):
@@ -126,6 +128,14 @@ class FixRuns:
             for stmt in SCHEMA:
                 await conn.execute(stmt)
 
+    async def spent_today(self, tz: str) -> float:
+        """오늘 수정안 만들기에 쓴 LLM 비용 (work.cost_usd 합)."""
+        async with self.pool.connection() as conn:
+            row = await (await conn.execute(
+                "select coalesce(sum((work->>'cost_usd')::float8), 0) as c from fix_runs "
+                "where created_at >= date_trunc('day', now() at time zone %(tz)s) at time zone %(tz)s", {"tz": tz})).fetchone()
+        return float(row["c"] if isinstance(row, dict) else row[0])
+
     async def create(self, *, incident_id: int | None, kind: str, handoff: dict[str, Any], place: Any, user: str) -> dict[str, Any]:
         if kind not in ("config", "code"):
             raise Invalid("kind 는 config 또는 code 입니다")
@@ -151,6 +161,18 @@ class FixRuns:
         async with self.pool.connection() as conn:
             return await (await conn.execute(f"select {COLUMNS} from fix_runs where id = %s", (check_id(fix_id),))).fetchone()
 
+    async def update(self, fix_id: Any, *, expect: str, **fields: Any) -> dict[str, Any] | None:
+        """상태는 그대로 두고 칸만 바꾼다 (지금 상태가 expect 일 때만). 진행 중의 시도 수·비용 기록용."""
+        bad = set(fields) - FIELDS
+        if bad or not fields:
+            raise ValueError(f"바꿀 수 없는 칸: {sorted(bad)}")
+        fields = {k: Jsonb(v) if isinstance(v, dict | list) else v for k, v in fields.items()}
+        sets = ", ".join(f"{k} = %({k})s" for k in fields)
+        async with self.pool.connection() as conn:
+            return await (await conn.execute(
+                f"update fix_runs set {sets}, updated_at = now() where id = %(id)s and state = %(st)s returning {COLUMNS}",
+                {"id": check_id(fix_id), "st": expect, **fields})).fetchone()
+
     async def move(self, fix_id: Any, dst: str, *, expect: str | frozenset[str] | set[str], note: str = "", by: str = "", **fields: Any) -> dict[str, Any] | None:
         """지금 상태가 expect 일 때만 dst 로 옮긴다. 옮겼으면 새 행, 아니면(이미 다른 곳으로 감) None.
         같은 저장소·파일의 다른 수정안이 진행 중이면 Busy."""
@@ -161,6 +183,7 @@ class FixRuns:
         bad = set(fields) - FIELDS
         if bad:
             raise ValueError(f"바꿀 수 없는 칸: {sorted(bad)}")
+        fields = {k: Jsonb(v) if isinstance(v, dict | list) else v for k, v in fields.items()}
         sets = "".join(f", {k} = %({k})s" for k in fields)
         entry = {"to": dst, **({"note": note[:300]} if note else {}), **({"by": by[:64]} if by else {})}
         params = {"id": check_id(fix_id), "dst": dst, "srcs": sorted(srcs), "entry": Jsonb([entry]), **fields}

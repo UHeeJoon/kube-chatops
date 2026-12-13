@@ -1,0 +1,129 @@
+import asyncio
+import base64
+
+import pytest
+
+from app import fixwork
+from app.argocd import Source
+from app.gateway import Denied
+
+DEPLOY = """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/o/demo-app@sha256:aaaa
+          resources:
+            limits: { memory: 256Mi } # 12-01 측정
+"""
+
+
+def test_apply_edits_needs_unique_find_and_keeps_comments():
+    out = fixwork.apply_edits(DEPLOY, [{"find": "memory: 256Mi", "replace": "memory: 512Mi"}])
+    assert "memory: 512Mi } # 12-01 측정" in out
+    with pytest.raises(fixwork.EditError, match="0번"):
+        fixwork.apply_edits(DEPLOY, [{"find": "memory: 1Gi", "replace": "x"}])
+    with pytest.raises(fixwork.EditError, match="2번"):
+        fixwork.apply_edits("a: 1\nb: 1\n", [{"find": ": 1", "replace": ": 2"}])
+    with pytest.raises(fixwork.EditError, match="가려진"):
+        fixwork.apply_edits("token: ••••\n", [{"find": "token: ••••", "replace": "token: x"}])
+    with pytest.raises(fixwork.EditError):
+        fixwork.apply_edits(DEPLOY, [])
+
+
+def test_check_file_manifest_and_values():
+    ok = fixwork.check_file("dir", DEPLOY, DEPLOY.replace("256Mi", "512Mi"))
+    assert ok.ok and ok.changes and "512Mi" in ok.diff
+    bad = fixwork.check_file("dir", DEPLOY, DEPLOY.replace("256Mi", "8Gi"))
+    assert not bad.ok
+    assert fixwork.check_file("values", "a: 1\n", "a: 2\n").ok
+    assert not fixwork.check_file("values", "a: 1\n", "a: [\n").ok
+    assert not fixwork.check_file("values", "a: 1\n", "a: 1\n").ok
+
+
+def test_prompt_masks_secrets():
+    p = fixwork.prompt({"category": "config"}, "x.yaml", "values", "loki", "password: hunter2hunter2\n", "token: abcdefghij")
+    assert "hunter2" not in p and "abcdefghij" not in p and "••••" in p
+
+
+class FakeGw:
+    def __init__(self, runs=None, log=None):
+        self.calls, self.refs, self.files = [], {"main": "base1"}, {"demo/d.yaml": ("old", "blob1")}
+        self._runs, self._log = runs or [], log
+
+    async def github(self, method, conn, rest, params=None, body=None):
+        self.calls.append((method, rest, body))
+        if rest.startswith("git/ref/heads/"):
+            b = rest.removeprefix("git/ref/heads/")
+            if b not in self.refs:
+                raise Denied("Not Found")
+            return {"object": {"sha": self.refs[b]}}
+        if method == "POST" and rest == "git/refs":
+            self.refs[body["ref"].removeprefix("refs/heads/")] = body["sha"]
+            return {}
+        if method == "PUT":
+            assert body["sha"] == "blob1" and body["branch"] == "fix/abc"
+            assert base64.b64decode(body["content"]).decode() == "new"
+            return {"commit": {"sha": "c2"}}
+        if rest.endswith("/check-runs"):
+            return {"check_runs": self._runs}
+        if rest.endswith("/logs"):
+            return {"tail": "FAIL x\npassword=supersecret1"}
+        raise AssertionError(rest)
+
+    async def read(self, conn, path, ref=None):
+        return self.files.get(path)
+
+
+def test_commit_creates_branch_from_base_once():
+    gw = FakeGw()
+    assert asyncio.run(fixwork.commit(gw, "workloads", "main", "fix/abc", "demo/d.yaml", "new", "m")) == ("base1", "c2")
+    assert [c[0] for c in gw.calls].count("POST") == 1
+    asyncio.run(fixwork.commit(gw, "workloads", "main", "fix/abc", "demo/d.yaml", "new", "m"))
+    assert [c[0] for c in gw.calls].count("POST") == 1  # 이미 있으면 다시 만들지 않음
+
+
+def test_ci_result():
+    run = lambda n, st="completed", c="success", i=1: {"name": n, "status": st, "conclusion": c, "id": i}  # noqa: E731
+    assert asyncio.run(fixwork.ci_result(FakeGw([run("validate")]), "w", "c2", ["validate", "verify"]))[0] == "pending"
+    assert asyncio.run(fixwork.ci_result(FakeGw([run("validate", "in_progress", None)]), "w", "c2", ["validate"]))[0] == "pending"
+    assert asyncio.run(fixwork.ci_result(FakeGw([run("validate"), run("verify", c="skipped")]), "w", "c2", ["validate", "verify"]))[0] == "success"
+    st, why = asyncio.run(fixwork.ci_result(FakeGw([run("validate", c="failure", i=9)]), "w", "c2", ["validate"]))
+    assert st == "failure" and "validate=failure" in why and "FAIL x" in why and "supersecret1" not in why
+
+
+def cm(v):
+    return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "demo"}, "data": {"k": v}}
+
+
+class FakeArgo:
+    def __init__(self, before, after):
+        self.m = {"b": before, "a": after}
+
+    async def manifests(self, name, *, revision=None, source=None):
+        return self.m[revision]
+
+
+class FakeDry:
+    def __init__(self, ok=True):
+        self.ok, self.applied = ok, []
+
+    async def apply(self, obj):
+        self.applied.append(obj["metadata"]["name"])
+        return self.ok, "" if self.ok else "admission webhook denied"
+
+
+def test_render_check_runs_dry_run_on_changed():
+    src = Source("dir", "o/d", "demo", "release", 0)
+    dry = FakeDry()
+    r = asyncio.run(fixwork.render_check(FakeArgo([cm("1")], [cm("2")]), dry, "app", src, "b", "a"))
+    assert r.ok and dry.applied == ["c"]
+    r = asyncio.run(fixwork.render_check(FakeArgo([cm("1")], [cm("2")]), FakeDry(False), "app", src, "b", "a"))
+    assert not r.ok and "dry-run 거절" in r.feedback()
+    r = asyncio.run(fixwork.render_check(FakeArgo([cm("1")], [cm("1")]), FakeDry(), "app", src, "b", "a"))
+    assert not r.ok and "그대로" in r.feedback()
