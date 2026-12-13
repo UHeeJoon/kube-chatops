@@ -643,12 +643,17 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
           text: { type: 'mrkdwn', text: `\`${m}\` ${APPROVE[a.type][1]}` } } });
     }
   }
-  // 수정안 만들기: agent 가 인계서를 만든 보고서(원인이 설정, 보안 아님)만. 실제로 만들 수 있는지(연결·대상)는 누른 뒤 agent 가 본다.
+  // 수정안 만들기: agent 가 인계서를 만든 보고서(원인이 설정 또는 코드, 보안 아님)만. 실제로 만들 수 있는지(연결·대상)는 누른 뒤 agent 가 본다.
+  // 코드 원인에도 붙인다 (12-14 시험 B: 설정만 보던 탓에 코드 원인 보고서에 버튼이 없었다).
   const incNo = res.body?.incident?.incident_id;
-  if (!noButtons && !security && r.handoff?.category === 'config' && Number.isInteger(incNo)) {
+  const fixKind = r.handoff?.category === 'config' ? 'config' : ['backend', 'frontend'].includes(r.handoff?.category) ? 'code' : null;
+  if (!noButtons && !security && fixKind && Number.isInteger(incNo)) {
+    const fixText = fixKind === 'config'
+      ? '설정 파일 수정안을 만들어 fix 브랜치에서 검사합니다 (렌더 비교, 서버 dry-run, 저장소 CI). 저장소에 바로 반영하지 않고, 준비되면 PR 을 올릴지 묻습니다.'
+      : '코드 수정안과 재현 테스트를 만들어 저장소 CI 로 검사합니다 (재현 테스트가 고치기 전에는 실패하고, 고친 뒤에는 통과해야 함). 저장소에 바로 반영하지 않고, 준비되면 PR 을 올릴지 묻습니다.';
     btns.push({ type: 'button', action_id: 'fix_make', value: String(incNo), text: { type: 'plain_text', text: '수정안 만들기' },
       confirm: { title: { type: 'plain_text', text: '수정안 만들기' }, confirm: { type: 'plain_text', text: '만들기' }, deny: { type: 'plain_text', text: '취소' },
-        text: { type: 'mrkdwn', text: '설정 파일 수정안을 만들어 fix 브랜치에서 검사합니다 (렌더 비교, 서버 dry-run, 저장소 CI). 저장소에 바로 반영하지 않고, 준비되면 PR 을 올릴지 묻습니다.' } } });
+        text: { type: 'mrkdwn', text: fixText } } });
   }
   if (btns.length) blocks.push({ type: 'actions', elements: btns });
   const q = req.quarantine;
