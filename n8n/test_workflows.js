@@ -643,7 +643,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
       diff: '--- before\n+++ after\n-  memory: 1Gi\n+  memory: 2Gi\n```' } };
   const o = run(codeOf(fx, '진행 글 그리기'), { body: ev })[0].json;
   const t = flat(o);
-  assert(o.channel === 'C1' && o.ts === '2.2' && /준비됨/.test(t) && /limits.memory/.test(t) && /PR 올리기/.test(t), '진행 글: 상태·칸·버튼');
+  assert(o.channel === 'C1' && o.ts === '2.2' && /준비됨/.test(t) && !/limits.memory/.test(t) && /PR 올리기/.test(t), '진행 글: 상태·버튼, 바뀌는 줄이 있으면 칸 목록은 뺌');
   assert(!o.diff && /\+  memory: 2Gi/.test(t) && (t.match(/```/g) ?? []).length === 2, '짧은 diff 는 글 안에, 코드 블록 깨지지 않음, 스레드에 안 닮');
   const chk = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'checking', label: '수정안을 검사하는 중',
     buttons: [{ action_id: 'act_fix_discard', text: '버리기', value: '0123456789ab' }] } })[0].json;

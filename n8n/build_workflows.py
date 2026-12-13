@@ -1965,7 +1965,9 @@ const head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${cl
 const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];
 const lines = [];
 if (d?.reason) lines.push(clip(d.reason, 200));
-if (d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
+// 바뀌는 칸 목록(리소스 · 칸 경로)은 길고 읽기 어렵다. 바뀌는 줄을 글에 보여 줄 때는 빼고, 줄이 없을 때만 쓴다.
+const showDiff = !!d?.diff && ['checking', 'waiting_ci', 'ready', 'file_changed', 'pr_open'].includes(e.state);
+if (!showDiff && d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
 if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);
 if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
 if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
@@ -1974,11 +1976,10 @@ if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: l
 // 바뀌는 줄은 쓴 직후(검사 중)부터 글 안에 바로 보여 준다. 사람은 검사를 기다리지 않고 이 안으로 갈지 정한다.
 // 글에는 30줄까지. 더 길면 준비됨에서 스레드에 60줄까지 단다.
 const FENCE = '`'.repeat(3);
-const SHOW = ['checking', 'waiting_ci', 'ready', 'file_changed', 'pr_open'];
 const dl = d?.diff ? String(d.diff).split('\\n') : [];
 const fenced = ls => ls.join('\\n').split(FENCE).join('ʼʼʼ');
 let cut = false;
-if (dl.length && SHOW.includes(e.state)) {
+if (dl.length && showDiff) {
   let body = fenced(dl.slice(0, 30));
   cut = dl.length > 30 || body.length > 2600;
   if (body.length > 2600) body = body.slice(0, 2600);
