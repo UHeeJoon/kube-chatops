@@ -545,7 +545,7 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   result = 'answer';
   const a = toSlack(res.body.answer);
   text = clip(a, 300);
-  blocks = [sect(a), ctx([`${secs}초`, incident, ...warns].filter(Boolean).join(' · '))];
+  blocks = [sect(a), ctx([usage, incident, ...warns].filter(Boolean).join(' · '))];
 } else if (res.statusCode === 200 && res.body?.report) {
   const r = res.body.report;
   result = 'ok';
