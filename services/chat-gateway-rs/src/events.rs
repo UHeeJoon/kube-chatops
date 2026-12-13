@@ -54,6 +54,15 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
     }
     Metrics::inc(&app.metrics.events, &[kind]);
     let thread_ts = str_of(event, "thread_ts").filter(|t| !t.is_empty()).unwrap_or(ts);
+    let text = clean_text(str_of(event, "text").unwrap_or(""));
+    let user = str_of(event, "user").unwrap_or("");
+    let team = str_of(event, "team").or_else(|| str_of(event, "user_team")).unwrap_or("");
+    if text == LINK || text == UNLINK {
+        link_command(app, channel, user, team, text == UNLINK).await;
+        return;
+    }
+    // 묻는 사람의 KubeScope 권한 (계정을 연결한 사람만). 없으면 n8n·agent 가 봇 권한으로 조회한다.
+    let delegation = app.chat_delegation(team, user, &text).await.unwrap_or(Value::Null);
     let payload = json!({
         "platform": "slack",
         "type": "message",
@@ -62,7 +71,8 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
         "channel_id": channel,
         "thread_id": thread_ts,
         "message_ts": ts,
-        "text": clean_text(str_of(event, "text").unwrap_or("")),
+        "text": text,
+        "delegation": delegation,
     });
     // 받았다는 표시. 권한(reactions:write)이 없어도 흐름은 계속
     let _ = app.slack.reactions_add(channel, ts, "eyes").await;
@@ -70,6 +80,47 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
         && let Err(e) = app.slack.post_message(json!({"channel": channel, "thread_ts": thread_ts, "text": BUSY})).await
     {
         log::warn("busy reply failed", json!({"error": e.to_string()}));
+    }
+}
+
+const LINK: &str = "계정 연결";
+const UNLINK: &str = "계정 연결 해제";
+
+/// `@봇 계정 연결`: KubeScope 가 만든 10분짜리 일회용 링크를 묻는 사람에게만 보이게 보낸다 (ephemeral).
+/// 링크를 KubeScope 에 로그인한 브라우저에서 열어 확인하면 이 Slack 계정의 질문은 그 사람의 권한으로 조회한다.
+/// 링크는 Slack 사용자 ID 에 묶여 있고 본인에게만 보이므로, 다른 사람이 남의 Slack 계정을 자기 KubeScope 계정에 붙일 수 없다.
+async fn link_command(app: &App, channel: &str, user: &str, team: &str, remove: bool) {
+    let body = json!({"provider": "slack", "team": team, "user": user});
+    let text = if user.is_empty() || team.is_empty() {
+        "이 메시지에서 Slack 사용자 정보를 읽지 못해 계정 연결을 할 수 없습니다.".to_string()
+    } else if remove {
+        match app.hook_call(&format!("{}/remove", app.cfg.kubescope_chat_links_url), &body).await {
+            Ok(v) if v.get("removed") == Some(&Value::Bool(true)) => {
+                "KubeScope 계정 연결을 끊었습니다. 이제 질문은 봇 권한으로 조회합니다.".to_string()
+            }
+            Ok(_) => "연결된 KubeScope 계정이 없습니다.".to_string(),
+            Err(e) => {
+                log::warn("kubescope unlink failed", json!({"error": e}));
+                "지금은 계정 연결을 끊을 수 없습니다. 잠시 후 다시 시도해 주세요.".to_string()
+            }
+        }
+    } else {
+        match app.hook_call(&app.cfg.kubescope_chat_links_url, &body).await {
+            Ok(v) => match v.get("url").and_then(Value::as_str) {
+                Some(url) => format!(
+                    "KubeScope 에 로그인한 브라우저에서 10분 안에 아래 링크를 열어 확인하면 연결됩니다. \
+                     연결하면 질문을 본인의 KubeScope 권한으로 조회합니다. 링크는 다른 사람에게 보내지 마세요.\n{url}"
+                ),
+                None => "지금은 계정 연결을 할 수 없습니다. 잠시 후 다시 시도해 주세요.".to_string(),
+            },
+            Err(e) => {
+                log::warn("kubescope link failed", json!({"error": e}));
+                "지금은 계정 연결을 할 수 없습니다. 잠시 후 다시 시도해 주세요.".to_string()
+            }
+        }
+    };
+    if let Err(e) = app.slack.post_ephemeral(channel, user, &text).await {
+        log::warn("link reply failed", json!({"error": e.to_string()}));
     }
 }
 

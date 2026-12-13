@@ -209,6 +209,9 @@ assert(enq.retryOnFail === true && enq.maxTries === 3 && /key:/.test(enq.paramet
   const bare = run(codeOf(inv, '조사 요청'), { platform: 'kubescope', channel_id: 'kubescope', thread_id: '5', question: 'q' })[0].json;
   assert(bare.delegation.token === null && Object.keys(bare.delegation.scope).length === 0, 'KubeScope 질문인데 위임 값이 없으면 빈 범위');
   assert(run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q' })[0].json.delegation === null, 'Slack 질문: 위임 없음 (봇 권한)');
+  const linked = run(codeOf(inv, '조사 요청'), { platform: 'slack', channel_id: 'C', thread_id: 'T', question: 'q', delegation: { token: 'kst_s', scope: { namespaces: ['monitoring'] } } })[0].json;
+  assert(linked.delegation.token === 'kst_s' && linked.delegation.scope.namespaces[0] === 'monitoring', 'Slack 질문: 연결된 사람이면 위임 그대로');
+  assert(run(codeOf(inv, '조사 요청'), { platform: 'slack', channel_id: 'C', thread_id: 'T', question: 'q', delegation: 'x' })[0].json.delegation === null, 'Slack 질문: 모양이 틀린 위임은 버림 (봇 권한)');
   assert(/delegation: \$\('조사 요청'\)/.test(enq.parameters.jsonBody) && /req: \{ \.\.\.\$\('조사 요청'\)\.item\.json, delegation: undefined \}/.test(enq.parameters.jsonBody),
     '조사 접수: 위임 값은 요청에만, 되돌려 받는 context 에는 토큰을 넣지 않는다');
 }

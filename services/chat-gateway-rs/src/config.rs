@@ -20,6 +20,9 @@ pub struct Config {
     pub kubescope_hook_url: String,
     pub kubescope_hook_token: String,
     pub kubescope_questions_url: String,
+    /// Slack 계정 ↔ KubeScope 사용자 연결 링크, 질문마다 묻는 사람의 위임 (채널에 묶이지 않은 받는 토큰으로)
+    pub kubescope_chat_links_url: String,
+    pub kubescope_delegations_url: String,
     /// 저장소 연결: 비밀 없는 JSON 파일 + GitHub App. 파일이 없으면 저장소 기능은 꺼진다.
     pub repo_connections_file: String,
     pub github_app_id: String,
@@ -78,6 +81,8 @@ impl Config {
             kubescope_hook_url: or("KUBESCOPE_HOOK_URL", "http://backend.kubescope.svc:8080/hooks/messages"),
             kubescope_hook_token: or("KUBESCOPE_HOOK_TOKEN", ""),
             kubescope_questions_url: or("KUBESCOPE_QUESTIONS_URL", "http://backend.kubescope.svc:8080/hooks/questions"),
+            kubescope_chat_links_url: or("KUBESCOPE_CHAT_LINKS_URL", "http://backend.kubescope.svc:8080/hooks/chat-links"),
+            kubescope_delegations_url: or("KUBESCOPE_DELEGATIONS_URL", "http://backend.kubescope.svc:8080/hooks/delegations"),
             repo_connections_file: or("REPO_CONNECTIONS_FILE", "/config/repos.json"),
             github_app_id: or("GITHUB_APP_ID", ""),
             github_app_private_key: or("GITHUB_APP_PRIVATE_KEY", ""),
