@@ -149,7 +149,7 @@ def pick(files: list[dict[str, Any]], frames: list[dict[str, Any]]) -> list[str]
 WRITE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["files", "reason", "not_fixable"],
+    "required": ["files", "title", "reason", "not_fixable"],
     "properties": {
         "files": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["path", "edits", "content"],
                                              "properties": {
@@ -159,6 +159,7 @@ WRITE_SCHEMA = {
                                                                                       "properties": {"find": {"type": "string"},
                                                                                                      "replace": {"type": "string"}}}},
                                                  "content": {"type": ["string", "null"]}}}},
+        "title": {"type": "string"},
         "reason": {"type": "string"},
         "not_fixable": {"type": ["string", "null"]},
     },
@@ -176,7 +177,8 @@ WRITE_SYSTEM = """너는 앱 코드의 버그를 고치는 수정안을 쓴다. 
 출력:
 - files: 바꾸는 파일마다 path 와, 있는 파일이면 edits (찾을 글 find → 바꿀 글 replace, find 는 그 파일에 정확히 한 번 나와야 함, content 는 null),
   새 파일이면 content (전체 내용, edits 는 빈 배열). 가려진 값(••••)은 find 에 넣지 않는다.
-- reason: 무엇을 왜 고치는지 한 줄 (한국어).
+- title: PR 제목. 40자 안팎 한 줄, 앱 이름과 고친 동작 (예: "demo-app 없는 주문 조회 500 → 404"). 접두어(fix: 등)·마침표 없이.
+- reason: 무엇이 잘못됐고 어떻게 고쳤는지 한두 문장 (한국어, 사람이 읽는 말).
 - not_fixable: 받은 코드로는 원인을 고칠 수 없으면 그 이유 (files 는 비움). 고칠 수 있으면 null.
 지난 시도의 실패 이유(검사, CI 결과와 로그 끝부분)가 있으면 그것을 고친 새 수정안을 낸다 (원본 파일 기준)."""
 

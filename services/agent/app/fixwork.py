@@ -19,6 +19,7 @@ from .argocd import ArgoCD
 from .dryrun import DryRun
 from .gateway import Denied, Gateway
 from .handoff import _SECRETISH
+from .progress import readable_diff
 
 MASK = "••••"
 CI_OK = frozenset({"success", "skipped", "neutral"})
@@ -27,10 +28,11 @@ LOG_FEEDBACK = 3000
 WRITE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["edits", "reason", "not_fixable"],
+    "required": ["edits", "title", "reason", "not_fixable"],
     "properties": {
         "edits": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["find", "replace"],
                                              "properties": {"find": {"type": "string"}, "replace": {"type": "string"}}}},
+        "title": {"type": "string"},
         "reason": {"type": "string"},
         "not_fixable": {"type": ["string", "null"]},
     },
@@ -51,7 +53,8 @@ WRITE_SYSTEM = """너는 쿠버네티스 설정 파일 하나를 고치는 수�
 출력:
 - edits: 파일에서 찾을 글(find)과 바꿀 글(replace). find 는 파일에 정확히 한 번 나오는 글이어야 한다 (앞뒤 줄을 넣어 고유하게).
   들여쓰기·주석을 그대로 두고, 바뀌는 줄 끝에 이유 주석을 붙이지 않는다. 가려진 값(••••)은 find 에 넣지 않는다.
-- reason: 무엇을 왜 바꾸는지 한 줄 (한국어).
+- title: PR 제목. 40자 안팎 한 줄, 앱 이름과 바뀌는 값 (예: "demo-app 메모리 한도 24Mi → 96Mi"). 접두어(fix: 등)·마침표 없이.
+- reason: 왜 이 값으로 바꾸는지 한두 문장 (한국어). 사람이 읽는 말로 쓰고, 이 검사의 규칙(허용 범위, 몇 배까지 등)은 쓰지 않는다.
 - not_fixable: 이 파일로는 원인을 고칠 수 없으면 그 이유 (edits 는 비움). 고칠 수 있으면 null.
 지난 시도의 실패 이유가 있으면 그것을 고친 새 수정안을 낸다 (원본 파일 기준)."""
 
@@ -201,37 +204,47 @@ async def render_check(argo: ArgoCD, dry: DryRun, app: str, source: Any, base_co
 # ── PR ─────────────────────────────────────────────────────────────
 
 def pr_title(run: dict[str, Any]) -> str:
+    """사람이 읽는 짧은 제목: 모델이 쓴 title, 없으면 앱과 파일. 자를 때는 낱말 중간에서 자르지 않는다."""
     w = run.get("work") or {}
-    return f"fix({w.get('app') or run.get('connection')}): {w.get('reason') or run.get('path')}"[:120]
+    t = " ".join(str(w.get("title") or "").split()) or f"{w.get('app') or run.get('connection')} {run.get('path')} 고침"
+    if len(t) > 72:
+        t = t[:72].rsplit(" ", 1)[0] + "…"
+    return t
 
 
 def pr_body(run: dict[str, Any], user: str) -> str:
-    """원인, 바뀌는 것, 영향, 검사 기록, 승인자, 되돌리기 (설계의 Diff 형식 · PR)."""
+    """원인 → 바꾼 내용과 바뀌는 줄 → 영향 → 반영 뒤 확인 → 검사·승인 (설계의 Diff 형식 · PR).
+    칸 경로 목록은 diff 와 겹치고 읽기 어려워 넣지 않는다."""
     w, h = run.get("work") or {}, run.get("handoff") or {}
-    diff = run.get("patch") or ""
+    dw = h.get("done_when") or {}
+    diff = readable_diff(run.get("patch") or "", run.get("path"))
     if diff.count("\n") > 200:
         diff = "\n".join(diff.splitlines()[:200]) + "\n… (브랜치에서 전체 보기)"
     lines = [
-        f"kube-chatops 수정안 `{run['id']}`" + (f" · 사건 #{run['incident_id']}" if run.get("incident_id") else ""),
-        "",
         "## 원인",
         mask(str(h.get("hypothesis") or "")),
         "",
-        "## 바뀌는 것",
-        *[f"- `{mask(c)}`" for c in w.get("changes") or []],
+        "## 바꾼 내용",
+        mask(str(w.get("reason") or "")),
+        "",
+        "```diff",
+        mask(diff).rstrip("\n"),
+        "```",
         "",
         "## 영향",
         *[f"- {i}" for i in w.get("impact") or ["(없음)"]],
         "",
+        "## 반영 뒤 확인",
+        f"병합하면 kube-chatops 가 반영을 기다렸다가 {dw.get('window', '')} 동안 아래 값이 {dw.get('op', '')} {dw.get('threshold', '')} 인지 봅니다. "
+        "나아지지 않으면 Slack 에 [되돌리기] 가 붙습니다.",
+        "",
+        f"`{dw.get('query', '')}`",
+        "",
         "## 검사",
-        f"- 파일 검사, Argo CD 렌더 비교, 서버 dry-run, 저장소 판정 검사 통과 (시도 {run.get('attempts', 0)}번)",
-        f"- 반영 확인: `{(h.get('done_when') or {}).get('query', '')}` {(h.get('done_when') or {}).get('op', '')} "
-        f"{(h.get('done_when') or {}).get('threshold', '')} ({(h.get('done_when') or {}).get('window', '')})",
+        f"파일 검사, Argo CD 렌더 비교, 서버 dry-run, 저장소 CI 통과 (시도 {run.get('attempts', 0)}번).",
         "",
-        f"올리기 승인: Slack 사용자 `{user}` · 병합은 사람이 합니다. 되돌리려면 이 PR 을 revert 하세요.",
-        "",
-        "```diff",
-        mask(diff),
-        "```",
+        "---",
+        f"kube-chatops 수정안 `{run['id']}`" + (f" · 사건 #{run['incident_id']}" if run.get("incident_id") else "")
+        + f" · Slack 에서 `{user}` 가 올림. 병합은 사람이 합니다. 되돌리려면 이 PR 을 revert 하세요.",
     ]
     return "\n".join(lines)[:60000]
