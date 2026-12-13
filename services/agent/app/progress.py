@@ -36,9 +36,10 @@ STATES: dict[str, State] = {
     "queued": _s("수정안을 만들려고 줄 섬", "locating expired" + _END, limit=60),
     "locating": _s("고칠 파일을 찾는 중", "writing not_target" + _END, limit=10),
     "writing": _s("수정안을 쓰는 중", "checking failed" + _END, limit=15),
-    "checking": _s("수정안을 검사하는 중", "writing waiting_ci ready" + _END, limit=15),
+    # 쓴 직후부터 글에 바뀌는 줄을 보여 주고 [버리기] 를 붙인다 (사람은 검사를 기다리지 않고 이 안으로 갈지 정한다)
+    "checking": _s("수정안을 검사하는 중", "writing waiting_ci ready discarded" + _END, limit=15, buttons=("act_fix_discard",)),
     # CI: 설정은 fix/<id> 한 번, 코드는 재현(fix/<id>-repro, 실패해야 함) → 수정(fix/<id>, 통과해야 함)
-    "waiting_ci": _s("저장소 CI 결과를 기다리는 중", "waiting_ci writing ready" + _END, limit=45, poll=60),
+    "waiting_ci": _s("저장소 CI 결과를 기다리는 중", "waiting_ci writing ready discarded" + _END, limit=45, poll=60, buttons=("act_fix_discard",)),
     "ready": _s("준비됨 · PR 을 올릴지 정해 주세요", "pr_open discarded file_changed expired" + _END, limit=24 * 60,
                 buttons=("act_fix_pr", "act_fix_discard")),
     "file_changed": _s("그 사이 파일이 바뀌어 PR 을 올리지 않음", "queued discarded expired", limit=24 * 60, buttons=("act_fix_retry", "act_fix_discard")),
@@ -61,7 +62,7 @@ STATES: dict[str, State] = {
 
 BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기"}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
-BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"ready", "file_changed", "pr_open", "not_improved"}),
+BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
                "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"})}
 BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting"}
 MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
@@ -93,7 +94,8 @@ def on_overdue(state: str) -> str | None:
     s = STATES[state]
     if s.notify_once or state in TERMINAL:
         return None
-    return "expired" if s.buttons or state == "queued" else "failed"
+    # 사람의 결정을 기다리는 상태 = [버리기] 말고 다른 버튼이 있는 상태 (검사 중의 [버리기] 는 기다림이 아니다)
+    return "expired" if state == "queued" or any(b != "act_fix_discard" for b in s.buttons) else "failed"
 
 
 def next_poll(state: str) -> float | None:
@@ -116,7 +118,7 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         "incident_id": run.get("incident_id"),
         "error": run.get("error"),
         "pr_number": run.get("pr_number"),
-        # 바꾼 내용 (준비됨부터 Slack 본문·스레드에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
+        # 바꾼 내용 (쓴 직후부터 Slack 본문에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
         "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in st.buttons],
     }

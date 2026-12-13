@@ -48,3 +48,12 @@ def test_event_carries_only_the_id_on_buttons():
     assert ev["label"].startswith("준비됨") and not ev["terminal"]
     assert [(b["action_id"], b["value"]) for b in ev["buttons"]] == [("act_fix_pr", "0123456789ab"), ("act_fix_discard", "0123456789ab")]
     assert all(b["action_id"].startswith("act_") for b in ev["buttons"])  # KubeScope·gateway 의 버튼 허용 규칙 안
+
+
+def test_checking_shows_discard_and_still_fails_on_overdue():
+    # 쓴 직후부터 [버리기] 를 붙이지만, 검사 중의 제한 시간 넘김은 사람 기다림(만료)이 아니라 실패다
+    for st in ("checking", "waiting_ci"):
+        assert pg.STATES[st].buttons == ("act_fix_discard",)
+        assert pg.can(st, "discarded") and st in pg.BUTTON_FROM["act_fix_discard"]
+        assert pg.on_overdue(st) == "failed"
+    assert "checking" not in pg.BUTTON_FROM["act_fix_pr"]

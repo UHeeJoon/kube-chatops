@@ -874,6 +874,8 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
             out = await _fix_open_revert(request.app.state, gw, out, str(body.get("user_id") or ""))
         elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다
             await fixwork.discard_branch(gw, out["connection"], out["branch"])
+            if (out.get("work") or {}).get("repro_commit"):  # 코드 수정의 재현 브랜치 (검사 중에 버려도)
+                await fixwork.discard_branch(gw, out["connection"], f"{out['branch']}-repro")
     # 다시 만들기는 처음부터, PR·되돌리기 PR 은 병합을 기다리는 진행기로: 같은 수정안을 대기열에 다시 넣는다
     if out["state"] == "queued" or (out["state"] == "pr_open" and out.get("pr_number")) or \
             (out["state"] == "reverting" and (out.get("work") or {}).get("revert_pr")):
