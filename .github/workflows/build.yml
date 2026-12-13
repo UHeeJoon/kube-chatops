@@ -108,6 +108,7 @@ jobs:
     needs: [test, build]
     if: ${{ !cancelled() && needs.test.result == 'success' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
+    environment: deploy-bump # 배포 키는 main 에서만 쓰는 environment 비밀 (fix/ 브랜치 CI 에서 못 읽음)
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
