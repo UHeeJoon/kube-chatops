@@ -124,6 +124,9 @@ async def lifespan(app: FastAPI):
     fixes.start(_deliver_fix_event)
     # 바깥 수단(Argo CD·gateway 토큰, dry-run 계정)은 꺼져 있어도 확인해 로그로 남긴다 (켜기 전에 연결을 확인할 수 있게)
     app.state.fix_tools, app.state.fix_blocked = await _fix_tools()
+    if settings.fix_enabled and not app.state.fix_blocked:
+        # 인계서 칸을 붙인 보고서 도구를 API 가 받는지 먼저 본다. 거절하면 조사는 원래 도구로 계속하고 수정안만 막는다.
+        app.state.fix_blocked = await g.enable_handoff()
     log.info("수정안 루프 %s, 바깥 수단 %s", "켜짐" if settings.fix_enabled else "꺼짐",
              ("못 씀: " + app.state.fix_blocked) if app.state.fix_blocked else "준비됨")
     start_http_server(settings.metrics_port)

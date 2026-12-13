@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import operator
 import time
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ LIGHT_ALERTS = frozenset(a.strip() for a in settings.light_alerts.split(",") if 
 PREFETCH = Counter("agent_prefetch_total", "알림 조사의 선조회 결과 (런북을 붙였나, 확인 항목을 미리 실행했나)", ["alertname", "runbook", "checks"])
 UNVERIFIED_REFS = Counter("agent_unverified_references_total", "보고서의 참고 항목 가운데 조회 기록에 없던 것")
 
+log = logging.getLogger(__name__)
 tracer = trace.get_tracer("agent.graph")
 client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key.get_secret_value(), max_retries=2, timeout=120.0)
 
@@ -69,11 +71,25 @@ FALLBACK = {"betas": ["server-side-fallback-2026-07-01", "thinking-binding-contr
 # 도구 정의와 시스템 프롬프트는 요청마다 같다 → 여기까지를 길게(기본 1시간) 캐시한다. 대화 쪽 자동 캐시(5분)보다 앞에 있어야 한다.
 SYSTEM_CACHE = {"type": "ephemeral", "ttl": "1h"} if settings.system_cache_ttl == "1h" else {"type": "ephemeral"}
 # 수정안 루프를 켜면 보고서에 인계서를 함께 쓰게 한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
-if settings.fix_enabled:
-    REPORT_TOOL = with_handoff(REPORT_TOOL, _handoff.HANDOFF_SCHEMA)
-    INVESTIGATE_SYSTEM = INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT
+# API 가 받는지는 뜰 때 enable_handoff() 가 작은 호출로 확인한 뒤에만 바꾼다 (12-13: 켜자마자 모든 조사가 400 이던 일).
 SYSTEM_BLOCKS = [{"type": "text", "text": INVESTIGATE_SYSTEM, "cache_control": SYSTEM_CACHE}]
 REPORT = REPORT_TOOL["name"]
+
+
+async def enable_handoff() -> str | None:
+    """보고서 도구에 인계서 칸, 시스템 프롬프트에 인계서 안내를 더해 API 에 한 번 보내 본다 (조사 모델, effort low, 짧은 답).
+    받으면 바꾸고 None, 거절하면 지금 도구 그대로 두고 그 이유."""
+    global REPORT_TOOL, SYSTEM_BLOCKS
+    tool = with_handoff(REPORT_TOOL, _handoff.HANDOFF_SCHEMA)
+    blocks = [{"type": "text", "text": INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT, "cache_control": SYSTEM_CACHE}]
+    try:
+        await client.beta.messages.create(model=settings.model, max_tokens=64, system=blocks, tools=[tool],
+                                          messages=[{"role": "user", "content": "연결 확인입니다. 도구를 부르지 말고 '확인' 이라고만 답하세요."}],
+                                          output_config={"effort": "low"}, **FALLBACK)
+    except anthropic.BadRequestError as e:
+        return f"API 가 인계서를 붙인 보고서 도구를 거절함: {e.message[:300]}"
+    REPORT_TOOL, SYSTEM_BLOCKS = tool, blocks
+    return None
 
 
 class State(TypedDict, total=False):
@@ -105,16 +121,20 @@ class Ctx:
 
 async def _llm(ctx: Ctx, endpoint: str, *, model: str, effort: str, system: Any, messages: list, **kw: Any):
     with tracer.start_as_current_span(f"llm {endpoint}", attributes={"llm.model": model, "llm.effort": effort}):
-        resp = await client.beta.messages.create(
-            model=model,
-            max_tokens=16000,
-            system=system,
-            messages=messages,
-            output_config={"effort": effort, **kw.pop("output_config", {})},
-            cache_control={"type": "ephemeral"},  # 대화 끝부분 자동 캐시 (시스템 끝 지점과 함께 2개)
-            **({} if "haiku" in model else FALLBACK),
-            **kw,
-        )
+        try:
+            resp = await client.beta.messages.create(
+                model=model,
+                max_tokens=16000,
+                system=system,
+                messages=messages,
+                output_config={"effort": effort, **kw.pop("output_config", {})},
+                cache_control={"type": "ephemeral"},  # 대화 끝부분 자동 캐시 (시스템 끝 지점과 함께 2개)
+                **({} if "haiku" in model else FALLBACK),
+                **kw,
+            )
+        except anthropic.BadRequestError as e:  # 400 은 요청 모양 문제: 원인을 남긴다 (본문에 대화 내용은 없다)
+            log.error("LLM 400 endpoint=%s model=%s: %s", endpoint, model, str(e.message)[:500])
+            raise
         await ctx.ledger.record(resp.model, endpoint, resp.usage, ctx.usage)
         span = trace.get_current_span()
         span.set_attribute("llm.cost_usd", ctx.usage.cost_usd)
