@@ -146,10 +146,6 @@ impl Scope {
         }
     }
 
-    pub fn contains(&self, ns: &str) -> bool {
-        self.list().iter().any(|a| a == ns)
-    }
-
     pub fn check<'n>(&self, ns: &'n str) -> Result<&'n str, ToolError> {
         let list = self.list();
         if list.iter().any(|a| a == ns) {
