@@ -17,7 +17,7 @@ import yaml
 from . import fixcheck
 from .argocd import ArgoCD
 from .dryrun import DryRun
-from .gateway import Denied, Gateway
+from .gateway import Denied, Gateway, Unavailable
 from .handoff import _SECRETISH
 from .progress import readable_diff
 
@@ -152,10 +152,18 @@ async def commit(gw: Gateway, conn: str, base_branch: str, branch: str, path: st
 
 
 async def discard_branch(gw: Gateway, conn: str, branch: str) -> None:
+    """fix/ 브랜치를 지운다. 이미 없으면 끝난 것으로 본다: GitHub 의 "병합하면 브랜치 지우기" 로 먼저 지워지면
+    DELETE 가 422(게이트웨이를 거치면 400)로 오는데, 이것을 장애로 보고 미루면 병합 뒤 진행이 끝없이 멈춘다 (12-14 운영 시험)."""
     try:
         await gw.github("DELETE", conn, f"git/refs/heads/{branch}")
     except Denied:
         pass
+    except Unavailable:
+        try:
+            await gw.github("GET", conn, f"git/ref/heads/{branch}")
+        except Denied:
+            return  # 없음 = 이미 지워짐
+        raise
 
 
 async def ci_result(gw: Gateway, conn: str, sha: str, checks: list[str]) -> tuple[str, str]:

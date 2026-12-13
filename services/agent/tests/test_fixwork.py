@@ -5,7 +5,7 @@ import pytest
 
 from app import fixwork
 from app.argocd import Source
-from app.gateway import Denied
+from app.gateway import Denied, Unavailable
 
 DEPLOY = """apiVersion: apps/v1
 kind: Deployment
@@ -74,6 +74,14 @@ class FakeGw:
             return {"check_runs": self._runs}
         if rest.endswith("/logs"):
             return {"tail": "FAIL x\npassword=supersecret1"}
+        if method == "DELETE" and rest.startswith("git/refs/heads/"):
+            b = rest.removeprefix("git/refs/heads/")
+            if b not in self.refs:
+                raise Unavailable("chat-gateway 응답 400")  # GitHub 422 "Reference does not exist"
+            if b == "fix/down":
+                raise Unavailable("chat-gateway 응답 502")
+            del self.refs[b]
+            return None
         raise AssertionError(rest)
 
     async def read(self, conn, path, ref=None):
@@ -86,6 +94,17 @@ def test_commit_creates_branch_from_base_once():
     assert [c[0] for c in gw.calls].count("POST") == 1
     asyncio.run(fixwork.commit(gw, "workloads", "main", "fix/abc", "demo/d.yaml", "new", "m"))
     assert [c[0] for c in gw.calls].count("POST") == 1  # 이미 있으면 다시 만들지 않음
+
+
+def test_discard_branch_already_gone_is_done():
+    gw = FakeGw()
+    gw.refs["fix/abc"] = "c2"
+    asyncio.run(fixwork.discard_branch(gw, "w", "fix/abc"))
+    assert "fix/abc" not in gw.refs
+    asyncio.run(fixwork.discard_branch(gw, "w", "fix/abc"))  # 병합 때 GitHub 이 먼저 지운 경우: 오류 없이 끝
+    gw.refs["fix/down"] = "c3"
+    with pytest.raises(Unavailable):  # 브랜치가 있는데 못 지웠으면 그대로 미룬다
+        asyncio.run(fixwork.discard_branch(gw, "w", "fix/down"))
 
 
 def test_ci_result():
