@@ -119,10 +119,10 @@ async def lifespan(app: FastAPI):
     app.state.jobs = jobs
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
     fixes.start(_deliver_fix_event)
-    app.state.fix_tools, app.state.fix_blocked = None, None
-    if settings.fix_enabled:
-        app.state.fix_tools, app.state.fix_blocked = await _fix_tools()
-    log.info("수정안 루프 %s", ("막힘: " + app.state.fix_blocked) if app.state.fix_blocked else "켜짐" if settings.fix_enabled else "꺼짐")
+    # 바깥 수단(Argo CD·gateway 토큰, dry-run 계정)은 꺼져 있어도 확인해 로그로 남긴다 (켜기 전에 연결을 확인할 수 있게)
+    app.state.fix_tools, app.state.fix_blocked = await _fix_tools()
+    log.info("수정안 루프 %s, 바깥 수단 %s", "켜짐" if settings.fix_enabled else "꺼짐",
+             ("못 씀: " + app.state.fix_blocked) if app.state.fix_blocked else "준비됨")
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
