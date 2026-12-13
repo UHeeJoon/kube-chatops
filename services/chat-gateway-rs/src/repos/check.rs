@@ -100,6 +100,24 @@ impl Connection {
         self.path_res.iter().any(|r| r.is_match(path))
     }
 
+    /// agent 가 목록을 읽을 수 있는 폴더: 이 연결이 다루는 YAML 이 바로 아래에 올 수 있는 곳.
+    /// 폴더 소스 앱에서 대상 리소스를 정의한 파일을 찾을 때 쓴다. 응답은 `dir_listing` 으로 거른다.
+    pub fn allows_dir(&self, dir: &str) -> bool {
+        !dir.is_empty() && !dir.ends_with('/') && ["_.yaml", "_.yml"].iter().any(|f| self.allows_path(&format!("{dir}/{f}")))
+    }
+
+    /// 폴더 목록 응답에서 이 연결이 다루는 파일만 남긴다 (이름·경로·sha·크기). 목록이 아니면(파일이면) None.
+    pub fn dir_listing(&self, data: &Value) -> Option<Value> {
+        let items = data.as_array()?;
+        let keep: Vec<Value> = items
+            .iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("file"))
+            .filter(|e| e.get("path").and_then(Value::as_str).is_some_and(|p| self.allows_path(p)))
+            .map(|e| json!({"type": "file", "name": e.get("name"), "path": e.get("path"), "sha": e.get("sha"), "size": e.get("size")}))
+            .collect();
+        Some(Value::Array(keep))
+    }
+
     /// 기본 브랜치에 PR 규칙이 있어야 agent 가 쓸 수 있는가: 앱 코드, 그리고 기본 브랜치에 바로 커밋하지 않는 설정 저장소.
     /// (바로 커밋하는 설정 저장소는 롤백·증설 조치가 main 에 쓰므로 규칙 대신 agent 토큰의 범위가 main 을 지킨다)
     pub fn needs_pr_rule(&self) -> bool {
@@ -473,7 +491,11 @@ pub fn check_agent(conn: &Connection, method: &str, rest: &str, query: &Query, b
                 if !only(query, &["ref"]) || !agent_ref(conn, qs(query, "ref").unwrap_or(&conn.branch)) {
                     return deny("읽을 수 있는 것은 기본 브랜치, 커밋, fix/ 브랜치뿐입니다");
                 }
-                return if conn.allows_path(path) { None } else { deny("이 연결이 다루는 파일이 아닙니다") };
+                return if conn.allows_path(path) || conn.allows_dir(path) {
+                    None
+                } else {
+                    deny("이 연결이 다루는 파일이 아닙니다")
+                };
             }
             if rest == "commits" {
                 let per_page = qs(query, "per_page").unwrap_or("2");
@@ -688,6 +710,20 @@ mod tests {
         assert!(check_agent(c, "GET", "pulls/12", &none, None).is_none());
         assert!(check_agent(c, "GET", "contents/demo/app.py", &q(&[("ref", "fix/0123456789ab")]), None).is_none());
         assert!(check_agent(c, "GET", "contents/services/agent/app.py", &none, None).is_some());
+        // 폴더 목록: 다루는 YAML 이 바로 아래에 올 수 있는 폴더만, 응답은 다루는 파일만
+        let Some(w) = cs.iter().find(|c| c.name == "workloads") else { panic!("workloads") };
+        assert!(check_agent(w, "GET", "contents/demo/app", &none, None).is_none());
+        assert!(check_agent(w, "GET", "contents/aiops/agent", &none, None).is_some());
+        assert!(check_agent(w, "GET", "contents/demo", &none, None).is_some());
+        let listing = json!([
+            {"type": "file", "name": "d.yaml", "path": "demo/app/d.yaml", "sha": "s1", "size": 10, "url": "u"},
+            {"type": "file", "name": "README.md", "path": "demo/app/README.md", "sha": "s2", "size": 3},
+            {"type": "dir", "name": "sub", "path": "demo/app/sub", "sha": "s3"}]);
+        assert_eq!(
+            w.dir_listing(&listing),
+            Some(json!([{"type": "file", "name": "d.yaml", "path": "demo/app/d.yaml", "sha": "s1", "size": 10}]))
+        );
+        assert_eq!(w.dir_listing(&json!({"type": "file"})), None);
         assert_eq!(job_log("actions/jobs/77/logs"), Some(77));
         assert_eq!(permissions("GET", "commits/abc1234/check-runs"), json!({"checks": "read"}));
         assert_eq!(permissions("GET", "actions/jobs/1/logs"), json!({"actions": "read"}));

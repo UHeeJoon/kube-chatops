@@ -52,6 +52,13 @@ class Settings(BaseSettings):
     fix_enabled: bool = False
     fix_event_url: str = ""
     fix_job_priority: int = 5  # 조사(0~2)보다 늘 뒤
+    # 대상 찾기·렌더: Argo CD 계정 kube-chatops-fix (Vault kube-chatops/agent argocd_token). 저장소: chat-gateway 의 agent 토큰 (gateway_repo_token)
+    argocd_url: str = "http://argocd-server.cicd.svc"
+    argocd_token: SecretStr | None = None
+    gateway_url: str = "http://chat-gateway.aiops.svc:8080"
+    agent_repo_token: SecretStr | None = None
+    # dry-run 계정이 dry-run 만 되는지 뜰 때 확인할 네임스페이스 (그 계정의 RoleBinding 이 있는 곳)
+    fix_dryrun_check_namespace: str = "monitoring"
     repeat_alert_minutes: int = 20  # 같은 알림·같은 대상을 이 시간 안에 조사했으면 다시 조사하지 않고 앞의 결과를 알려 준다 (0 이면 끔)
     # 질문 모드(단순 조회): 짧은 답, 작은 상한. 모델과 effort 는 스레드의 첫 턴에 정해 끝까지 쓴다 (바꾸면 그 스레드의 대화 캐시가 깨진다)
     answer_max_llm_calls: int = 6

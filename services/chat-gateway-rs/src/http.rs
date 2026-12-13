@@ -513,6 +513,14 @@ async fn repo_call(
         }
     };
     Metrics::inc(&app.metrics.repo_calls, &[name.as_str(), method, status.to_string().as_str()]);
+    // agent 의 폴더 목록: 다루는 파일만 돌려준다. 파일 규칙에 맞지 않는 경로가 폴더가 아니라 파일이었으면 내용을 주지 않는다
+    let data = match rest.strip_prefix("contents/") {
+        Some(p) if caller == Caller::Agent && method == "GET" && status == 200 && !conn.allows_path(p) => match conn.dir_listing(&data) {
+            Some(d) => d,
+            None => return message(403, format!("저장소 연결 '{name}' 이 허용하지 않습니다: 이 연결이 다루는 파일이 아닙니다")),
+        },
+        _ => data,
+    };
     if method != "GET" {
         // 쓰기는 모두 남긴다
         let b = body.unwrap_or_default();
