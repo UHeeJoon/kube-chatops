@@ -23,6 +23,8 @@ class Gateway:
         self._timeout = timeout
 
     async def _req(self, method: str, path: str, params: dict[str, str] | None = None, body: dict[str, Any] | None = None) -> Any:
+        if method != "GET" and body is None:
+            body = {}  # 게이트웨이는 GET 이 아닌 호출의 본문이 JSON 객체여야 받는다 (DELETE 도). 없으면 400 (12-14: fix/ 브랜치가 지워지지 않던 원인)
         try:
             async with httpx2.AsyncClient(timeout=self._timeout) as c:
                 r = await c.request(method, self._url + path, params=params, json=body, headers=self._headers)
