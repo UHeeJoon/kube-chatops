@@ -135,3 +135,22 @@ def test_namespaced_matches_scope():
     assert with_namespace("loki__security_events", {"namespace": "demo"}, {"namespace": "shop"}) == {"namespace": "demo"}
     assert with_namespace("loki__waf_blocks", {}, {"namespace": "shop"}) == {}
     assert with_namespace("loki__security_events", {}, {}) == {}
+
+
+def test_bot_scope():
+    from app.scope import bot_scope, note_bot
+
+    s = bot_scope(" demo , mlops,")
+    assert s.namespaces == s.logs == s.metrics == ["demo", "mlops"] and not s.cluster
+    assert check("k8s__get_pod_status", {"namespace": "monitoring"}, s, bot=True)  # 범위 밖 리소스는 봇도 막는다
+    assert check("k8s__get_pod_status", {}, s, bot=True) is None  # namespace 생략 = demo
+    assert check("loki__search_logs", {"namespace": "monitoring"}, s, bot=True)
+    # 사건 기록과 울리는 알림은 봇의 것 (Slack 채널에도 올라감): 범위로 거르지 않는다
+    assert check("runbook__recent_incidents", {}, s, bot=True) is None
+    assert check("prometheus__list_firing_alerts", {"namespace": "mlops"}, s, bot=True) is None
+    assert check("prometheus__list_firing_alerts", {}, s, bot=True) is None
+    assert check("prometheus__list_firing_alerts", {}, s) is not None  # 위임이면 namespace 필수 (그대로)
+    assert usable("runbook__similar_incidents", bot_scope(""), bot=True)
+    assert not usable("k8s__get_events", bot_scope(""), bot=True)
+    assert check("nope__tool", {}, s, bot=True)  # 모르는 도구는 막는다
+    assert "계정 연결" in note_bot(s) and "demo, mlops" in note_bot(s)
