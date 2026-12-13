@@ -1964,7 +1964,8 @@ const d = e.detail ?? null;
 const head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${clip(e.label, 80)}` + (d?.path ? ` · ${code(d.path)}` : '');
 const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];
 const lines = [];
-if (d?.reason) lines.push(clip(d.reason, 200));
+// 순서: 머리 → 바꾼 내용 한 문장 → 바뀌는 줄 → 영향·할 일 → 버튼
+if (d?.reason) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: clip(d.reason, 200) } });
 // 바뀌는 칸 목록(리소스 · 칸 경로)은 길고 읽기 어렵다. 바뀌는 줄을 글에 보여 줄 때는 빼고, 줄이 없을 때만 쓴다.
 const showDiff = !!d?.diff && ['checking', 'waiting_ci', 'ready', 'file_changed', 'pr_open'].includes(e.state);
 if (!showDiff && d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
@@ -1972,7 +1973,6 @@ if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip
 if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
 if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
 if (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* 저장소에서 PR #${e.pr_number} 을 검토·병합하세요.`);
-if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
 // 바뀌는 줄은 쓴 직후(검사 중)부터 글 안에 바로 보여 준다. 사람은 검사를 기다리지 않고 이 안으로 갈지 정한다.
 // 글에는 30줄까지. 더 길면 준비됨에서 스레드에 60줄까지 단다.
 const FENCE = '`'.repeat(3);
@@ -1987,6 +1987,7 @@ if (dl.length && showDiff) {
   const note = ['checking', 'waiting_ci'].includes(e.state) ? ' · 검사 중 (통과하면 [PR 올리기] 가 붙습니다)' : '';
   blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*바뀌는 줄*${note}\\n${FENCE}\\n${body}\\n${FENCE}${more}` } });
 }
+if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
 const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
   act_fix_discard: '이 수정안과 fix 브랜치를 버립니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
   act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };
