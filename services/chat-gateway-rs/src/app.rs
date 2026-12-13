@@ -117,6 +117,48 @@ impl App {
         Ok(())
     }
 
+    /// KubeScope 받는 토큰으로 부르고 JSON 답을 받는다 (계정 연결, 위임).
+    pub async fn hook_call(&self, url: &str, body: &Value) -> Result<Value, String> {
+        if !self.cfg.hook_ready() || url.is_empty() {
+            return Err("KUBESCOPE_HOOK_TOKEN 이 없습니다".into());
+        }
+        let resp = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, format!("Bearer {}", self.cfg.kubescope_hook_token))
+            .timeout(self.cfg.forward_timeout)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| without_url(&e))?;
+        let status = resp.status().as_u16();
+        if status >= 300 {
+            return Err(format!("KubeScope 응답 {status}"));
+        }
+        resp.json::<Value>().await.map_err(|e| without_url(&e))
+    }
+
+    /// Slack 질문 하나에 쓸 묻는 사람의 권한. KubeScope 에 계정을 연결한 사람만 {token, scope} 가 있다.
+    /// 연결이 없거나 KubeScope 를 못 부르면 None: 에이전트는 봇 권한(BOT_NAMESPACES)으로 조회한다 (넓어지는 쪽으로 실패하지 않는다).
+    /// 연결은 있는데 KubeScope 가 범위를 정하지 못했으면 빈 범위를 그대로 넘긴다 (아무것도 조회하지 않음).
+    pub async fn chat_delegation(&self, team: &str, user: &str, question: &str) -> Option<Value> {
+        if team.is_empty() || user.is_empty() || question.is_empty() || !self.cfg.hook_ready() {
+            return None;
+        }
+        let body = json!({"provider": "slack", "team": team, "user": user, "question": crate::py::take(question, 200)});
+        match self.hook_call(&self.cfg.kubescope_delegations_url, &body).await {
+            Ok(v) if v.get("linked") == Some(&Value::Bool(true)) => Some(json!({
+                "token": v.get("token").filter(|t| t.is_string()).cloned().unwrap_or(Value::Null),
+                "scope": v.get("scope").filter(|s| s.is_object()).cloned().unwrap_or(json!({})),
+            })),
+            Ok(_) => None,
+            Err(e) => {
+                log::warn("kubescope delegation failed", json!({"error": e}));
+                None
+            }
+        }
+    }
+
     /// KubeScope 질문의 스레드에 답을 넣는다 (같은 key 면 고친다).
     pub async fn kubescope_answer(
         &self,

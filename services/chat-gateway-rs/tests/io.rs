@@ -37,6 +37,8 @@ fn config(n8n: &str, slack: &str) -> Config {
         kubescope_hook_url: String::new(),
         kubescope_hook_token: String::new(),
         kubescope_questions_url: String::new(),
+        kubescope_chat_links_url: String::new(),
+        kubescope_delegations_url: String::new(),
         repo_connections_file: String::new(),
         github_app_id: String::new(),
         github_app_private_key: String::new(),

@@ -492,7 +492,9 @@ return [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: 
   user_id: it.user_id, role: it.role, source: it.source ?? 'chat', started_at: it.started_at ?? Date.now(),
   quarantine: it.quarantine ?? null,
   // KubeScope 질문: 묻는 사람의 토큰·범위. platform=kubescope 인데 없으면 빈 범위 (아무것도 조회하지 않음)
-  delegation: it.platform === 'kubescope' ? (it.delegation ?? { token: null, scope: {} }) : null,
+  // Slack 질문: KubeScope 에 계정을 연결한 사람이면 chat-gateway 가 붙인 위임, 아니면 null (봇 권한, BOT_NAMESPACES)
+  delegation: it.platform === 'kubescope' ? (it.delegation ?? { token: null, scope: {} })
+    : (it.delegation && typeof it.delegation === 'object' && it.delegation.scope && typeof it.delegation.scope === 'object' ? it.delegation : null),
   agent_thread: `slack-${it.channel_id}-${it.thread_id}` } }];
 """
 REPORT = FMT + r"""
