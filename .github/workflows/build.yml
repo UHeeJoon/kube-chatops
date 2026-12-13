@@ -87,7 +87,10 @@ jobs:
           build-contexts: mcp-common=services/mcp-common
           push: true
           tags: ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          # source·revision: 코드 수정안이 이미지에서 저장소와 지금 돌고 있는 커밋을 찾는다
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           provenance: false
