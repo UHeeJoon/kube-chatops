@@ -88,6 +88,7 @@ def test_rce_and_novelty():
     assert s is not None and s.level == "critical" and "base64" in s.novel  # 처음 보는 실행 파일까지 더해 심각
     text = _metrics_text(j, {}, datetime(2026, 12, 5, 10, 5, tzinfo=timezone.utc))
     assert 'session_pod="attack-lab-python-6ff5f-7txcg"' in text and 'security_test="true"' in text and 'entry="rce"' in text
+    assert 'guard="audit"' in text  # 보호 라벨 값: 규칙이 격리 버튼을 붙일지 정한다
     assert "uname" not in text  # 명령 글은 레이블에 넣지 않는다
 
 

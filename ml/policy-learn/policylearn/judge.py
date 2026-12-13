@@ -5,6 +5,7 @@
 - 신호: 다른 프로세스에 시그널(kill), 기록 지우기, 권한·시스템 변조, 시스템 경로 지우기, 비밀 읽기, 감싼 명령, 역방향 셸,
   도구·패키지, 둘러보기, 이 워크로드에서 처음 보는 실행 파일, 차단·기록 정책에 걸림.
 - 0.5 이상 이상, 0.8 이상 심각. 지표 runtime_session_risk 로 내보내고 알림은 Prometheus 규칙이 보낸다. 막지 않는다.
+  지표의 guard 레이블(파드의 보호 라벨 값)로 규칙이 알림 카드에 사람이 누르는 격리 버튼을 붙일지 정한다. 점수로 자동 격리하지 않는다.
 - 같은 규칙을 KubeScope 터미널 판단(kube-scope internal/backend/judge)이 쓴다. 한쪽을 고치면 다른 쪽도.
 설계: langGraph docs/runtime-anomaly-judgement-design.md 3-3 (P3).
 
@@ -152,6 +153,7 @@ class Session:
     started: str
     last: str = ""
     purpose: str = ""
+    guard: str = ""  # 세션 파드의 보호 라벨 값 (enforce | audit | ""). 알림 카드의 격리 버튼은 이 값이 있을 때만 붙는다
     signals: dict[str, Signal] = field(default_factory=dict)
     discovery: set[str] = field(default_factory=set)
     novel: set[str] = field(default_factory=set)
@@ -184,7 +186,7 @@ class Session:
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "namespace": self.namespace, "workload": self.workload, "pod": self.pod, "entry": self.entry, "started": self.started,
                 "last": self.last, "score": self.score(), "level": self.level, "flaggedAt": self.flagged_at, "securityTest": self.purpose == "security-test",
-                "reasons": self.reasons(), "commands": self.commands[-20:]}
+                "guard": self.guard, "reasons": self.reasons(), "commands": self.commands[-20:]}
 
 
 @dataclass(frozen=True)
@@ -246,7 +248,8 @@ class Judge:
                     sid = prev.id
             if sid is None and entry:
                 sid = e.exec_id
-                self.sessions[sid] = Session(id=sid, namespace=e.namespace, workload=e.workload, pod=e.pod, entry=entry, started=e.time, purpose=e.purpose)
+                self.sessions[sid] = Session(id=sid, namespace=e.namespace, workload=e.workload, pod=e.pod, entry=entry, started=e.time, purpose=e.purpose,
+                                             guard=e.guard if e.guard in ("enforce", "audit") else "")
                 if entry == "rce":
                     self.rce_open[(e.pod, e.parent_exec_id)] = sid
             if sid is not None and e.exec_id:
@@ -360,7 +363,7 @@ def _metrics_text(j: Judge, stats: dict[str, float], now: datetime) -> str:
     for s in j.recent(now):
         codes = ",".join(sorted({r["code"] for r in s.reasons()}))
         labels = {"session_namespace": s.namespace, "workload": s.workload, "session_pod": s.pod, "entry": s.entry, "level": s.level,
-                  "reasons": codes, "security_test": "true" if s.purpose == "security-test" else "false"}
+                  "reasons": codes, "security_test": "true" if s.purpose == "security-test" else "false", "guard": s.guard}
         lab = ",".join(f'{k}="{_esc(v)}"' for k, v in labels.items())
         lines.append(f"runtime_session_risk{{{lab}}} {s.score()}")
     for name, help_ in (("runtime_judge_events_total", "읽은 기록 수"), ("runtime_judge_flagged_total", "단계가 오른 세션 수"), ("runtime_judge_errors_total", "읽기 실패 수")):

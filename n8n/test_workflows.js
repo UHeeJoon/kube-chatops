@@ -650,3 +650,103 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const bad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, buttons: [{ action_id: 'sec_delete_pod', text: 'x', value: 'demo/p' }] } })[0].json;
   assert(!bad.blocks.some(b => b.type === 'actions'), '수정안 버튼이 아닌 것은 그리지 않음');
 }
+
+// ── 위험 세션 격리 버튼 (sec_quarantine_pod): 카드에 붙는 조건, 누른 뒤 다시 확인, 상한, viewer, 두 번 누름 ──
+{
+  const inv = load('wf-02-investigate.json'), act = load('wf-03-actions.json'), qwf = load('wf-05-quarantine.json'), pol = load('wf-06-policy.json');
+  const crit = (labels = {}, ann = {}) => ({ body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-13T03:20:00Z', fingerprint: 'a1b2c3d4e5f60718',
+    labels: { alertname: 'RuntimeSessionCritical', severity: 'critical', category: 'security', namespace: 'demo', pod: 'attack-lab-python-6ff5f-7txcg', entry: 'rce',
+      reasons: 'encoded,novel,rce', security_test: 'false', guard: 'audit', ...labels },
+    annotations: { title: '위험한 행동', action: '조사 결과를 보고 격리 여부 정하기', value: '위험도: 1.00 / 최고 1 | 한 일: 처음 보는 실행 파일', quarantine_offer: 'true', ...ann } }] } });
+  const btnOf = o => (o.blocks ?? []).filter(b => b.type === 'actions').flatMap(b => b.elements).find(e => e.action_id === 'sec_quarantine_pod');
+  const card = run(codeOf(inv, '알림 정리'), crit())[0].json;
+  const qb = btnOf(card);
+  assert(qb && qb.style === 'danger' && qb.text.text === '격리' && qb.value.length <= 300 && /모든 통신이 끊기고, 같은 앱의 새 파드가 뜹니다/.test(qb.confirm.text.text), '격리 버튼: 조건을 모두 채우면 붙는다 (danger, 확인 창 고정 문구)');
+  const qv = JSON.parse(qb.value);
+  assert(qv.ns === 'demo' && qv.pod === 'attack-lab-python-6ff5f-7txcg' && qv.alert === 'a1b2c3d4e5f60718' && qv.risk === '1.00' && qv.reasons === 'encoded,novel,rce', '격리 버튼 값: 대상·알림·위험도·신호');
+  assert(card.quarantines.length === 0, '격리 버튼: 자동 격리 대상은 아니다 (점수로 자동 격리하지 않는다)');
+  let o = run(codeOf(inv, '알림 정리'), crit({ guard: '' }, { quarantine_offer: 'false' }))[0].json;
+  assert(!btnOf(o) && /보호 라벨이 없어 격리 버튼 없음/.test(flat(o)), '버튼 없음: 보호 라벨 없음 → 할 일 줄에 이유');
+  o = run(codeOf(inv, '알림 정리'), crit({ security_test: 'true' }, { quarantine_offer: 'false' }))[0].json;
+  assert(!btnOf(o) && /정기 시험 공격 시간이라 격리 버튼 없음/.test(flat(o)), '버튼 없음: 정기 시험 공격 시간');
+  o = run(codeOf(inv, '알림 정리'), crit({ pod: 'Bad_Pod' }))[0].json;
+  assert(!btnOf(o) && /이름 형식이 아니라/.test(flat(o)), '버튼 없음: 파드 이름 형식이 아님');
+  for (const v of ['True', 'yes', '1', undefined, ' true'])
+    assert(!btnOf(run(codeOf(inv, '알림 정리'), crit({}, { quarantine_offer: v }))[0].json), `버튼 없음: quarantine_offer 가 정확히 "true" 가 아님 (${v})`);
+  o = run(codeOf(inv, '알림 정리'), crit({ alertname: 'RuntimeSessionAnomalous', severity: 'warning' }))[0].json;
+  assert(!btnOf(o) && !/격리 버튼/.test(flat(o)), '버튼 없음: RuntimeSessionCritical 이 아닌 알림 (이유 줄도 없음)');
+
+  // 누른 뒤: 요청 정리
+  const areq = codeOf(act, '요청 정리');
+  const press = (value, role = 'operator') => run(areq, { role, user_id: 'U0TESTUSER1', action: { id: 'sec_quarantine_pod', value }, message_ts: '1.2', message: card })[0].json;
+  const ok = press(qb.value);
+  assert(ok.op === 'quarantine_pod' && ok.namespace === 'demo' && ok.pod === 'attack-lab-python-6ff5f-7txcg' && ok.alert === 'a1b2c3d4e5f60718' && ok.risk === 1 && ok.reasons === 'encoded,novel,rce', '격리 요청: 값에서 대상·알림·위험도');
+  assert(press(qb.value, 'viewer').op === 'deny' && /operator/.test(press(qb.value, 'viewer').note), '격리 요청: viewer 는 거절');
+  assert(press(JSON.stringify({ ns: 'demo', pod: '../x' })).op === 'deny' && press('demo/x').op === 'deny', '격리 요청: 형식이 틀린 값은 거절');
+  const f = act.connections;
+  assert(f['격리 파드 삭제?'].main[1][0].node === '격리 요청?' && f['격리 요청?'].main[0][0].node === '격리 대상 조회' && f['격리 요청?'].main[1][0].node === 'Deployment 조치?'
+    && f['격리해도 됨?'].main[0][0].node === '격리 (WF-05)' && f['격리해도 됨?'].main[1][0].node === '답장 정리' && f['격리 결과'].main[0][0].node === '답장 정리', 'WF-03: 격리 가지 연결');
+  const call = act.nodes.find(n => n.name === '격리 (WF-05)');
+  assert(call.parameters.workflowId.value === qwf.id && call.parameters.options.waitForSubWorkflow === true, 'WF-03: WF-05 를 부르고 결과를 기다린다');
+
+  // 다시 확인 넷
+  const chk = res => run(codeOf(act, '격리 전 확인'), res, { '요청 정리': ok })[0].json;
+  const pod = (labels, annotations = {}) => ({ statusCode: 200, body: { metadata: { labels, annotations } } });
+  let c = chk({ statusCode: 404 });
+  assert(!c.ok && c.result === 'refused' && /이미 없는 파드/.test(c.note), '다시 확인: 파드가 없음');
+  c = chk(pod({ 'security.kube-chatops/quarantine': 'true' }, { 'security.kube-chatops/quarantined-at': '2026-12-12T18:25:00Z' }));
+  assert(!c.ok && /이미 격리됨 · 12월 13일 03:25/.test(c.note), '다시 확인: 이미 격리됨 · 언제');
+  c = chk(pod({ 'app.kubernetes.io/name': 'attack-lab-python' }));
+  assert(!c.ok && /보호 라벨이 없는 파드라 격리하지 않습니다/.test(c.note), '다시 확인: 보호 라벨 없음');
+  c = chk({ statusCode: 403 });
+  assert(!c.ok && /조치 권한이 없습니다/.test(c.note), '다시 확인: 조회 403');
+  c = chk(pod({ 'kube-chatops.io/runtime-guard': 'audit' }));
+  assert(c.ok && c.reason === 'RuntimeSessionCritical (승인: U0TESTUSER1)' && c.by === 'U0TESTUSER1', '다시 확인: 통과하면 WF-05 로 (이유에 승인한 사람)');
+
+  // WF-05: 같은 상한, 누른 사람을 어노테이션에
+  const plan = codeOf(qwf, '격리 계획');
+  const qIn = { 'WF-02 에서 호출': { namespace: 'demo', pod: 'p-1', reason: c.reason, by: 'U0TESTUSER1' } };
+  const podRes = { statusCode: 200, body: { metadata: { labels: { 'app.kubernetes.io/name': 'attack-lab-python', 'kube-chatops.io/runtime-guard': 'audit' } } } };
+  const three = { statusCode: 200, body: { items: Array(3).fill({ metadata: { annotations: { 'security.kube-chatops/original-labels': JSON.stringify({ 'app.kubernetes.io/name': 'attack-lab-python' }) } } }) } };
+  const capped = run(plan, three, { ...qIn, '파드 조회': podRes })[0].json;
+  assert(capped.do === false && /격리는 앱마다 3개까지/.test(capped.note) && !/자동 격리/.test(capped.note), '상한: 사람이 누른 격리도 앱마다 3개');
+  const p1 = run(plan, { statusCode: 200, body: { items: [] } }, { ...qIn, '파드 조회': podRes })[0].json;
+  assert(p1.do && p1.patch.metadata.annotations['security.kube-chatops/quarantined-by'] === 'U0TESTUSER1' && p1.patch.metadata.annotations['security.kube-chatops/reason'] === c.reason, 'WF-05: 누른 사람·이유를 어노테이션에');
+  const auto = run(plan, { statusCode: 200, body: { items: [] } }, { 'WF-02 에서 호출': { namespace: 'demo', pod: 'p-1', reason: 'DemoCompromiseBlocked' }, '파드 조회': podRes })[0].json;
+  assert(!('security.kube-chatops/quarantined-by' in auto.patch.metadata.annotations), 'WF-05: 자동 격리에는 누른 사람이 없다');
+  const res05 = codeOf(qwf, '결과');
+  const r1 = run(res05, { statusCode: 200 }, { 'WF-02 에서 호출': c, '격리 계획': { ...p1, deploy: 'attack-lab-python' } })[0].json;
+  assert(r1.outcome === 'quarantined' && r1.quarantined_at === p1.at, 'WF-05 결과: quarantined + 시각');
+  const again = run(plan, {}, { ...qIn, '파드 조회': { statusCode: 200, body: { metadata: { labels: { 'security.kube-chatops/quarantine': 'true' }, annotations: { 'security.kube-chatops/quarantined-at': 't0' } } } } })[0].json;
+  assert(run(res05, {}, { ...qIn, '격리 계획': again })[0].json.outcome === 'already', 'WF-05 결과: 동시에 눌러 이미 격리됨');
+
+  // 결과 → 답장·카드·감사
+  const done = run(codeOf(act, '격리 결과'), r1)[0].json;
+  assert(done.result === 'quarantined' && /`attack-lab-python` 의 새 파드가 대신/.test(done.note), '격리 결과: 격리함');
+  const reply = run(codeOf(act, '답장 정리'), { ...done, channel_id: 'C1', thread_id: '1.1', message_ts: '1.2', message: card, action: { id: 'sec_quarantine_pod', value: qb.value } })[0].json;
+  assert(reply.card && !JSON.stringify(reply.card.blocks).includes('sec_quarantine_pod') && /:lock: 격리함 · <@U0TESTUSER1> · /.test(JSON.stringify(reply.card.blocks)), '카드: 버튼 자리에 "격리함 · @사용자 · 시각"');
+  assert(/sec_delete_pod/.test(JSON.stringify(reply.blocks)) && /증거를 확인한 뒤 \[격리 파드 지우기\]/.test(flat(reply)), '스레드: 격리한 파드와 다음 할 일 (격리 파드 지우기 버튼)');
+  assert(reply.audit.flow === 'wf-03-actions' && reply.audit.op === 'quarantine_pod' && reply.audit.result === 'quarantined' && reply.audit.target === 'demo/attack-lab-python-6ff5f-7txcg'
+    && reply.audit.alert === 'a1b2c3d4e5f60718' && reply.audit.risk === 1 && reply.audit.reasons === 'encoded,novel,rce' && reply.audit.quarantined_at === p1.at, '감사: op·result·대상·사람·알림·위험도·신호·격리 시각');
+  assert(reply.effect?.op === 'quarantine' && reply.effect.wait === 30 && reply.kubescope?.labels?.pod === 'attack-lab-python-6ff5f-7txcg', '격리 뒤 새 파드 확인, KubeScope 채널에도');
+  const eff = run(codeOf(act, '결과 글'), { statusCode: 200, body: { spec: { replicas: 1 }, status: { readyReplicas: 1, updatedReplicas: 1 }, metadata: {} } }, { '답장 정리': reply })[0].json;
+  assert(/\*새 파드\* · attack-lab-python 1\/1 준비됨/.test(eff.text), '새 파드 확인: 준비됨');
+  // 두 번 누름: 다시 확인에서 "이미 격리됨" 으로 끝나고 카드에도 이유
+  const twice = chk(pod({ 'security.kube-chatops/quarantine': 'true' }, { 'security.kube-chatops/quarantined-at': p1.at }));
+  const r2 = run(codeOf(act, '답장 정리'), { ...twice, channel_id: 'C1', thread_id: '1.1', message_ts: '1.2', message: card, action: { id: 'sec_quarantine_pod', value: qb.value } })[0].json;
+  assert(r2.audit.result === 'refused' && /이미 격리됨/.test(r2.text) && !r2.blocks && !r2.effect && /:warning: 이미 격리됨/.test(JSON.stringify(r2.card.blocks)) && !JSON.stringify(r2.card.blocks).includes('sec_quarantine_pod'), '두 번 누름: 이미 격리됨, 다시 누를 수 없음');
+  // viewer: 카드는 그대로
+  const rv = run(codeOf(act, '답장 정리'), { ...press(qb.value, 'viewer'), channel_id: 'C1', thread_id: '1.1' })[0].json;
+  assert(rv.card === null && /operator/.test(rv.text), 'viewer: 카드는 그대로 두고 거절 답장');
+
+  // 자동 격리의 감사 기록 (WF-02): 파드마다 op auto_quarantine
+  const auds = run(codeOf(inv, '격리 감사 기록'), null, { '알림 정리': { parts: { name: 'DemoCompromiseBlocked' } } },
+    [{ namespace: 'demo', pod: 'a-1', done: true, outcome: 'quarantined', quarantined_at: 't1', reason: 'DemoCompromiseBlocked' }, { namespace: 'demo', pod: 'a-2', done: false, outcome: 'refused', note: '상한' }]);
+  assert(auds.length === 2 && auds[0].json.op === 'auto_quarantine' && auds[0].json.result === 'quarantined' && auds[0].json.target === 'demo/a-1' && auds[0].json.quarantined_at === 't1' && auds[1].json.result === 'refused', '자동 격리: 파드마다 감사 한 줄');
+  assert(inv.connections['격리 (WF-05)'].main[0].some(x => x.node === '격리 감사 기록'), 'WF-02: WF-05 결과 → 격리 감사');
+
+  // 정책 제안 카드: 사례 출처
+  const pc = run(codeOf(pol, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's',
+    simulation: { days: 5, attack_hits: 1, normal_hits: 0 }, evidence: [], cases: { quarantines: [{ time: '2026-12-12T18:25:00Z', namespace: 'demo', pod: 'p', kind: 'human', by: 'U0TESTUSER1' }, { time: 't', kind: 'auto' }], blocked_sessions: 2 } }] } })[0].json;
+  assert(/\*사례 출처:\* 사람이 격리한 세션 1건 \(<@U0TESTUSER1>, 12월 13일 03:25\) · 자동 격리 1건 · 커널 차단 세션 2건/.test(flat(pc)), '정책 카드: 사례 출처');
+}
