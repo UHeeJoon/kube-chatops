@@ -295,7 +295,7 @@ impl Prom {
     }
 
     fn check(&self, query: &str) -> Result<(), ToolError> {
-        check_query(query, self.inner.scope.list(), &self.inner.config.metric_prefixes)
+        check_query(query, &self.inner.scope.list(), &self.inner.config.metric_prefixes)
     }
 
     async fn instant(&self, a: &InstantArgs) -> ToolResult {

@@ -119,6 +119,26 @@ async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], buf).into_response()
 }
 
+/// 라벨이 붙은 네임스페이스를 5분마다 다시 읽는다. 읽기에 실패하면 지난 목록을 그대로 둔다 (잠깐의 API 오류로 범위가 비지 않게).
+async fn refresh_scope(k8s: k8s::K8s, scope: Scope, label: String) {
+    let mut tick = tokio::time::interval(Duration::from_secs(300));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        match k8s.labeled_namespaces(&label).await {
+            Ok(found) => {
+                let mut sorted = found.clone();
+                sorted.sort();
+                if sorted.as_slice() != scope.list().as_slice() {
+                    tracing::info!(label = %label, namespaces = ?sorted, "조회 범위 바뀜 (라벨)");
+                }
+                scope.replace(found);
+            }
+            Err(e) => tracing::warn!(label = %label, error = ?e, "라벨 네임스페이스 목록을 못 읽어 지난 범위를 유지"),
+        }
+    }
+}
+
 async fn shutdown_signal() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut term) => {
@@ -139,14 +159,23 @@ async fn serve() -> Result<()> {
     let auth = Auth { expected: digest(format!("Bearer {token}").as_bytes()), metrics: metrics.clone() };
     drop(token);
 
+    // 조회 범위: OBSERVE_NAMESPACE_LABEL 이 있으면 그 라벨이 붙은 네임스페이스 (5분마다 다시 읽음), 없으면 ALLOWED_NAMESPACES 목록.
+    // 라벨은 범위만 정한다. 실제로 읽으려면 그 네임스페이스에 이 계정의 RoleBinding 이 있어야 한다 (배포 저장소에서 사람이 머지).
+    let label = env_or("OBSERVE_NAMESPACE_LABEL", "");
     let scope = Scope::new(&env_or("ALLOWED_NAMESPACES", "demo"));
-    if scope.list().is_empty() {
+    if label.is_empty() && scope.list().is_empty() {
         bail!("ALLOWED_NAMESPACES 가 비었습니다");
     }
     let http = common::http_client().context("HTTP 클라이언트")?;
 
     let kube_client = kube::Client::try_default().await.context("쿠버네티스 클라이언트 (in-cluster 설정)")?;
     let k8s = k8s::K8s::new(kube_client, scope.clone(), metrics.clone()).context("k8s 도구")?;
+    if !label.is_empty() {
+        let found = k8s.labeled_namespaces(&label).await.map_err(|e| anyhow::anyhow!("라벨 {label} 네임스페이스 목록: {e:?}"))?;
+        tracing::info!(label = %label, namespaces = ?found, "조회 범위 (라벨)");
+        scope.replace(found);
+        tokio::spawn(refresh_scope(k8s.clone(), scope.clone(), label));
+    }
     let prom = prom::Prom::new(
         http.clone(),
         prom::PromConfig {
