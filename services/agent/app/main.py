@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
 from . import handoff as fixhandoff  # noqa: E402
-from . import fixwork, progress  # noqa: E402
+from . import aftermerge, fixwork, progress  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
@@ -59,7 +59,7 @@ from .incidents import Incidents, busy_answer, repeat_answer, search_document, s
 from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .proposals import Invalid, Proposals  # noqa: E402
 from .safety import clean_text  # noqa: E402
-from .scope import Delegation, note, note_bot  # noqa: E402
+from .scope import AgentScope, Delegation, note, note_bot  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}')
@@ -338,6 +338,57 @@ async def _fix_open_pr(state: Any, gw: Gateway, run: dict[str, Any], user: str) 
     return await fixes.update(run["id"], expect="pr_open", pr_number=int((pr or {}).get("number") or 0)) or run
 
 
+async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: str) -> dict[str, Any]:
+    """reverting 을 잡은 뒤: 병합한 파일이 그대로일 때만 수정 전 내용으로 되돌리는 PR (fix/<id>-revert → 기본 브랜치)."""
+    fixes: FixRuns = state.fixes
+    w = run.get("work") or {}
+    branch = f"{run['branch']}-revert"
+    try:
+        cur = await gw.read(run["connection"], run["path"], w.get("base_branch"))
+        if not cur or hashlib.sha256(cur[0].encode()).hexdigest() != run.get("content_hash"):
+            await _fix_fail(state, run, "병합 뒤 그 파일이 또 바뀌어 되돌리기 PR 을 만들지 않았습니다. 사람이 되돌려 주세요")
+            return await fixes.get(run["id"]) or run
+        old = await gw.read(run["connection"], run["path"], w.get("base_commit"))
+        if not old:
+            await _fix_fail(state, run, "수정 전 파일을 읽지 못해 되돌리기 PR 을 만들지 않았습니다")
+            return await fixes.get(run["id"]) or run
+        await fixwork.commit(gw, run["connection"], w["base_branch"], branch, run["path"], old[0], f"revert: kube-chatops 수정안 {run['id']} 되돌리기")
+        pr = await gw.github("POST", run["connection"], "pulls", body={
+            "title": f"revert: {fixwork.pr_title(run)}"[:120], "head": branch, "base": w.get("base_branch"),
+            "body": f"kube-chatops 수정안 `{run['id']}` (PR #{run.get('pr_number')}) 를 되돌립니다.\n\n"
+                    f"반영 확인: {w.get('verify_result') or '-'}\n\n승인: {user or '-'}"})
+    except (GatewayUnavailable, GatewayDenied) as e:
+        await _fix_fail(state, run, f"되돌리기 PR 을 올리지 못했습니다: {e}")
+        return await fixes.get(run["id"]) or run
+    return await fixes.update(run["id"], expect="reverting", work={**w, "revert_branch": branch,
+                                                                   "revert_pr": int((pr or {}).get("number") or 0)}) or run
+
+
+async def _fix_verify(run: dict[str, Any]) -> tuple[str, str]:
+    """반영 확인 질의를 인계서 대상 네임스페이스 범위로 조회한다 ("ok" | "bad" | "none", 한 줄)."""
+    dw = run["handoff"]["done_when"]
+    ns = sorted({t["namespace"] for t in run["handoff"].get("targets") or [] if t.get("namespace")})
+    async with Toolbox(Delegation(scope=AgentScope(namespaces=ns, logs=ns, metrics=ns))) as tb:
+        text, err = await tb.call("prometheus__query_instant", {"query": aftermerge.verify_query(dw)})
+    if err:
+        return "none", text[:300]
+    return aftermerge.judge(text, dw)
+
+
+async def _app_has(gw: Gateway, conn: str, app: dict[str, Any] | None, commit: str) -> str | None:
+    """Argo CD 앱이 맞춘 커밋 가운데 commit 을 포함하는 것 (승격 브랜치는 main 을 따라가므로 같거나 앞선다)."""
+    for rev in aftermerge.app_revisions(app):
+        if rev == commit:
+            return rev
+        try:
+            cmp = await gw.github("GET", conn, f"compare/{commit}...{rev}", {"per_page": "1"})
+        except GatewayDenied:  # 다른 저장소의 커밋 (여러 소스 앱)
+            continue
+        if aftermerge.contains(cmp):
+            return rev
+    return None
+
+
 async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
     """수정 작업 하나를 진행할 수 있는 데까지 진행한다 (설정 수정: 대상 찾기 → 쓰기 → 렌더·dry-run → CI → 준비됨).
     바깥 수단에 닿지 못하거나 CI 를 기다리면 미뤘다 다시 (단계 제한 시간을 넘으면 진행기가 끝낸다).
@@ -395,6 +446,50 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                     run = await _fix_retry(state, run, why)
                     continue
                 run = await fixes.move(fix_id, "ready", expect="waiting_ci", note="판정 검사 통과")
+            elif st in ("pr_open", "reverting"):
+                n = run.get("pr_number") if st == "pr_open" else (run.get("work") or {}).get("revert_pr")
+                if not n:
+                    break
+                outcome, merge = aftermerge.pr_outcome(await gw.github("GET", run["connection"], f"pulls/{n}"))
+                if outcome == "open":
+                    raise Defer(progress.next_poll(st) or 600)
+                if st == "reverting":
+                    if outcome == "merged":
+                        await fixes.move(fix_id, "reverted", expect="reverting", note=f"되돌리기 PR #{n} 병합")
+                    else:
+                        await fixes.move(fix_id, "failed", expect="reverting", error=f"되돌리기 PR #{n} 이 병합 없이 닫혔습니다")
+                    await fixwork.discard_branch(gw, run["connection"], f"{run['branch']}-revert")
+                    break
+                if outcome == "closed":
+                    await fixes.move(fix_id, "discarded", expect="pr_open", note=f"PR #{n} 이 병합 없이 닫힘")
+                    await fixwork.discard_branch(gw, run["connection"], run["branch"])
+                    break
+                await fixwork.discard_branch(gw, run["connection"], run["branch"])
+                run = await fixes.move(fix_id, "merged", expect="pr_open", note=f"PR #{n} 병합", work={**run["work"], "merge_commit": merge})
+            elif st == "merged":
+                # 설정 수정은 이미지를 만들지 않는다 (코드 수정의 building 은 5단계)
+                run = await fixes.move(fix_id, "deploying", expect="merged", note="Argo CD 반영을 기다림")
+            elif st == "deploying":
+                w = run["work"]
+                rev = await _app_has(gw, run["connection"], await argo.app(w["app"]), w.get("merge_commit") or "") if w.get("merge_commit") else None
+                if rev is None:
+                    raise Defer(progress.next_poll("deploying") or 60)
+                run = await fixes.move(fix_id, "rolling_out", expect="deploying", note=f"Argo CD {w['app']} 가 {rev[:7]} 에 맞춤")
+            elif st == "rolling_out":
+                done, line = aftermerge.app_settled(await argo.app(run["work"]["app"]))
+                if not done:
+                    raise Defer(progress.next_poll("rolling_out") or 30)
+                run = await fixes.move(fix_id, "verifying", expect="rolling_out", note=line, work={**run["work"], "verify_from": time.time()})
+            elif st == "verifying":
+                w, dw = run["work"], run["handoff"]["done_when"]
+                wait = float(w.get("verify_from") or 0) + aftermerge.window_minutes(dw["window"]) * 60 - time.time()
+                if wait > 0:  # 반영 뒤 창 하나가 다 찰 때까지 기다린다
+                    raise Defer(wait + 5)
+                verdict, line = await _fix_verify(run)
+                if verdict == "none":
+                    raise Defer(progress.next_poll("verifying") or 120)
+                run = await fixes.move(fix_id, "verified" if verdict == "ok" else "not_improved", expect="verifying", note=line,
+                                       work={**w, "verify_result": line})
             else:
                 break
     except (ArgoUnavailable, GatewayUnavailable, ApiUnavailable) as e:
@@ -627,9 +722,13 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
         gw = tools[1]
         if out["state"] == "pr_open":  # 버튼을 먼저 잡고(두 번 눌러도 PR 하나) 파일이 그대로인지 본 뒤 PR
             out = await _fix_open_pr(request.app.state, gw, out, str(body.get("user_id") or ""))
+        elif out["state"] == "reverting":
+            out = await _fix_open_revert(request.app.state, gw, out, str(body.get("user_id") or ""))
         elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다
             await fixwork.discard_branch(gw, out["connection"], out["branch"])
-    if out["state"] == "queued":  # 다시 만들기: 같은 수정안을 대기열에 다시 넣는다
+    # 다시 만들기는 처음부터, PR·되돌리기 PR 은 병합을 기다리는 진행기로: 같은 수정안을 대기열에 다시 넣는다
+    if out["state"] == "queued" or (out["state"] == "pr_open" and out.get("pr_number")) or \
+            (out["state"] == "reverting" and (out.get("work") or {}).get("revert_pr")):
         await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}:{len(out['history'])}", priority=settings.fix_job_priority,
                                              request={"fix_run": out["id"]}, context={}, key=None, kind="fix")
     return JSONResponse({"fix_run": progress.event(out)})
