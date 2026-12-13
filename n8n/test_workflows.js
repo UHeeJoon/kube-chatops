@@ -624,6 +624,17 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(rf[0] === '*런타임 위험도*\n1 / 1   _평소 0.1 아래_' && rf[1] === '*시작*\n12월 12일 18:18', '보고서 근거 칸: 지금 값·평소 값, 시작');
   assert(!/sec_delete_pod/.test(JSON.stringify(r7.blocks)) && /맨 위 알림 글의 \[격리 파드 지우기\]/.test(all), '보고서: 지우기 버튼은 알림 글에만');
   assert(/\*영향\*\n• 18:17 웹 요청으로 셸 실행/.test(r7.followup.text), '보고서: 나머지 영향은 스레드');
+
+  // 수정안 만들기 버튼: 인계서 원인이 설정이거나 코드(backend·frontend)면 붙는다. 보안 사건과 인계서 없는 보고서는 안 붙는다
+  const reqE = { channel_id: 'C1', thread_id: 'T1', started_at: Date.now() - 19000, source: 'alert', route_cost: 0,
+    alert: { commonLabels: { namespace: 'demo' }, alerts: [{ startsAt: '2026-12-14T06:10:00Z', labels: { alertname: 'DemoHighErrorRate', namespace: 'demo', severity: 'warning' } }] } };
+  const bodyE = cat => ({ tool_calls: 3, usage: { cost_usd: 0.1, llm_calls: 2 }, stopped_by: 'done', incident: { incident_id: 90 },
+    report: { status: 'warning', headline: '주문 조회 10% 실패, 원인은 0으로 나눔', impact: [], signals: [], timeline: [], causes: [], data_gaps: [], references: [],
+      actions: [{ type: 'none', target: '', reason: '코드 수정 필요', risk: 'low' }], ...(cat ? { handoff: { category: cat } } : {}) } });
+  const fixBtn = o => (o.blocks ?? []).some(b => (b.elements ?? []).some(e => e.action_id === 'fix_make' && e.value === '90'));
+  for (const cat of ['config', 'backend', 'frontend']) assert(fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(cat) })[0].json), `수정안 버튼: ${cat}`);
+  assert(!fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(null) })[0].json), '인계서 없으면 수정안 버튼 없음');
+  assert(/재현 테스트/.test(JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE('backend') })[0].json.blocks)), '코드 수정안 확인 글');
 }
 
 // ── WF-07 수정안 ──
