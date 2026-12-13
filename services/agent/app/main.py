@@ -319,6 +319,22 @@ async def _fix_retry(state: Any, run: dict[str, Any], why: str) -> dict[str, Any
     return await state.fixes.move(run["id"], "writing", expect=run["state"], error=why[:4000], note="검사 실패 → 다시 쓰기")
 
 
+async def _fix_open_pr(state: Any, gw: Gateway, run: dict[str, Any], user: str) -> dict[str, Any]:
+    """pr_open 을 잡은 뒤: 쓰는 브랜치의 그 파일이 수정안의 기준과 같을 때만 PR (다르면 file_changed → 다시 만들기)."""
+    fixes: FixRuns = state.fixes
+    w = run.get("work") or {}
+    try:
+        cur = await gw.read(run["connection"], run["path"], w.get("base_branch"))
+        if not cur or cur[1] != run["base_sha"]:
+            return await fixes.move(run["id"], "file_changed", expect="pr_open", error="수정안을 만든 뒤 그 파일이 바뀌었습니다") or run
+        pr = await gw.github("POST", run["connection"], "pulls", body={
+            "title": fixwork.pr_title(run), "head": run["branch"], "base": w.get("base_branch"), "body": fixwork.pr_body(run, user)})
+    except (GatewayUnavailable, GatewayDenied) as e:
+        await _fix_fail(state, run, f"PR 을 올리지 못했습니다: {e}")
+        return await fixes.get(run["id"]) or run
+    return await fixes.update(run["id"], expect="pr_open", pr_number=int((pr or {}).get("number") or 0)) or run
+
+
 async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
     """수정 작업 하나를 진행할 수 있는 데까지 진행한다 (설정 수정: 대상 찾기 → 쓰기 → 렌더·dry-run → CI → 준비됨).
     바깥 수단에 닿지 못하거나 CI 를 기다리면 미뤘다 다시 (단계 제한 시간을 넘으면 진행기가 끝낸다).
@@ -601,6 +617,13 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
     REQUESTS.labels("fixes", str(code)).inc()
     if code != 200:
         return JSONResponse(out, status_code=code)
+    tools = request.app.state.fix_tools
+    if tools and out.get("connection") and out.get("branch"):
+        gw = tools[1]
+        if out["state"] == "pr_open":  # 버튼을 먼저 잡고(두 번 눌러도 PR 하나) 파일이 그대로인지 본 뒤 PR
+            out = await _fix_open_pr(request.app.state, gw, out, str(body.get("user_id") or ""))
+        elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다
+            await fixwork.discard_branch(gw, out["connection"], out["branch"])
     if out["state"] == "queued":  # 다시 만들기: 같은 수정안을 대기열에 다시 넣는다
         await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}:{len(out['history'])}", priority=settings.fix_job_priority,
                                              request={"fix_run": out["id"]}, context={}, key=None, kind="fix")

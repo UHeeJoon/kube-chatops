@@ -1,0 +1,799 @@
+{
+  "id": "kcwf07fixloop001",
+  "name": "WF-07 fix (수정안)",
+  "active": true,
+  "nodes": [
+    {
+      "id": "ce9f4d4f-86cf-56f1-b838-ad52aa0096ea",
+      "name": "WF-01 에서 호출",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "127a9e9f-795b-5bb1-9a25-532fc9892ec2",
+      "name": "버튼 정리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const ev = $json;\nconst id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');\nlet op = id === 'fix_make' ? 'make' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';\nif (ev.platform !== 'slack') { op = 'deny'; note = '수정안은 Slack 에서만 만들고 고를 수 있습니다.'; }\nelse if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }\nelse if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }\nelse if (op === 'use' && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }\nreturn [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' ? value : null } }];"
+      }
+    },
+    {
+      "id": "8561a910-8245-5acd-b88c-1c87aafcb75f",
+      "name": "만들기?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e04a731e-6cdc-59aa-8c3d-2b8c295e5e9b",
+              "leftValue": "={{ $json.op === 'make' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2d4f11cd-37e5-5aa8-877c-67fa0b311234",
+      "name": "진행 글",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: ':hourglass_flowing_sand: *수정안* · 만들려고 줄 섰습니다' }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "8e819e91-8fc3-5b5f-a5ae-b3d824c5cac2",
+      "name": "수정안 시작",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://agent.aiops.svc:8080/fixes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcagentapi000001",
+          "name": "agent API"
+        }
+      }
+    },
+    {
+      "id": "fcff9025-bc5e-5a76-b449-dcee8d0f1989",
+      "name": "시작 결과",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.\nconst req = $('버튼 정리').item.json, post = $('진행 글').item.json, res = $json;\nconst why = { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',\n  503: '수정안 기능이 꺼져 있습니다.', 404: '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;\nconst ok = res.statusCode === 201 || res.statusCode === 200;\nreturn [{ json: { ok, channel: req.channel_id, ts: post.body?.ts ?? null,\n  text: ok ? '' : `:white_circle: *수정안* · 만들지 않음 · ${why}`,\n  audit: { flow: 'wf-07-fix', result: ok ? 'make:queued' : `make:${res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id,\n    fix_run: res.body?.fix_run?.fix_run ?? res.body?.fix_run ?? null } } }];"
+      }
+    },
+    {
+      "id": "7aa88e2e-4f70-5630-9173-d2e2368f5f0f",
+      "name": "시작 못 함?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "72dc8a48-b218-582c-a881-7fa6fbefed60",
+              "leftValue": "={{ !$json.ok && !!$json.ts }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b80eefc5-b945-5ce1-a5f8-a29bff97653e",
+      "name": "진행 글에 이유",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        150
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/update",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "34c778a5-7bf9-57f9-bc34-88490116976d",
+      "name": "고르기?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        450
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1de0404d-8d3a-577e-8d7d-9ac1880c9cb5",
+              "leftValue": "={{ $json.op === 'use' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3985a9d1-35fd-515c-80cf-49dca9152a40",
+      "name": "버튼 전달",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        450
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'http://agent.aiops.svc:8080/fixes/' + $json.fix_run + '/use' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcagentapi000001",
+          "name": "agent API"
+        }
+      }
+    },
+    {
+      "id": "5fd341a6-a15e-5218-b914-5668aea5a02f",
+      "name": "고르기 결과",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        450
+      ],
+      "parameters": {
+        "jsCode": "// 진행 글 버튼 결과. 200 이면 새 상태로 진행 글을 그린다(진행 글 그리기), 아니면 스레드에 이유\nconst req = $('버튼 정리').item.json, res = $json;\nif (res.statusCode === 200) return [{ json: { ok: true, body: res.body.fix_run } }];\nconst why = res.body?.error ?? res.body?.detail ?? `agent ${res.statusCode ?? '연결 실패'}`;\nreturn [{ json: { ok: false, channel: req.channel_id, thread_ts: req.thread_id, text: `:white_circle: 수정안 버튼을 처리하지 못했습니다: ${String(why).slice(0, 200)}`,\n  audit: { flow: 'wf-07-fix', result: `use:${res.statusCode ?? 'error'}`, user_id: req.user_id, fix_run: req.fix_run, action: req.action?.id } } }];"
+      }
+    },
+    {
+      "id": "da30a477-ab7e-5c75-86e2-3bbe033b43be",
+      "name": "고름?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        450
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "57ce2518-836e-557b-b881-db531bf2ab8d",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2e09a982-af20-5ab5-b10b-98bc7e333c49",
+      "name": "고르기 실패 답장",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        550
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "7257ba2f-93ed-54f3-be68-48a2746cbec8",
+      "name": "거절 답장",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        650
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.note }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "993f5e42-8b66-5812-9374-86322f0c5802",
+      "name": "진행 이벤트",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        800
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "fix-event",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcagentapi000001",
+          "name": "agent API"
+        }
+      },
+      "webhookId": "579d54d0-f0e8-5e3b-a05e-4749a1c9da05"
+    },
+    {
+      "id": "d9ffcb80-4968-5f89-916d-a6d131f071b5",
+      "name": "진행 글 그리기",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        650
+      ],
+      "parameters": {
+        "jsCode": "// 진행 이벤트 → 진행 글 (머리 한 줄, 무엇을 왜, 칸 5줄, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.\nconst e = $json.body ?? $json;\nconst clip = (t, n) => { const x = String(t ?? '').replace(/[<>]/g, ' ').replace(/\\s+/g, ' ').trim(); return x.length > n ? x.slice(0, n - 1) + '…' : x; };\nconst code = t => '`' + String(t ?? '').replace(/`/g, \"'\").slice(0, 160) + '`';\nconst ICON = { ready: ':large_blue_circle:', pr_open: ':large_blue_circle:', merged: ':large_green_circle:', verified: ':large_green_circle:',\n  failed: ':red_circle:', not_target: ':white_circle:', discarded: ':white_circle:', stopped: ':white_circle:', expired: ':white_circle:',\n  file_changed: ':large_orange_circle:', not_improved: ':large_orange_circle:', reverted: ':white_circle:' };\nconst d = e.detail ?? null;\nconst head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${clip(e.label, 80)}` + (d?.path ? ` · ${code(d.path)}` : '');\nconst blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];\nconst lines = [];\nif (d?.reason) lines.push(`*무엇을 왜* ${clip(d.reason, 200)}`);\nif (d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));\nif (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);\nif (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);\nif (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');\nif (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* 저장소에서 PR #${e.pr_number} 을 검토·병합하세요.`);\nif (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });\nconst LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',\n  act_fix_discard: '이 수정안과 fix 브랜치를 버립니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',\n  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };\nconst btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({\n  type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },\n  ...(b.action_id === 'act_fix_pr' ? { style: 'primary' } : {}),\n  confirm: { title: { type: 'plain_text', text: clip(b.text, 30) }, text: { type: 'mrkdwn', text: LABEL_CONFIRM[b.action_id] },\n    confirm: { type: 'plain_text', text: '확인' }, deny: { type: 'plain_text', text: '취소' } } }));\nif (btns.length) blocks.push({ type: 'actions', elements: btns });\nconst tail = [e.incident_id ? `사건 #${e.incident_id}` : null, `수정안 ${code(e.fix_run)}`, e.attempts ? `시도 ${e.attempts}번` : null,\n  d?.branch ? `브랜치 ${code(d.branch)}` : null].filter(Boolean).join(' · ');\nblocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: tail }] });\nconst place = e.place ?? {};\n// 준비됨: 줄 단위 diff 를 스레드에 (60줄까지, 넘으면 브랜치에서)\nconst FENCE = '`'.repeat(3);\nlet diff = null;\nif (e.state === 'ready' && d?.diff && place.channel) {\n  const ls = String(d.diff).split('\\n');\n  const body = ls.slice(0, 60).join('\\n').split(FENCE).join('ʼʼʼ') + (ls.length > 60 ? `\\n… (${ls.length - 60}줄 더, 브랜치 ${d.branch} 에서)` : '');\n  diff = { channel: place.channel, thread_ts: place.thread_ts ?? place.ts, text: `*${clip(d.path, 120)}* 바뀌는 줄\\n${FENCE}\\n${body}\\n${FENCE}` };\n}\nreturn [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: head.replace(/[*:`]/g, ''), blocks, diff,\n  audit: { flow: 'wf-07-fix', result: `event:${e.state}`, fix_run: e.fix_run, incident_id: e.incident_id ?? null } } }];"
+      }
+    },
+    {
+      "id": "adb1c924-b4f8-5be8-a04c-acf7f59e01d0",
+      "name": "진행 글 고치기",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        650
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/update",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "fe221fb2-5498-5c1a-a945-8beb8f6985d6",
+      "name": "diff 있음?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        650
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7f03eb57-6907-5c20-a486-d458fe900e30",
+              "leftValue": "={{ !!$('진행 글 그리기').item.json.diff }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ac248268-0bf3-5be4-af5d-4e23f8a52d88",
+      "name": "diff 올리기",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
+        600
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('진행 글 그리기').item.json.diff) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kcgatewayapi0001",
+          "name": "chat-gateway API"
+        }
+      }
+    },
+    {
+      "id": "45727575-87a7-5ee7-a864-73c554d220cc",
+      "name": "감사 기록",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// 어느 갈래에서 왔든 감사 기록 하나\nconst a = $json.audit ?? (() => { try { return $('진행 글 그리기').item.json.audit; } catch { return null; } })() ?? { flow: 'wf-07-fix', result: 'unknown' };\nreturn [{ json: { ...a, execution_id: $execution.id } }];"
+      }
+    },
+    {
+      "id": "1ba96bbf-72b9-5f1f-94ca-a9b9d88a93a5",
+      "name": "감사 (WF-99)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2640,
+        300
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "kcwf99audit00001",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    }
+  ],
+  "connections": {
+    "WF-01 에서 호출": {
+      "main": [
+        [
+          {
+            "node": "버튼 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "버튼 정리": {
+      "main": [
+        [
+          {
+            "node": "만들기?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "만들기?": {
+      "main": [
+        [
+          {
+            "node": "진행 글",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "고르기?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "진행 글": {
+      "main": [
+        [
+          {
+            "node": "수정안 시작",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "수정안 시작": {
+      "main": [
+        [
+          {
+            "node": "시작 결과",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "시작 결과": {
+      "main": [
+        [
+          {
+            "node": "시작 못 함?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "감사 기록",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "시작 못 함?": {
+      "main": [
+        [
+          {
+            "node": "진행 글에 이유",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "고르기?": {
+      "main": [
+        [
+          {
+            "node": "버튼 전달",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "거절 답장",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "버튼 전달": {
+      "main": [
+        [
+          {
+            "node": "고르기 결과",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "고르기 결과": {
+      "main": [
+        [
+          {
+            "node": "고름?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "고름?": {
+      "main": [
+        [
+          {
+            "node": "진행 글 그리기",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "고르기 실패 답장",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "고르기 실패 답장": {
+      "main": [
+        [
+          {
+            "node": "감사 기록",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "진행 이벤트": {
+      "main": [
+        [
+          {
+            "node": "진행 글 그리기",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "진행 글 그리기": {
+      "main": [
+        [
+          {
+            "node": "진행 글 고치기",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "감사 기록",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "진행 글 고치기": {
+      "main": [
+        [
+          {
+            "node": "diff 있음?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "diff 있음?": {
+      "main": [
+        [
+          {
+            "node": "diff 올리기",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "감사 기록": {
+      "main": [
+        [
+          {
+            "node": "감사 (WF-99)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "kcwf99audit00001"
+  },
+  "pinData": {},
+  "tags": []
+}

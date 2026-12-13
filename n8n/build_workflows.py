@@ -45,7 +45,7 @@ CRED = {
     "k8s_actions": {"id": "kck8sactions0001", "name": "kubernetes: demo 보안 조치"},
 }
 WF = {"intake": "kcwf01intake0001", "investigate": "kcwf02investig01", "actions": "kcwf03actions001", "mlops": "kcwf04mlops00001",
-      "policy": "kcwf06policy0001", "quarantine": "kcwf05quaran0001", "audit": "kcwf99audit00001"}
+      "policy": "kcwf06policy0001", "quarantine": "kcwf05quaran0001", "fix": "kcwf07fixloop001", "audit": "kcwf99audit00001"}
 QUARANTINE_LABEL = "security.kube-chatops/quarantine"  # 이 라벨이 붙은 파드는 demo/security 의 CiliumNetworkPolicy 가 모든 통신을 막는다
 
 # Slack 사용자 ID → 역할. viewer: 조사와 조회, operator: viewer + 조치 승인 (Day 6).
@@ -206,6 +206,8 @@ if (role === 'none') {{
   mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)
 }} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {{
   mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)
+}} else if (ev.type === 'button_click' && /^(fix_make$|act_fix_)/.test(String(ev.action?.id ?? ''))) {{
+  mode = 'fix';  // 수정안 만들기·진행 글 버튼 → WF-07 (역할 확인은 WF-07 이 한다)
 }} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {{
   mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)
 }} else if (ev.type === 'button_click') {{
@@ -282,6 +284,9 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
     if_true(W, "사건 조회?", (660, 800), "={{ $json.mode === 'incident' }}"),
     http(W, "사건 기록", (880, 800), "GET", INCIDENT_URL.replace("AGENT_BASE", AGENT), None, "agent"),
     code(W, "사건 답장", (1100, 800), INCIDENT_REPLY),
+    if_true(W, "수정안?", (660, 1000), "={{ $json.mode === 'fix' }}"),
+    node(W, "수정안 (WF-07)", "n8n-nodes-base.executeWorkflow", 1.2, (880, 1000),
+         {"workflowId": {"__rl": True, "value": WF["fix"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
     if_true(W, "보안 조치?", (660, 550), "={{ $json.mode === 'security' }}"),
     node(W, "조치 (WF-03)", "n8n-nodes-base.executeWorkflow", 1.2, (880, 450),
          {"workflowId": {"__rl": True, "value": WF["actions"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
@@ -304,7 +309,8 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
 ], links(
     ("Slack 이벤트", "준비"), ("준비", "분류 필요?"),
     ("분류 필요?", "의도 분류", 0), ("분류 필요?", "사건 조회?", 1),
-    ("사건 조회?", "사건 기록", 0), ("사건 조회?", "보안 조치?", 1), ("사건 기록", "사건 답장"), ("사건 답장", "답장 정리"),
+    ("사건 조회?", "사건 기록", 0), ("사건 조회?", "수정안?", 1),
+    ("수정안?", "수정안 (WF-07)", 0), ("수정안?", "보안 조치?", 1), ("사건 기록", "사건 답장"), ("사건 답장", "답장 정리"),
     ("보안 조치?", "조치 (WF-03)", 0), ("보안 조치?", "정책?", 1),
     ("정책?", "정책 (WF-06)", 0), ("정책?", "MLOps?", 1),
     ("의도 분류", "다음 단계"), ("다음 단계", "조사?"),
@@ -603,6 +609,13 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
         confirm: { title: { type: 'plain_text', text: `${pname} ${APPROVE[a.type][0]}`.slice(0, 100) }, confirm: { type: 'plain_text', text: '실행' }, deny: { type: 'plain_text', text: '취소' },
           text: { type: 'mrkdwn', text: `\`${m}\` ${APPROVE[a.type][1]}` } } });
     }
+  }
+  // 수정안 만들기: agent 가 인계서를 만든 보고서(원인이 설정, 보안 아님)만. 실제로 만들 수 있는지(연결·대상)는 누른 뒤 agent 가 본다.
+  const incNo = res.body?.incident?.incident_id;
+  if (!noButtons && !security && r.handoff?.category === 'config' && Number.isInteger(incNo)) {
+    btns.push({ type: 'button', action_id: 'fix_make', value: String(incNo), text: { type: 'plain_text', text: '수정안 만들기' },
+      confirm: { title: { type: 'plain_text', text: '수정안 만들기' }, confirm: { type: 'plain_text', text: '만들기' }, deny: { type: 'plain_text', text: '취소' },
+        text: { type: 'mrkdwn', text: '설정 파일 수정안을 만들어 fix 브랜치에서 검사합니다 (렌더 비교, 서버 dry-run, 저장소 CI). 저장소에 바로 반영하지 않고, 준비되면 PR 을 올릴지 묻습니다.' } } });
   }
   if (btns.length) blocks.push({ type: 'actions', elements: btns });
   const q = req.quarantine;
@@ -1790,6 +1803,135 @@ quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
 ], links(("WF-02 에서 호출", "파드 조회"), ("파드 조회", "격리 수 조회"), ("격리 수 조회", "격리 계획"), ("격리 계획", "격리 필요?"),
          ("격리 필요?", "격리", 0), ("격리 필요?", "결과", 1), ("격리", "결과")))
 
+# ---------------- WF-07 fix (수정안 루프) ----------------
+# 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기](act_fix_*, 값 = 수정안 id).
+#    operator 만, Slack 에서만. 만들기는 스레드에 진행 글을 먼저 올리고 그 글을 수정안의 자리(place)로 agent 에 넘긴다.
+# 2) agent 의 진행 이벤트(webhook fix-event): 자리의 진행 글을 그 상태로 고친다. 준비됨이면 줄 단위 diff 를 스레드에 단다.
+#    같은 이벤트를 두 번 받아도 같은 글이 된다 (diff 댓글만 한 번 더 달릴 수 있다).
+W = WF["fix"]
+FIX_REQ = """
+const ev = $json;
+const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
+let op = id === 'fix_make' ? 'make' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';
+if (ev.platform !== 'slack') { op = 'deny'; note = '수정안은 Slack 에서만 만들고 고를 수 있습니다.'; }
+else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
+else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
+else if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }
+else if (op === 'use' && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
+return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' ? value : null } }];
+"""
+FIX_RENDER = """
+// 진행 이벤트 → 진행 글 (머리 한 줄, 무엇을 왜, 칸 5줄, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
+const e = $json.body ?? $json;
+const clip = (t, n) => { const x = String(t ?? '').replace(/[<>]/g, ' ').replace(/\\s+/g, ' ').trim(); return x.length > n ? x.slice(0, n - 1) + '…' : x; };
+const code = t => '`' + String(t ?? '').replace(/`/g, "'").slice(0, 160) + '`';
+const ICON = { ready: ':large_blue_circle:', pr_open: ':large_blue_circle:', merged: ':large_green_circle:', verified: ':large_green_circle:',
+  failed: ':red_circle:', not_target: ':white_circle:', discarded: ':white_circle:', stopped: ':white_circle:', expired: ':white_circle:',
+  file_changed: ':large_orange_circle:', not_improved: ':large_orange_circle:', reverted: ':white_circle:' };
+const d = e.detail ?? null;
+const head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${clip(e.label, 80)}` + (d?.path ? ` · ${code(d.path)}` : '');
+const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];
+const lines = [];
+if (d?.reason) lines.push(`*무엇을 왜* ${clip(d.reason, 200)}`);
+if (d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
+if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);
+if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
+if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
+if (e.state === 'pr_open' && e.pr_number) lines.push(`*할 일:* 저장소에서 PR #${e.pr_number} 을 검토·병합하세요.`);
+if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
+const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
+  act_fix_discard: '이 수정안과 fix 브랜치를 버립니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
+  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };
+const btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({
+  type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },
+  ...(b.action_id === 'act_fix_pr' ? { style: 'primary' } : {}),
+  confirm: { title: { type: 'plain_text', text: clip(b.text, 30) }, text: { type: 'mrkdwn', text: LABEL_CONFIRM[b.action_id] },
+    confirm: { type: 'plain_text', text: '확인' }, deny: { type: 'plain_text', text: '취소' } } }));
+if (btns.length) blocks.push({ type: 'actions', elements: btns });
+const tail = [e.incident_id ? `사건 #${e.incident_id}` : null, `수정안 ${code(e.fix_run)}`, e.attempts ? `시도 ${e.attempts}번` : null,
+  d?.branch ? `브랜치 ${code(d.branch)}` : null].filter(Boolean).join(' · ');
+blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: tail }] });
+const place = e.place ?? {};
+// 준비됨: 줄 단위 diff 를 스레드에 (60줄까지, 넘으면 브랜치에서)
+const FENCE = '`'.repeat(3);
+let diff = null;
+if (e.state === 'ready' && d?.diff && place.channel) {
+  const ls = String(d.diff).split('\\n');
+  const body = ls.slice(0, 60).join('\\n').split(FENCE).join('ʼʼʼ') + (ls.length > 60 ? `\\n… (${ls.length - 60}줄 더, 브랜치 ${d.branch} 에서)` : '');
+  diff = { channel: place.channel, thread_ts: place.thread_ts ?? place.ts, text: `*${clip(d.path, 120)}* 바뀌는 줄\\n${FENCE}\\n${body}\\n${FENCE}` };
+}
+return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: head.replace(/[*:`]/g, ''), blocks, diff,
+  audit: { flow: 'wf-07-fix', result: `event:${e.state}`, fix_run: e.fix_run, incident_id: e.incident_id ?? null } } }];
+"""
+FIX_START_RESULT = """
+// 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.
+const req = $('버튼 정리').item.json, post = $('진행 글').item.json, res = $json;
+const why = { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',
+  503: '수정안 기능이 꺼져 있습니다.', 404: '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;
+const ok = res.statusCode === 201 || res.statusCode === 200;
+return [{ json: { ok, channel: req.channel_id, ts: post.body?.ts ?? null,
+  text: ok ? '' : `:white_circle: *수정안* · 만들지 않음 · ${why}`,
+  audit: { flow: 'wf-07-fix', result: ok ? 'make:queued' : `make:${res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id,
+    fix_run: res.body?.fix_run?.fix_run ?? res.body?.fix_run ?? null } } }];
+"""
+FIX_USE_RESULT = """
+// 진행 글 버튼 결과. 200 이면 새 상태로 진행 글을 그린다(진행 글 그리기), 아니면 스레드에 이유
+const req = $('버튼 정리').item.json, res = $json;
+if (res.statusCode === 200) return [{ json: { ok: true, body: res.body.fix_run } }];
+const why = res.body?.error ?? res.body?.detail ?? `agent ${res.statusCode ?? '연결 실패'}`;
+return [{ json: { ok: false, channel: req.channel_id, thread_ts: req.thread_id, text: `:white_circle: 수정안 버튼을 처리하지 못했습니다: ${String(why).slice(0, 200)}`,
+  audit: { flow: 'wf-07-fix', result: `use:${res.statusCode ?? 'error'}`, user_id: req.user_id, fix_run: req.fix_run, action: req.action?.id } } }];
+"""
+FIX_AUDIT = """
+// 어느 갈래에서 왔든 감사 기록 하나
+const a = $json.audit ?? (() => { try { return $('진행 글 그리기').item.json.audit; } catch { return null; } })() ?? { flow: 'wf-07-fix', result: 'unknown' };
+return [{ json: { ...a, execution_id: $execution.id } }];
+"""
+fix = workflow(W, "WF-07 fix (수정안)", [
+    node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 300), {"inputSource": "passthrough"}),
+    code(W, "버튼 정리", (220, 300), FIX_REQ),
+    if_true(W, "만들기?", (440, 300), "={{ $json.op === 'make' }}"),
+    http(W, "진행 글", (660, 200), "POST", f"{GATEWAY}/slack/post",
+         "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: ':hourglass_flowing_sand: *수정안* · 만들려고 줄 섰습니다' }) }}", "gateway"),
+    http(W, "수정안 시작", (880, 200), "POST", f"{AGENT}/fixes",
+         "={{ JSON.stringify({ incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, "
+         "place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}", "agent", timeout_ms=15000),
+    code(W, "시작 결과", (1100, 200), FIX_START_RESULT),
+    if_true(W, "시작 못 함?", (1320, 200), "={{ !$json.ok && !!$json.ts }}"),
+    http(W, "진행 글에 이유", (1540, 150), "POST", f"{GATEWAY}/slack/update",
+         "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text }) }}", "gateway"),
+    if_true(W, "고르기?", (660, 450), "={{ $json.op === 'use' }}"),
+    http(W, "버튼 전달", (880, 450), "POST", "={{ '" + AGENT + "/fixes/' + $json.fix_run + '/use' }}",
+         "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id }) }}", "agent", timeout_ms=30000),
+    code(W, "고르기 결과", (1100, 450), FIX_USE_RESULT),
+    if_true(W, "고름?", (1320, 450), "={{ $json.ok }}"),
+    http(W, "고르기 실패 답장", (1540, 550), "POST", f"{GATEWAY}/slack/post",
+         "={{ JSON.stringify({ channel: $json.channel, thread_ts: $json.thread_ts, text: $json.text }) }}", "gateway"),
+    http(W, "거절 답장", (660, 650), "POST", f"{GATEWAY}/slack/post",
+         "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.note }) }}", "gateway"),
+    webhook(W, "진행 이벤트", (1100, 800), "fix-event", "agent", respond="lastNode"),
+    code(W, "진행 글 그리기", (1760, 650), FIX_RENDER),
+    http(W, "진행 글 고치기", (1980, 650), "POST", f"{GATEWAY}/slack/update",
+         "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}", "gateway"),
+    if_true(W, "diff 있음?", (2200, 650), "={{ !!$('진행 글 그리기').item.json.diff }}"),
+    http(W, "diff 올리기", (2420, 600), "POST", f"{GATEWAY}/slack/post",
+         "={{ JSON.stringify($('진행 글 그리기').item.json.diff) }}", "gateway"),
+    code(W, "감사 기록", (2420, 300), FIX_AUDIT),
+    call_audit(W, "감사 (WF-99)", (2640, 300)),
+], links(
+    ("WF-01 에서 호출", "버튼 정리"), ("버튼 정리", "만들기?"),
+    ("만들기?", "진행 글", 0), ("만들기?", "고르기?", 1),
+    ("진행 글", "수정안 시작"), ("수정안 시작", "시작 결과"), ("시작 결과", "시작 못 함?"), ("시작 결과", "감사 기록"),
+    ("시작 못 함?", "진행 글에 이유", 0),
+    ("고르기?", "버튼 전달", 0), ("고르기?", "거절 답장", 1),
+    ("버튼 전달", "고르기 결과"), ("고르기 결과", "고름?"),
+    ("고름?", "진행 글 그리기", 0), ("고름?", "고르기 실패 답장", 1), ("고르기 실패 답장", "감사 기록"),
+    ("진행 이벤트", "진행 글 그리기"), ("진행 글 그리기", "진행 글 고치기"), ("진행 글 고치기", "diff 있음?"),
+    ("diff 있음?", "diff 올리기", 0), ("진행 글 그리기", "감사 기록"),
+    ("감사 기록", "감사 (WF-99)"),
+))
+
+
 # ---------------- WF-99 audit ----------------
 W = WF["audit"]
 ON_ERROR = """
@@ -1839,6 +1981,6 @@ if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     for wf, fname in ((intake, "wf-01-intake.json"), (investigate, "wf-02-investigate.json"), (actions, "wf-03-actions.json"),
                       (mlops, "wf-04-mlops.json"), (quarantine, "wf-05-quarantine.json"), (policy, "wf-06-policy.json"),
-                      (audit, "wf-99-audit.json")):
+                      (fix, "wf-07-fix.json"), (audit, "wf-99-audit.json")):
         (OUT / fname).write_text(json.dumps(wf, ensure_ascii=False, indent=2) + "\n")
         print(fname, len(wf["nodes"]), "nodes")
