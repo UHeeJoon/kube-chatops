@@ -74,6 +74,7 @@ SYSTEM_CACHE = {"type": "ephemeral", "ttl": "1h"} if settings.system_cache_ttl =
 # API 가 받는지는 뜰 때 enable_handoff() 가 작은 호출로 확인한 뒤에만 바꾼다 (12-13: 켜자마자 모든 조사가 400 이던 일).
 SYSTEM_BLOCKS = [{"type": "text", "text": INVESTIGATE_SYSTEM, "cache_control": SYSTEM_CACHE}]
 REPORT = REPORT_TOOL["name"]
+BASE_REPORT_TOOL, BASE_SYSTEM_BLOCKS = REPORT_TOOL, SYSTEM_BLOCKS
 
 
 async def enable_handoff() -> str | None:
@@ -216,11 +217,20 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
 
 
 async def investigate(state: State, runtime: Runtime[Ctx]) -> dict:
+    global REPORT_TOOL, SYSTEM_BLOCKS
     ctx = runtime.context
-    resp = await _llm(
-        ctx, "answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model, effort=state.get("effort") or settings.investigate_effort,
-        system=SYSTEM_BLOCKS, messages=state["messages"], tools=ctx.toolbox.tools + [REPORT_TOOL],
-    )
+    call = dict(endpoint="answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model,
+                effort=state.get("effort") or settings.investigate_effort, messages=state["messages"])
+    try:
+        resp = await _llm(ctx, call.pop("endpoint"), system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL], **call)
+    except anthropic.BadRequestError:
+        if REPORT_TOOL is BASE_REPORT_TOOL:
+            raise
+        # 뜰 때 시험은 통과해도 MCP 도구와 함께 보내면 거절될 수 있다 (12-13). 이 프로세스에서는 인계서를 끄고 원래 도구로 다시 보낸다.
+        log.error("인계서를 붙인 보고서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
+        REPORT_TOOL, SYSTEM_BLOCKS = BASE_REPORT_TOOL, BASE_SYSTEM_BLOCKS
+        endpoint = "answer" if _is_answer(state) else "investigate"
+        resp = await _llm(ctx, endpoint, system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL], **call)
     update: dict[str, Any] = {
         "messages": [{"role": "assistant", "content": _content(resp)}],
         "llm_calls": state.get("llm_calls", 0) + 1,
