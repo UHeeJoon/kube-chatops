@@ -131,10 +131,24 @@ def test_render_check_runs_dry_run_on_changed():
 
 def test_pr_text():
     run = {"id": "0123456789ab", "incident_id": 72, "connection": "platform", "path": "v.yaml", "attempts": 2,
-           "patch": "--- before\n+++ after\n-  memory: 1Gi\n+  memory: 2Gi\n",
+           "patch": "--- before\n+++ after\n@@ -33,6 +33,6 @@\n-  memory: 1Gi\n+  memory: 2Gi\n",
            "handoff": {"hypothesis": "loki 가 OOMKilled (password: hunter2hunter2)", "done_when": {"query": "q", "op": "<", "threshold": 0.8, "window": "30m"}},
            "work": {"app": "loki", "reason": "메모리 한도 1Gi → 2Gi", "changes": ["StatefulSet monitoring/loki · limits.memory: 1Gi → 2Gi"],
                     "impact": ["파드 1개가 다시 뜸"]}}
-    assert fixwork.pr_title(run) == "fix(loki): 메모리 한도 1Gi → 2Gi"
+    assert fixwork.pr_title(run) == "loki v.yaml 고침"  # 모델이 쓴 제목이 없으면
+    run["work"]["title"] = "loki 메모리 한도 1Gi → 2Gi"
+    assert fixwork.pr_title(run) == "loki 메모리 한도 1Gi → 2Gi"
+    run["work"]["title"] = "가" * 30 + " " + "나" * 60
+    assert fixwork.pr_title(run) == "가" * 30 + "…"  # 낱말 중간에서 자르지 않음
     body = fixwork.pr_body(run, "U1")
-    assert "사건 #72" in body and "limits.memory" in body and "+  memory: 2Gi" in body and "U1" in body and "hunter2" not in body
+    assert "사건 #72" in body and "+  memory: 2Gi" in body and "U1" in body and "hunter2" not in body
+    # 칸 경로 목록과 diff 머리 줄은 빼고, 머리 줄 자리에 주석 한 줄
+    assert "limits.memory" not in body and "--- before" not in body and "+++ after" not in body and "@@" not in body
+    assert "# v.yaml 33번째 줄부터" in body
+
+
+def test_readable_diff_code_paths():
+    d = "--- a/demo/app/main.py\n+++ b/demo/app/main.py\n@@ -10,3 +10,4 @@\n x\n+y\n--- /dev/null\n+++ b/demo/tests/test_x.py\n@@ -0,0 +1,2 @@\n+def test_x():\n+    pass\n"
+    from app.progress import readable_diff
+    out = readable_diff(d, "demo")
+    assert out.splitlines() == ["# demo/app/main.py 10번째 줄부터", " x", "+y", "# demo/tests/test_x.py 1번째 줄부터", "+def test_x():", "+    pass"]

@@ -303,8 +303,8 @@ async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
                 continue
             reason = " ".join(str(out.get("reason") or "").split())[:200]
             base_commit, commit = await fixwork.commit(gw, run["connection"], w["base_branch"], run["branch"], run["path"], proposed,
-                                                       f"fix: {reason} (kube-chatops 수정안 {run['id']})")
-            w.update(reason=reason, changes=[c.text() for c in r.changes], impact=r.impact, base_commit=base_commit, commit=commit,
+                                                       f"{' '.join(str(out.get('title') or '').split())[:80] or reason} (kube-chatops 수정안 {run['id']})")
+            w.update(reason=reason, title=" ".join(str(out.get("title") or "").split())[:80], changes=[c.text() for c in r.changes], impact=r.impact, base_commit=base_commit, commit=commit,
                      cost_usd=round(float(w.get("cost_usd") or 0) + ctx.usage.cost_usd, 6))
             return await fixes.move(run["id"], "checking", expect="writing", note=f"시도 {attempts}", attempts=attempts, base_sha=sha,
                                     patch=r.diff[:60000], content_hash=hashlib.sha256(proposed.encode()).hexdigest(), work=w)
@@ -371,7 +371,7 @@ async def _fix_write_code(state: Any, run: dict[str, Any]) -> dict[str, Any] | N
                 feedback = "새로 넣은 테스트 함수를 찾지 못했습니다. 재현 테스트를 이름이 있는 테스트 함수(test_…)로 내세요."
                 continue
             reason = " ".join(str(out.get("reason") or "").split())[:200]
-            msg = f"fix: {reason} (kube-chatops 수정안 {run['id']})"
+            msg = f"{' '.join(str(out.get('title') or '').split())[:80] or reason} (kube-chatops 수정안 {run['id']})"
             repro = f"{run['branch']}-repro"
             for b in (run["branch"], repro):  # 다시 쓰기면 지난 시도의 브랜치를 지우고 기본 브랜치 끝에서 새로
                 await fixwork.discard_branch(gw, conn, b)
@@ -382,7 +382,7 @@ async def _fix_write_code(state: Any, run: dict[str, Any]) -> dict[str, Any] | N
             for path, (_, new) in sorted(changed.items()):
                 b0, commit = await fixwork.commit(gw, conn, w["base_branch"], run["branch"], path, new, msg)
                 base_commit = base_commit or b0
-            w.update(reason=reason, changes=sorted(changed), tests=names, repro_commit=repro_commit, commit=commit, base_commit=base_commit,
+            w.update(reason=reason, title=" ".join(str(out.get("title") or "").split())[:80], changes=sorted(changed), tests=names, repro_commit=repro_commit, commit=commit, base_commit=base_commit,
                      phase="repro", file_shas={p: shas.get(p) for p, (old, _) in changed.items()},
                      impact=[f"반영: 이미지 빌드 → 배포 저장소 digest 갱신 → {w.get('app')} 롤아웃"],
                      cost_usd=round(float(w.get("cost_usd") or 0) + ctx.usage.cost_usd, 6))
@@ -450,7 +450,7 @@ async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: s
             return await fixes.get(run["id"]) or run
         await fixwork.commit(gw, run["connection"], w["base_branch"], branch, run["path"], old[0], f"revert: kube-chatops 수정안 {run['id']} 되돌리기")
         pr = await gw.github("POST", run["connection"], "pulls", body={
-            "title": f"revert: {fixwork.pr_title(run)}"[:120], "head": branch, "base": w.get("base_branch"),
+            "title": f"되돌리기: {fixwork.pr_title(run)}"[:120], "head": branch, "base": w.get("base_branch"),
             "body": f"kube-chatops 수정안 `{run['id']}` (PR #{run.get('pr_number')}) 를 되돌립니다.\n\n"
                     f"반영 확인: {w.get('verify_result') or '-'}\n\n승인: {user or '-'}"})
     except (GatewayUnavailable, GatewayDenied) as e:

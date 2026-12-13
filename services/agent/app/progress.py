@@ -8,6 +8,7 @@ LLM 이 아니라 이 표가 정한다: 어느 상태에서 어디로 갈 수 �
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -138,5 +139,29 @@ def _detail(run: dict[str, Any]) -> dict[str, Any] | None:
         "more_changes": max(0, len(w.get("changes") or []) - 5),
         "impact": w.get("impact") or [],
         "commit": w.get("commit"),
-        "diff": run.get("patch"),
+        "diff": readable_diff(run.get("patch") or "", run.get("path")) or None,
     }
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def readable_diff(diff: str, path: str | None = None) -> str:
+    """사람에게 보여 줄 diff: `--- before` · `+++ after` · `@@ -33,6 +33,6 @@` 머리 줄은 마크다운·Slack 코드 블록에서 읽기 어려워
+    빼고, 그 자리에 `# 파일 33번째 줄부터` 주석 한 줄을 둔다 (12-14 사용자 요청). 저장하는 patch 는 그대로 (재현 테스트 이름을 찾는 데 쓴다)."""
+    out: list[str] = []
+    cur = path
+    for line in diff.splitlines():
+        if line.startswith("--- "):
+            continue
+        if line.startswith("+++ "):
+            name = line[4:].strip()
+            if name not in ("after", "/dev/null"):
+                cur = name[2:] if name.startswith("b/") else name
+            continue
+        m = _HUNK.match(line)
+        if m:
+            out.append(f"# {cur} {m.group(1)}번째 줄부터" if cur else f"# {m.group(1)}번째 줄부터")
+            continue
+        out.append(line)
+    return "\n".join(out)
