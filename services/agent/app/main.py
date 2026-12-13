@@ -44,7 +44,14 @@ from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
 from .fixruns import Invalid as FixInvalid  # noqa: E402
-from .jobs import Jobs  # noqa: E402
+from .argocd import ArgoCD  # noqa: E402
+from .argocd import Unavailable as ArgoUnavailable  # noqa: E402
+from .dryrun import DryRun  # noqa: E402
+from .dryrun import Unavailable as ApiUnavailable  # noqa: E402
+from .gateway import Gateway  # noqa: E402
+from .gateway import Unavailable as GatewayUnavailable  # noqa: E402
+from .jobs import Defer, Jobs  # noqa: E402
+from .locate import NotTarget, locate  # noqa: E402
 from .incidents import Incidents, busy_answer, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
 from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .proposals import Invalid, Proposals  # noqa: E402
@@ -112,7 +119,10 @@ async def lifespan(app: FastAPI):
     app.state.jobs = jobs
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
     fixes.start(_deliver_fix_event)
-    log.info("수정안 루프 %s", "켜짐" if settings.fix_enabled else "꺼짐")
+    app.state.fix_tools, app.state.fix_blocked = None, None
+    if settings.fix_enabled:
+        app.state.fix_tools, app.state.fix_blocked = await _fix_tools()
+    log.info("수정안 루프 %s", ("막힘: " + app.state.fix_blocked) if app.state.fix_blocked else "켜짐" if settings.fix_enabled else "꺼짐")
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
@@ -212,20 +222,54 @@ async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]
         raise
 
 
+async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway] | None, str | None]:
+    """수정 모드가 쓸 바깥 수단과, 못 쓰면 그 이유. dry-run 계정이 dry-run 만 되는지 먼저 본다 (아니면 수정 모드를 쓰지 않는다)."""
+    if not settings.argocd_token or not settings.agent_repo_token:
+        return None, "ARGOCD_TOKEN·AGENT_REPO_TOKEN 이 없습니다"
+    try:
+        problem = await DryRun().self_check(settings.fix_dryrun_check_namespace)
+    except ApiUnavailable as e:
+        problem = str(e)
+    if problem:
+        return None, problem
+    return (ArgoCD(settings.argocd_url, settings.argocd_token.get_secret_value()),
+            Gateway(settings.gateway_url, settings.agent_repo_token.get_secret_value())), None
+
+
 async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
-    """수정 작업 하나를 한 단계씩 진행한다. 지금(2단계)은 진행기의 뼈대: 꺼져 있으면 멈추고, 켜져 있어도
-    대상 찾기(Argo CD·저장소 연결, 3·4단계)가 아직 없어 "준비되지 않음" 으로 끝낸다. 결과는 진행 이벤트로 나가므로 작업 결과는 전달하지 않는다."""
+    """수정 작업 하나를 한 단계씩 진행한다 (4단계 첫 묶음: 대상 찾기까지). 바깥 수단에 닿지 못하면 미뤘다가 다시 (단계 제한 시간을 넘으면 진행기가 끝낸다).
+    결과는 진행 이벤트로 나가므로 작업 결과는 전달하지 않는다."""
     fixes: FixRuns = state.fixes
     run = await fixes.get(fix_id)
     if run is None or run["state"] in progress.TERMINAL:
         return 200, {"fix_run": fix_id, "skipped": True}
-    if not settings.fix_enabled:
-        await fixes.move(fix_id, "stopped", expect=run["state"], note="수정 기능이 꺼짐")
+    if not settings.fix_enabled or state.fix_blocked or state.fix_tools is None:
+        await fixes.move(fix_id, "stopped", expect=run["state"], note=state.fix_blocked or "수정 기능이 꺼짐")
         return 200, {"fix_run": fix_id, "state": "stopped"}
+    argo, gw = state.fix_tools
     if run["state"] == "queued":
         run = await fixes.move(fix_id, "locating", expect="queued") or run
     if run["state"] == "locating":
-        await fixes.move(fix_id, "failed", expect="locating", error="수정 모드의 대상 찾기가 아직 준비되지 않았습니다")
+        if run["kind"] != "config":
+            await fixes.move(fix_id, "not_target", expect="locating", error="코드 수정은 아직 준비되지 않았습니다")
+            return 200, {"fix_run": fix_id, "state": "not_target"}
+        try:
+            found = await locate(run["handoff"], argo, gw)
+        except NotTarget as e:
+            await fixes.move(fix_id, "not_target", expect="locating", error=str(e))
+            return 200, {"fix_run": fix_id, "state": "not_target"}
+        except (ArgoUnavailable, GatewayUnavailable) as e:
+            log.warning("대상 찾기 미룸 fix=%s: %s", fix_id, e)
+            raise Defer(60) from e
+        try:
+            run = await fixes.move(fix_id, "writing", expect="locating", note=f"{found.owner.app} → {found.repo}/{found.path}",
+                                   connection=found.connection, repo=found.repo, path=found.path, base_sha=found.base_sha,
+                                   branch=f"fix/{fix_id}") or run
+        except Busy:
+            await fixes.move(fix_id, "failed", expect="locating", error=f"{found.repo}/{found.path} 에 진행 중인 다른 수정안이 있습니다")
+            return 200, {"fix_run": fix_id, "state": "failed"}
+    if run["state"] == "writing":
+        await fixes.move(fix_id, "failed", expect="writing", error="수정안 쓰기가 아직 준비되지 않았습니다")
     return 200, {"fix_run": fix_id}
 
 
