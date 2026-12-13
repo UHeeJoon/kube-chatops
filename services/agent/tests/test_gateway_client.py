@@ -1,0 +1,23 @@
+import asyncio
+import json
+
+import httpx2
+
+from app import gateway
+
+
+def test_non_get_calls_send_a_json_object(monkeypatch):
+    # 게이트웨이는 GET 이 아닌 호출의 본문이 JSON 객체여야 받는다. 본문 없는 DELETE 는 400 이었다 (12-14 fix/ 브랜치가 안 지워짐).
+    seen = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen.append((req.method, req.content))
+        return httpx2.Response(204) if req.method == "DELETE" else httpx2.Response(200, json={})
+
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(gateway.httpx2, "AsyncClient", lambda **kw: real(transport=httpx2.MockTransport(handler), **kw))
+    gw = gateway.Gateway("http://gw", "t")
+    asyncio.run(gw.github("DELETE", "workloads", "git/refs/heads/fix/0123456789ab"))
+    asyncio.run(gw.github("GET", "workloads", "pulls/1"))
+    assert seen[0][0] == "DELETE" and json.loads(seen[0][1]) == {}
+    assert seen[1] == ("GET", b"")
