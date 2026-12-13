@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     agent_repo_token: SecretStr | None = None
     # dry-run 계정이 dry-run 만 되는지 뜰 때 확인할 네임스페이스 (그 계정의 RoleBinding 이 있는 곳)
     fix_dryrun_check_namespace: str = "monitoring"
+    # Slack 계정을 KubeScope 에 연결하지 않은 사람·알림 조사의 조회 범위 (리소스·로그·지표). 쉼표로 여럿.
+    # 위쪽 한도는 mcp-observe(라벨 kube-chatops.io/observe=true) 이고, 여기서 그 안을 더 좁힌다.
+    bot_namespaces: str = "demo"
     # 수정안 쓰기: 모델, 시도 수(검사·CI 실패 포함), 하루 예산 중 수정안 몫 (조사가 쓸 몫을 남긴다)
     fix_model: str = "claude-sonnet-5-5"
     fix_effort: str = "medium"

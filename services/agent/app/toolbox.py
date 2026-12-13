@@ -22,7 +22,7 @@ from prometheus_client import Counter, Histogram
 
 from .config import settings
 from .safety import guard_tool_text
-from .scope import INCIDENT, Delegation, check, usable
+from .scope import INCIDENT, Delegation, bot_scope, check, usable
 
 TOOL_CALLS = Counter("agent_tool_calls_total", "에이전트가 부른 MCP 도구 수", ["server", "tool", "status"])
 MCP_UNAVAILABLE = Counter("agent_mcp_unavailable_total", "연결하지 못해 요청에서 뺀 MCP 서버 수", ["server"])
@@ -37,6 +37,9 @@ class Toolbox:
         # delegation 이 있으면 (KubeScope 에서 온 질문) 묻는 사람의 권한으로만 조회한다: KubeScope 는 그 사람의 토큰으로,
         # 나머지 도구는 scope 안에서만. KubeScope 토큰이 없으면 KubeScope 도구를 빼고 시작한다.
         self.delegation = delegation
+        # 위임이 없으면 봇 권한 (BOT_NAMESPACES). 범위 검사는 어느 쪽이든 한다: mcp-observe 의 한도(라벨)는 이보다 넓을 수 있다.
+        self.bot = delegation is None
+        self.scope = bot_scope(settings.bot_namespaces) if delegation is None else delegation.scope
         self.denied: list[str] = []  # 범위 밖이라 부르지 않은 도구 (감사·보고용)
         # 이번 요청에서 부른 도구: 이름, 인자, 결과(ok|error|denied), 걸린 ms. 돌려받은 내용은 넣지 않는다 (감사 기록용)
         self.calls: list[dict[str, Any]] = []
@@ -63,7 +66,7 @@ class Toolbox:
                 continue
             self._clients[name] = client
             for t in listed.tools:
-                if self.delegation is not None and not usable(f"{name}__{t.name}", self.delegation.scope):
+                if not usable(f"{name}__{t.name}", self.scope, self.bot):
                     continue
                 self.tools.append({"name": f"{name}__{t.name}", "description": t.description or "", "input_schema": t.input_schema})
         self.tools.sort(key=lambda t: t["name"])
@@ -74,16 +77,15 @@ class Toolbox:
 
     async def call(self, full_name: str, args: dict[str, Any]) -> tuple[str, bool]:
         server, _, tool = full_name.partition("__")
-        if self.delegation is not None:
-            reason = check(full_name, args, self.delegation.scope)
-            if reason is not None:
-                self.denied.append(full_name)
-                self.calls.append({"tool": full_name, "args": args, "status": "denied", "ms": 0})
-                TOOL_CALLS.labels(server, tool, "denied").inc()
-                log.info("범위 밖 도구 호출을 막음: %s", full_name)
-                return f"<tool_output>\n{reason}\n</tool_output>", True
-            if full_name in INCIDENT:  # 사건 기록은 묻는 사람이 볼 수 있는 네임스페이스의 것만 (서버가 거른다)
-                args = {**args, "namespaces": list(self.delegation.scope.namespaces)}
+        reason = check(full_name, args, self.scope, self.bot)
+        if reason is not None:
+            self.denied.append(full_name)
+            self.calls.append({"tool": full_name, "args": args, "status": "denied", "ms": 0})
+            TOOL_CALLS.labels(server, tool, "denied").inc()
+            log.info("범위 밖 도구 호출을 막음: %s", full_name)
+            return f"<tool_output>\n{reason}\n</tool_output>", True
+        if full_name in INCIDENT and not self.bot:  # 사건 기록은 묻는 사람이 볼 수 있는 네임스페이스의 것만 (서버가 거른다)
+            args = {**args, "namespaces": list(self.scope.namespaces)}
         client = self._clients.get(server)
         if client is None:
             return f"알 수 없는 도구: {full_name}", True

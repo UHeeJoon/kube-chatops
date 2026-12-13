@@ -55,10 +55,18 @@ INCIDENT = {"runbook__similar_incidents", "runbook__recent_incidents", "runbook_
 NS_LABELS = ("namespace", "source_namespace", "destination_namespace")
 
 
-def usable(name: str, scope: AgentScope) -> bool:
+def bot_scope(namespaces: str) -> AgentScope:
+    """묻는 사람의 권한을 모를 때(Slack 계정 미연결, 알림 조사)의 범위. 설정 BOT_NAMESPACES."""
+    ns = [n.strip() for n in namespaces.split(",") if n.strip()]
+    return AgentScope(namespaces=ns, logs=list(ns), metrics=list(ns))
+
+
+def usable(name: str, scope: AgentScope, bot: bool = False) -> bool:
     """도구 목록에서 남길지. 범위 안에서 한 번도 쓸 수 없는 도구는 모델에게 보이지 않는다."""
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
+        return True
+    if bot and (name in INCIDENT or name == "prometheus__list_firing_alerts"):
         return True
     if name in INCIDENT:
         return bool(scope.namespaces)
@@ -74,10 +82,13 @@ def usable(name: str, scope: AgentScope) -> bool:
     return False
 
 
-def check(name: str, args: dict[str, Any], scope: AgentScope) -> str | None:
-    """범위 밖이면 모델에게 돌려줄 이유, 괜찮으면 None."""
+def check(name: str, args: dict[str, Any], scope: AgentScope, bot: bool = False) -> str | None:
+    """범위 밖이면 모델에게 돌려줄 이유, 괜찮으면 None.
+    bot: 봇 권한. 사건 기록과 울리는 알림 목록은 봇의 것이고 Slack 채널에도 올라가므로 범위로 거르지 않는다."""
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
+        return None
+    if bot and (name in INCIDENT or name == "prometheus__list_firing_alerts"):  # 알림이 뜨는 곳은 mcp-observe 가 정한다 (ALERT_NAMESPACES)
         return None
     if name in INCIDENT:
         return None if scope.namespaces else "묻는 사람은 사건 기록을 볼 수 있는 네임스페이스가 없습니다."
@@ -177,6 +188,12 @@ def promql_outside(query: str, allowed: list[str]) -> str | None:
     if selectors == 0:
         return "선택자가 없는 쿼리입니다."
     return None
+
+
+def note_bot(scope: AgentScope) -> str:
+    """봇 권한으로 묻는 질문 앞에 붙인다. 범위 밖이 필요하면 계정 연결을 안내하게 한다."""
+    return (f"[조회 범위 — 봇 권한 (묻는 사람의 Slack 계정이 KubeScope 에 연결되지 않음). 리소스·로그·지표: {_list(scope.namespaces)}. "
+            "범위 밖이 필요하면 볼 권한이 없다고 답하고, Slack 에서 `@봇 계정 연결` 로 본인 권한을 쓸 수 있다고 안내한다.]")
 
 
 def note(scope: AgentScope) -> str:

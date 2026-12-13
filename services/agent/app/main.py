@@ -59,7 +59,7 @@ from .incidents import Incidents, busy_answer, repeat_answer, search_document, s
 from .models import alert_name, job_priority, thread_context  # noqa: E402
 from .proposals import Invalid, Proposals  # noqa: E402
 from .safety import clean_text  # noqa: E402
-from .scope import Delegation, note  # noqa: E402
+from .scope import Delegation, note, note_bot  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}')
@@ -483,7 +483,9 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
             async with Toolbox(body.delegation) as toolbox:
                 ctx = g.Ctx(toolbox=toolbox, ledger=state.ledger, usage=usage)
                 # 실행마다 상한 카운터와 결과를 초기화한다 (messages 는 체크포인트에서 이어 붙는다)
-                question = f"{note(body.delegation.scope)}\n{body.question}" if body.delegation is not None else body.question
+                # 범위 안내: 위임이면 묻는 사람의 권한, Slack 질문이면 봇 권한 (알림 조사는 묻는 사람이 없으므로 붙이지 않는다)
+                scope_note = note(body.delegation.scope) if body.delegation is not None else (None if body.alert else note_bot(toolbox.scope))
+                question = f"{scope_note}\n{body.question}" if scope_note else body.question
                 inp = {"question": question, "mode": body.mode, "answer": None, "alert": body.alert, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
                 out = await state.graph.ainvoke(inp, config={"configurable": {"thread_id": body.thread_id}, "recursion_limit": 60}, context=ctx)
                 stopped = out.get("stopped_by") or "done"
