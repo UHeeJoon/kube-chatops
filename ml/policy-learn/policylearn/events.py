@@ -10,12 +10,20 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 GUARD_LABEL = "kube-chatops.io/runtime-guard"
 PURPOSE_LABEL = "kube-chatops/purpose"
 QUARANTINE_LABEL = "security.kube-chatops/quarantine"
 SELECTOR = '{namespace="kube-system", container="export-stdout"}'
+# 격리 사실은 chat-gateway 의 감사 기록(JSON 한 줄, logger "audit")에서 읽는다. n8n 이 격리 결과를 /audit 로 보낸다.
+# Loki 의 스트림 레이블은 namespace·pod·container 뿐이라 logger 는 줄 안에서 본다 (parse_quarantine).
+AUDIT_SELECTOR = '{namespace="aiops", container="app", pod=~"chat-gateway-.*"} |= "quarantine"'
+# 자동 격리(n8n WF-02 → WF-05)와 사람이 누른 격리 버튼(WF-03 sec_quarantine_pod). result 가 quarantined 인 줄만 격리로 본다.
+QUARANTINE_OPS = {"auto_quarantine": "auto", "quarantine_pod": "human"}
+_NS = re.compile(r"^[a-z0-9-]{1,63}$")
+_POD = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+_USER = re.compile(r"^(U[A-Z0-9]{4,20}|kubescope:[0-9a-f-]{36})$")
 # Deployment 파드: <이름>-<ReplicaSet 해시>-<5자>, Job 파드·StatefulSet: <이름>-<5자|번호>
 _POD_SUFFIX = re.compile(r"^(?P<w>.+?)(?:-[a-f0-9]{6,10})?-(?:[a-z0-9]{5}|\d+)$")
 _RUNC = re.compile(r"^/proc/self/fd/\d+$|/runc$")
@@ -59,6 +67,60 @@ class Event:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class Quarantine:
+    """격리 한 건. 공격 세션은 이 시각 앞 60분 안의 그 파드 실행이다 (analyze.Sessions)."""
+
+    time: str  # 격리 시각 RFC3339 (UTC)
+    namespace: str
+    pod: str
+    kind: str  # human (사람이 버튼으로) | auto (커널 차단 알림의 자동 격리) | label (감사 기록 없이 실행 기록의 격리 라벨로 안 것)
+    by: str = ""  # 누른 사람 (Slack 사용자 ID 또는 kubescope:<id>). 사람이 아니면 ""
+
+    @property
+    def at(self) -> datetime:
+        return datetime.fromisoformat(_iso(self.time))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_quarantine(line: str) -> Quarantine | None:
+    """감사 기록 한 줄 → 격리 한 건. 격리가 아니거나(거절·실패 포함) 모양이 틀리면 None."""
+    try:
+        doc = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or not (doc.get("logger") == "audit" or doc.get("audit") is True):
+        return None
+    kind = QUARANTINE_OPS.get(str(doc.get("op") or ""))
+    if kind is None or doc.get("result") != "quarantined":
+        return None
+    ns, _, pod = str(doc.get("target") or "").partition("/")
+    if not _NS.match(ns) or not _POD.match(pod):
+        return None
+    t = str(doc.get("quarantined_at") or doc.get("at") or "")
+    try:
+        datetime.fromisoformat(_iso(t))
+    except ValueError:
+        return None
+    by = str(doc.get("user_id") or "") if kind == "human" else ""
+    return Quarantine(time=t, namespace=ns, pod=pod, kind=kind, by=by if _USER.match(by) else "")
+
+
+def parse_quarantines(lines: Iterable[str]) -> list[Quarantine]:
+    """파드마다 처음 격리한 한 건 (같은 파드를 다시 누르면 "이미 격리됨" 이라 격리 줄은 하나지만, 겹쳐 읽어도 하나로)."""
+    first: dict[tuple[str, str], Quarantine] = {}
+    for line in lines:
+        q = parse_quarantine(line)
+        if q is None:
+            continue
+        key = (q.namespace, q.pod)
+        if key not in first or q.at < first[key].at:
+            first[key] = q
+    return sorted(first.values(), key=lambda q: q.at)
 
 
 def _iso(t: str) -> str:
@@ -166,13 +228,14 @@ def parse_lines(lines: Iterator[str]) -> list[Event]:
     return out
 
 
-def fetch_lines(loki_url: str, start: datetime, end: datetime, *, chunk: timedelta = timedelta(hours=6), limit: int = 5000) -> Iterator[str]:
+def fetch_lines(loki_url: str, start: datetime, end: datetime, *, chunk: timedelta = timedelta(hours=6), limit: int = 5000,
+                query: str = SELECTOR) -> Iterator[str]:
     """Loki 에서 기록을 시간 창으로 나눠 읽는다 (한 번에 limit 줄). 창이 가득 차면 반으로 나눠 다시 읽는다. 읽기만 한다."""
     import httpx
 
     def read(client: httpx.Client, a: datetime, b: datetime) -> Iterator[str]:
         r = client.get(f"{loki_url.rstrip('/')}/loki/api/v1/query_range",
-                       params={"query": SELECTOR, "start": int(a.timestamp() * 1e9), "end": int(b.timestamp() * 1e9), "limit": limit, "direction": "forward"})
+                       params={"query": query, "start": int(a.timestamp() * 1e9), "end": int(b.timestamp() * 1e9), "limit": limit, "direction": "forward"})
         r.raise_for_status()
         rows = [line for stream in r.json()["data"]["result"] for _, line in stream["values"]]
         if len(rows) >= limit and b - a > timedelta(minutes=1):

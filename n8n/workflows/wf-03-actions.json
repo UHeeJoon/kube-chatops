@@ -26,7 +26,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const ev = $json;\nconst id = ev.action?.id ?? '';\nconst value = String(ev.action?.value ?? '');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nlet namespace = null, pod = null, proposal = null;\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (op === 'delete_pod') {\n  // 격리 파드 삭제: 값은 네임스페이스/파드. 격리 라벨이 붙은 파드만 지우므로(다음 단계) 제안에 묶지 않는다.\n  [namespace, pod] = value.split('/');\n  if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(pod ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n} else {\n  // 재시작·증설·롤백: 값은 제안 id 뿐이다. 대상은 agent 에 저장된 제안에서 가져오고, 제안은 한 번만 쓰인다 (제안 사용).\n  proposal = (/^p:([0-9a-f]{32})$/.exec(value) ?? [])[1] ?? null;\n  if (!proposal) { op = 'deny'; note = '이 버튼은 예전 형식이거나 올바르지 않습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.'; }\n}\nreturn [{ json: { ...ev, op, namespace, pod, proposal, deploy: null, note } }];"
+        "jsCode": "const ev = $json;\nconst id = ev.action?.id ?? '';\nconst value = String(ev.action?.value ?? '');\nlet op = id === 'sec_delete_pod' ? 'delete_pod' : id === 'sec_quarantine_pod' ? 'quarantine_pod' : ['act_restart', 'act_rollback', 'act_scale'].includes(id) ? id.slice(4) : 'unknown', note = '';\nlet namespace = null, pod = null, proposal = null, alert = null, risk = null, reasons = null;\nif (ev.role !== 'operator') { op = 'deny'; note = '조치 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') note = `모르는 조치입니다 (${id}).`;\nelse if (op === 'delete_pod') {\n  // 격리 파드 삭제: 값은 네임스페이스/파드. 격리 라벨이 붙은 파드만 지우므로(다음 단계) 제안에 묶지 않는다.\n  [namespace, pod] = value.split('/');\n  if (!/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(pod ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n} else if (op === 'quarantine_pod') {\n  // 위험 세션 격리: 값은 {ns, pod, alert, risk, reasons} (WF-02 카드가 알림 규칙의 라벨로 만든 것). 대상이 격리해도 되는지는\n  // 다음 단계에서 파드를 다시 조회해 본다 (보호 라벨, 이미 격리됨). 위험도·신호는 감사 기록에만 쓴다.\n  let v = null;\n  try { v = JSON.parse(value); } catch { v = null; }\n  namespace = typeof v?.ns === 'string' ? v.ns : null;\n  pod = typeof v?.pod === 'string' ? v.pod : null;\n  alert = /^[0-9a-f]{1,32}$/.test(String(v?.alert ?? '')) ? v.alert : null;\n  risk = /^[01](\\.\\d{1,2})?$/.test(String(v?.risk ?? '')) ? Number(v.risk) : null;\n  reasons = /^[a-z,-]{1,120}$/.test(String(v?.reasons ?? '')) ? v.reasons : null;\n  if (value.length > 300 || !/^[a-z0-9-]{1,63}$/.test(namespace ?? '') || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(pod ?? '')) { op = 'deny'; note = '대상이 올바르지 않습니다.'; }\n} else {\n  // 재시작·증설·롤백: 값은 제안 id 뿐이다. 대상은 agent 에 저장된 제안에서 가져오고, 제안은 한 번만 쓰인다 (제안 사용).\n  proposal = (/^p:([0-9a-f]{32})$/.exec(value) ?? [])[1] ?? null;\n  if (!proposal) { op = 'deny'; note = '이 버튼은 예전 형식이거나 올바르지 않습니다. 다시 조사한 뒤 새 보고서에서 승인하세요.'; }\n}\nreturn [{ json: { ...ev, op, namespace, pod, proposal, deploy: null, note, alert, risk, reasons } }];"
       }
     },
     {
@@ -61,6 +61,152 @@
           "combinator": "and"
         },
         "options": {}
+      }
+    },
+    {
+      "id": "0688ab03-2e29-5aeb-93c4-6f8ba9d467d9",
+      "name": "격리 요청?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        550,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e16e12cd-257b-52a7-83a4-65dae2fc5e5a",
+              "leftValue": "={{ $json.op === 'quarantine_pod' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "255d09e9-b8b9-5147-83aa-787cbc1d695f",
+      "name": "격리 대상 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://kubernetes.default.svc/api/v1/namespaces/' + $json.namespace + '/pods/' + $json.pod }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "kck8sactions0001",
+          "name": "kubernetes: demo 보안 조치"
+        }
+      }
+    },
+    {
+      "id": "539bf2a7-2608-5a54-a844-21178c432c72",
+      "name": "격리 전 확인",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        770,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// 위험 세션 격리: 누른 순간 다시 확인한다 (카드는 몇 시간 뒤에도 눌릴 수 있다). 조치 계정으로 파드를 조회한다.\n// 파드가 있고, 아직 격리되지 않았고, 보호 라벨(kube-chatops.io/runtime-guard: enforce|audit)이 있어야 WF-05 로 격리한다.\n// 조회가 403 이면 그 네임스페이스에 조치 계정의 RoleBinding 이 없는 것이다.\nconst req = $('요청 정리').item.json;\nconst res = $json;\nconst kst = t => { const d = new Date(t); if (isNaN(d)) return '시각 모름'; const k = new Date(d.getTime() + 9 * 3600e3), p = n => String(n).padStart(2, '0');\n  return `${k.getUTCMonth() + 1}월 ${k.getUTCDate()}일 ${p(k.getUTCHours())}:${p(k.getUTCMinutes())}`; };\nconst refuse = note => [{ json: { ...req, ok: false, result: 'refused', note } }];\nif (res.statusCode === 404) return refuse(`\\`${req.pod}\\` 는 이미 없는 파드입니다.`);\nif (res.statusCode === 403) return refuse(`\\`${req.namespace}\\` 네임스페이스에는 조치 권한이 없습니다 (조치 계정의 RoleBinding 이 없음).`);\nif (res.statusCode !== 200) return [{ json: { ...req, ok: false, result: 'failed', note: `파드를 조회하지 못했습니다 (쿠버네티스 ${res.statusCode}). 잠시 뒤 다시 누르세요.` } }];\nconst md = res.body.metadata ?? {};\nif (md.labels?.['security.kube-chatops/quarantine'] === 'true') {\n  const at = md.annotations?.['security.kube-chatops/quarantined-at'];\n  return [{ json: { ...req, ok: false, result: 'refused', quarantined_at: at ?? null, note: `이미 격리됨 · ${at ? kst(at) : '시각 모름'}` } }];\n}\nif (!['enforce', 'audit'].includes(md.labels?.['kube-chatops.io/runtime-guard'])) return refuse('보호 라벨이 없는 파드라 격리하지 않습니다.');\nreturn [{ json: { ...req, ok: true, reason: `RuntimeSessionCritical (승인: ${req.user_id})`, by: req.user_id } }];"
+      }
+    },
+    {
+      "id": "c73c49d6-c868-5482-83f9-14bd3f790bcf",
+      "name": "격리해도 됨?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4046d461-57e9-5038-9dbd-2b443d2db88d",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d12cd60c-0ac3-56db-ade9-d7842c991503",
+      "name": "격리 (WF-05)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        990,
+        400
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "kcwf05quaran0001",
+          "mode": "id"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "92f2cddf-7abf-5453-ab53-239a60454a59",
+      "name": "격리 결과",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// WF-05 의 결과 → 답장·카드·감사. outcome: quarantined | already | refused | failed\nconst r = $json;\nconst ok = r.outcome === 'quarantined';\nconst deploy = /^[a-z0-9.-]{1,253}$/.test(String(r.deploy ?? '')) ? r.deploy : null;\nconst note = ok ? `파드 \\`${r.pod}\\` 를 격리했습니다 (<@${r.user_id}>). 모든 통신이 끊겼고, ${deploy ? `\\`${deploy}\\` 의 ` : '같은 앱의 '}새 파드가 대신 뜹니다. 격리한 파드는 증거로 남습니다.`\n  : r.outcome === 'already' ? `\\`${r.pod}\\` 는 이미 격리됐습니다.`\n  : r.outcome === 'refused' ? `격리하지 않았습니다: ${r.note}`\n  : `격리하지 못했습니다: ${r.note}`;\nreturn [{ json: { ...r, deploy, note, result: ok ? 'quarantined' : r.outcome === 'failed' ? 'failed' : 'refused',\n  done: ok ? `격리 \\`${r.namespace}/${r.pod}\\`` : null } }];"
       }
     },
     {
@@ -805,7 +951,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "// 스레드 답장 + 실행한 조치의 버튼을 카드에서 빼고 \"누가 언제 승인\" 한 줄로 바꾼다 (두 번 누르지 않게).\nconst it = $json;\nlet card = null;\nif (it.done && it.message_ts && (it.message?.blocks ?? []).length) {\n  const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });\n  const out = [];\n  for (const b of it.message.blocks) {\n    if (b.type !== 'actions') { out.push(b); continue; }\n    const rest = (b.elements ?? []).filter(e => !(e.action_id === it.action?.id && String(e.value) === String(it.action?.value)));\n    if (rest.length !== (b.elements ?? []).length) out.push({ type: 'context', elements: [{ type: 'mrkdwn', text: `:white_check_mark: ${it.done} · <@${it.user_id}> 승인 · ${kst}` }] });\n    if (rest.length) out.push({ ...b, elements: rest });\n  }\n  card = { channel: it.channel_id, ts: it.message_ts, text: it.message?.text || '조치 승인', blocks: out };\n}\n// 실제로 한 조치는 KubeScope 채널에도 (대상의 네임스페이스·이름을 라벨로, 채널 조건이 고른다)\nconst target = {};\nif (it.namespace) target.namespace = String(it.namespace);\nif (it.deploy) target.deployment = String(it.deploy);\nif (it.pod) target.pod = String(it.pod);\nconst kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;\n// 결과 머리: 진행 중(효과는 뒤에 확인) · 완료 · 실행 안 함(거절, 이유와 다음에 할 것) · 실패\nconst r = String(it.result ?? it.op ?? '');\nconst [icon, word] = ['restarted', 'scale_committed', 'rollback_committed'].includes(r) ? [':large_blue_circle:', '진행 중']\n  : r === 'deleted' ? [':large_green_circle:', '완료']\n  : /failed$/.test(r) ? [':red_circle:', '실패']\n  : [':white_circle:', '실행하지 않았습니다'];\nconst text = it.note ? `${icon} *${word}* · ${it.note}` : '처리했습니다.';\n// 진행 중인 조치는 뒤에 결과를 본다: 재시작 90초, 커밋(증설·되돌리기)은 Argo CD 반영을 기다려 5분\nconst effect = word === '진행 중' && it.deploy ? { op: it.op, namespace: it.namespace, deploy: it.deploy, what: it.what ?? null,\n  replicas: it.replicas ?? null, channel: it.channel_id, thread_ts: it.thread_id, wait: it.op === 'restart' ? 90 : 300, at: Date.now() } : null;\nreturn [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text, card, kubescope, effect,\n  audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,\n    detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id } } }];"
+        "jsCode": "// 스레드 답장 + 실행한 조치의 버튼을 카드에서 빼고 \"누가 언제 승인\" 한 줄로 바꾼다 (두 번 누르지 않게).\n// 격리 버튼은 하지 않았을 때(이미 격리됨, 보호 라벨 없음, 실패)도 버튼 자리에 이유를 적고 다시 누를 수 없게 한다.\nconst it = $json;\nconst quar = it.op === 'quarantine_pod';\nlet card = null;\nif ((it.done || quar) && it.message_ts && (it.message?.blocks ?? []).length) {\n  const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });\n  const mark = !quar ? `:white_check_mark: ${it.done} · <@${it.user_id}> 승인 · ${kst}`\n    : it.done ? `:lock: 격리함 · <@${it.user_id}> · ${kst}` : `:warning: ${String(it.note ?? '격리하지 않았습니다').slice(0, 200)} · <@${it.user_id}> · ${kst}`;\n  const out = [];\n  for (const b of it.message.blocks) {\n    if (b.type !== 'actions') { out.push(b); continue; }\n    const rest = (b.elements ?? []).filter(e => !(e.action_id === it.action?.id && String(e.value) === String(it.action?.value)));\n    if (rest.length !== (b.elements ?? []).length) out.push({ type: 'context', elements: [{ type: 'mrkdwn', text: mark }] });\n    if (rest.length) out.push({ ...b, elements: rest });\n  }\n  card = { channel: it.channel_id, ts: it.message_ts, text: it.message?.text || '조치 승인', blocks: out };\n}\n// 실제로 한 조치는 KubeScope 채널에도 (대상의 네임스페이스·이름을 라벨로, 채널 조건이 고른다)\nconst target = {};\nif (it.namespace) target.namespace = String(it.namespace);\nif (it.deploy) target.deployment = String(it.deploy);\nif (it.pod) target.pod = String(it.pod);\nconst kubescope = it.done ? { kind: 'bot', title: `조치 · ${String(it.done).slice(0, 200)}`, thread: String(it.thread_id ?? ''), labels: target } : null;\n// 결과 머리: 진행 중(효과는 뒤에 확인) · 완료 · 실행 안 함(거절, 이유와 다음에 할 것) · 실패\nconst r = String(it.result ?? it.op ?? '');\nconst [icon, word] = ['restarted', 'scale_committed', 'rollback_committed'].includes(r) ? [':large_blue_circle:', '진행 중']\n  : ['deleted', 'quarantined'].includes(r) ? [':large_green_circle:', '완료']\n  : /failed$/.test(r) ? [':red_circle:', '실패']\n  : [':white_circle:', '실행하지 않았습니다'];\nconst text = it.note ? `${icon} *${word}* · ${it.note}` : '처리했습니다.';\n// 격리함: 스레드 한 줄에 다음 할 일과 [격리 파드 지우기] (sec_delete_pod, 격리 라벨이 붙은 파드만 지운다)\nconst blocks = quar && r === 'quarantined' ? [\n  { type: 'section', text: { type: 'mrkdwn', text: `${text}\\n*할 일:* 격리 파드의 로그·파일로 증거를 확인한 뒤 [격리 파드 지우기]` } },\n  { type: 'actions', elements: [{ type: 'button', style: 'danger', action_id: 'sec_delete_pod', value: `${it.namespace}/${it.pod}`, text: { type: 'plain_text', text: '격리 파드 지우기' },\n    confirm: { title: { type: 'plain_text', text: '격리 파드 지우기' }, confirm: { type: 'plain_text', text: '지우기' }, deny: { type: 'plain_text', text: '취소' },\n      text: { type: 'mrkdwn', text: `\\`${it.pod}\\` 를 지웁니다. 파드 안의 파일은 사라집니다 (필요하면 런북의 증거 보관을 먼저). 이미지·노드·격리 기록은 감사 로그에, 컨테이너 로그는 Loki 에 7일 남습니다.` } } }] },\n] : null;\n// 진행 중인 조치는 뒤에 결과를 본다: 재시작 90초, 커밋(증설·되돌리기)은 Argo CD 반영을 기다려 5분, 격리는 새 파드가 뜨는 30초\nconst effect = (word === '진행 중' || (quar && r === 'quarantined')) && it.deploy ? { op: quar ? 'quarantine' : it.op, namespace: it.namespace, deploy: it.deploy, what: it.what ?? null,\n  replicas: it.replicas ?? null, channel: it.channel_id, thread_ts: it.thread_id, wait: quar ? 30 : it.op === 'restart' ? 90 : 300, at: Date.now() } : null;\nreturn [{ json: { channel: it.channel_id, thread_ts: it.thread_id, text, blocks, card, kubescope, effect,\n  audit: { flow: 'wf-03-actions', result: it.result ?? it.op, op: it.op, target: it.pod ? `${it.namespace}/${it.pod}` : it.deploy ? `${it.namespace}/deployment/${it.deploy}` : null,\n    detail: it.what ?? null, evidence: it.evidence ?? null, user_id: it.user_id, role: it.role, channel_id: it.channel_id, thread_id: it.thread_id,\n    // 격리 버튼: 어느 알림의 어떤 판단이었는지. 정책 제안 학습이 result=quarantined 인 줄을 사람이 정한 공격 세션으로 읽는다\n    ...(quar ? { alert: it.alert ?? null, risk: it.risk ?? null, reasons: it.reasons ?? null, quarantined_at: it.quarantined_at ?? null } : {}) } } }];"
       }
     },
     {
@@ -1033,7 +1179,7 @@
         500
       ],
       "parameters": {
-        "jsCode": "// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.\nconst ef = $('답장 정리').item.json.effect;\nconst res = $json;\nconst d = res.body ?? {};\nconst want = Number(d.spec?.replicas ?? 0);\nconst st = d.status ?? {};\nconst ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);\nconst rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;\nlet ok = res.statusCode === 200 && rolled, pending = '';\nif (res.statusCode === 200 && ef.op === 'scale') {\n  const to = Number((String(ef.what ?? '').match(/→ (\\d+)/) ?? [])[1] ?? 0);\n  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }\n}\nif (res.statusCode === 200 && ef.op === 'rollback') {\n  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];\n  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');\n  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }\n}\nconst mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));\nconst name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;\nconst text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`\n  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \\`@봇 다시 조사해줘\\` 로 물어보세요.`\n  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\nreturn [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];"
+        "jsCode": "// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.\nconst ef = $('답장 정리').item.json.effect;\nconst res = $json;\nconst d = res.body ?? {};\nconst want = Number(d.spec?.replicas ?? 0);\nconst st = d.status ?? {};\nconst ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);\nconst rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;\nlet ok = res.statusCode === 200 && rolled, pending = '';\nif (res.statusCode === 200 && ef.op === 'scale') {\n  const to = Number((String(ef.what ?? '').match(/→ (\\d+)/) ?? [])[1] ?? 0);\n  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }\n}\nif (res.statusCode === 200 && ef.op === 'rollback') {\n  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];\n  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');\n  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }\n}\nconst mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));\nif (ef.op === 'quarantine') {\n  // 격리 뒤 새 파드: ReplicaSet 이 격리한 파드 대신 띄운 파드가 준비됐나\n  const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · 격리 뒤 ${ef.deploy} 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 새 파드를 확인하세요.`\n    : ready >= want ? `:large_green_circle: *새 파드* · ${ef.deploy} ${ready}/${want} 준비됨. 격리한 파드 대신 떴습니다 (${mins}분 뒤 확인).`\n    : `:large_orange_circle: *새 파드가 아직 준비되지 않음* · ${ef.deploy} ${ready}/${want} (${mins}분 뒤).\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\n  return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];\n}\nconst name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;\nconst text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`\n  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \\`@봇 다시 조사해줘\\` 로 물어보세요.`\n  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\nreturn [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];"
       }
     },
     {
@@ -1105,7 +1251,87 @@
         ],
         [
           {
+            "node": "격리 요청?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 요청?": {
+      "main": [
+        [
+          {
+            "node": "격리 대상 조회",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
             "node": "Deployment 조치?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 대상 조회": {
+      "main": [
+        [
+          {
+            "node": "격리 전 확인",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 전 확인": {
+      "main": [
+        [
+          {
+            "node": "격리해도 됨?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리해도 됨?": {
+      "main": [
+        [
+          {
+            "node": "격리 (WF-05)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "답장 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 (WF-05)": {
+      "main": [
+        [
+          {
+            "node": "격리 결과",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "격리 결과": {
+      "main": [
+        [
+          {
+            "node": "답장 정리",
             "type": "main",
             "index": 0
           }

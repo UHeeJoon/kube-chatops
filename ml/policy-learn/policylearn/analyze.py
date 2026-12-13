@@ -4,8 +4,11 @@
 모든 제안에는 근거(언제, 어느 파드, 무엇을)와 "지난 기록에 적용했으면 정상 실행이 몇 번 걸렸나" 가 붙는다.
 
 용어
-- 공격 세션: 차단(SIGKILL·OVERRIDE) 기록이 있는 파드의 그 앞뒤 WINDOW 분, 그리고 격리된 파드 전체.
+- 공격 세션: 차단(SIGKILL·OVERRIDE) 기록이 있는 파드의 그 앞뒤 WINDOW 분, 그리고 격리한 파드의 격리 시각 앞 QUARANTINE_BEFORE 분 안의
+  같은 프로세스 줄기 (밖에서 들어온 셸·웹 서버가 띄운 셸과 그 자식들).
   차단 기록은 사람이 이미 "이건 공격" 이라고 정한 정책에 걸린 것이라 가장 믿을 만한 표지다.
+  격리는 감사 기록에서 읽는다 (자동 격리, 사람이 누른 격리 버튼). 처음 보는 공격은 막힌 실행이 없어도 사람이 격리하면 여기로 들어온다.
+  감사 기록이 없는 격리(기록을 남기기 전의 격리)는 실행 기록의 격리 라벨이 처음 보인 시각으로 대신한다.
 - 공격 쪽 기록: 세션 안이거나, 일부러 공격받는 워크로드(kube-chatops/purpose=security-test)의 것. 나머지가 "평소".
 """
 
@@ -17,9 +20,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from . import risk
-from .events import Event, basename
+from .events import Event, Quarantine, basename
+from .judge import entry_of
 
 WINDOW = timedelta(minutes=10)
+QUARANTINE_BEFORE = timedelta(minutes=60)  # 격리 시각 앞 이만큼을 그 격리의 공격 세션으로 본다
 MIN_DAYS = 3  # 워크로드를 이보다 적게 봤으면 차단을 제안하지 않는다 (자료 부족)
 TOOLS_AUDIT = "runtime-guard-tools-audit"
 DELETE_AUDIT = "runtime-guard-delete-audit"
@@ -42,13 +47,12 @@ class Decided:
 
 
 class Sessions:
-    def __init__(self, events: Iterable[Event], window: timedelta = WINDOW) -> None:
+    def __init__(self, events: Iterable[Event], window: timedelta = WINDOW, quarantines: Iterable[Quarantine] = (),
+                 before: timedelta = QUARANTINE_BEFORE) -> None:
+        events = sorted(events, key=lambda e: e.time)
         spans: dict[str, list[list[datetime]]] = defaultdict(list)
-        self.quarantined: set[str] = set()
         self.block_count = 0
         for e in events:
-            if e.quarantined:
-                self.quarantined.add(e.pod)
             if e.kind == "kprobe" and e.blocked:
                 self.block_count += 1
                 t = e.at
@@ -58,16 +62,56 @@ class Sessions:
                 else:
                     rows.append([t - window, t + window])
         self.spans = dict(spans)
+        # 격리: 파드마다 처음 한 건. 감사 기록에 없는 격리 파드는 격리 라벨이 붙은 첫 기록 시각으로
+        first: dict[tuple[str, str], Quarantine] = {}
+        for q in sorted(quarantines, key=lambda q: q.at):
+            first.setdefault((q.namespace, q.pod), q)
+        for e in events:
+            if e.quarantined and (e.namespace, e.pod) not in first:
+                first[(e.namespace, e.pod)] = Quarantine(time=e.time, namespace=e.namespace, pod=e.pod, kind="label")
+        by_pod: dict[tuple[str, str], list[Event]] = defaultdict(list)
+        for e in events:
+            if (e.namespace, e.pod) in first:
+                by_pod[(e.namespace, e.pod)].append(e)
+        self.cases: list[Quarantine] = []
+        self.case_of: dict[Event, int] = {}
+        for key, q in sorted(first.items(), key=lambda kv: kv[1].at):
+            t = q.at
+            rows = [e for e in by_pod.get(key, ()) if t - before <= e.at <= t]
+            lineage: set[str] = set()
+            for e in rows:
+                if e.kind == "exec" and e.exec_id and (entry_of(e) or e.parent_exec_id in lineage):
+                    lineage.add(e.exec_id)
+            # 줄기의 시작(셸)을 못 봤으면(기록 누락) 그 60분 전체를 쓴다. 사람이 공격이라고 정한 파드라 놓치는 쪽보다 낫다
+            picked = [e for e in rows if e.exec_id in lineage] if lineage else rows
+            self.cases.append(q)
+            for e in picked:
+                self.case_of.setdefault(e, len(self.cases) - 1)
 
     def __contains__(self, e: Event) -> bool:
-        if e.pod in self.quarantined:
-            return True
+        return e in self.case_of or self._span(e) is not None
+
+    def _span(self, e: Event) -> int | None:
         t = e.at
-        return any(a <= t <= b for a, b in self.spans.get(e.pod, ()))
+        for i, (a, b) in enumerate(self.spans.get(e.pod, ())):
+            if a <= t <= b:
+                return i
+        return None
+
+    def sources(self, rows: Iterable[Event]) -> dict[str, Any]:
+        """근거 기록이 어느 사례에서 왔나: 격리 (누가, 언제, 어느 파드)와 커널 차단 세션 수. 카드의 "사례 출처" 줄."""
+        cases: set[int] = set()
+        blocked: set[tuple[str, int]] = set()
+        for e in rows:
+            if e in self.case_of:
+                cases.add(self.case_of[e])
+            elif (i := self._span(e)) is not None:
+                blocked.add((e.pod, i))
+        return {"quarantines": [self.cases[i].to_dict() for i in sorted(cases)], "blocked_sessions": len(blocked)}
 
     @property
     def count(self) -> int:
-        return sum(len(v) for v in self.spans.values())
+        return sum(len(v) for v in self.spans.values()) + len(self.cases)
 
 
 def _example(e: Event) -> dict[str, str]:
@@ -114,9 +158,10 @@ def _rm_roots(e: Event) -> set[str]:
     return out
 
 
-def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime | None = None, min_days: int = MIN_DAYS) -> dict[str, Any]:
+def analyze(events: list[Event], *, quarantines: Iterable[Quarantine] = (), decided: Decided = Decided(), now: datetime | None = None,
+            min_days: int = MIN_DAYS) -> dict[str, Any]:
     events = sorted(events, key=lambda e: e.time)
-    sessions = Sessions(events)
+    sessions = Sessions(events, quarantines=quarantines)
 
     def attack(e: Event) -> bool:
         return e.purpose == "security-test" or e in sessions
@@ -178,7 +223,7 @@ def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime 
                 title=f"{name} 을 차단 대상으로 (audit → enforce)",
                 summary=f"{seen}일 동안 평소 실행에서 내려받기·정찰 도구와 패키지 관리자를 쓴 적이 없습니다." + (f" 공격 중에는 {len(attacked)}번 쓰였습니다." if attacked else ""),
                 simulation={"days": seen, "attack_hits": len(attacked), "normal_hits": 0},
-                evidence=_evidence(attacked))
+                evidence=_evidence(attacked), cases=sessions.sources(attacked))
 
     # ── 2) 공격 세션에서 지나간 실행 → exec-deny ──
     blocked_exec = {e.exec_id for e in events if e.kind == "kprobe" and e.blocked}
@@ -212,7 +257,7 @@ def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime 
             title=f"{risk.CATEGORY_KO.get(cat, cat)} 실행 차단: {', '.join(values)}",
             summary=f"공격 중에 {len(rows)}번 실행됐고 막히지 않았습니다. 차단 대상 워크로드의 평소 실행에는 없습니다.",
             simulation={"days": len(all_days), "attack_hits": len(rows), "normal_hits": 0, "workloads": len(enforce_workloads)},
-            evidence=_evidence(rows))
+            evidence=_evidence(rows), cases=sessions.sources(rows))
 
     # ── 3) 시스템·앱 경로 지우기 → path-delete-deny ──
     deletes = [e for e in events if e.kind == "kprobe" and e.policy == DELETE_AUDIT]
@@ -241,7 +286,7 @@ def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime 
                 title="시스템·앱 경로 지우기 차단",
                 summary=f"공격 중에 시스템 경로를 지우려는 실행이 {len(attack_rows)}번 있었습니다. 기록을 본 {watched}일 동안 차단 대상 워크로드의 평소 지우기는 0번입니다.",
                 simulation={"days": watched, "attack_hits": len(attack_rows), "normal_hits": 0, "workloads": len(enforce_workloads)},
-                evidence=_evidence(attack_rows))
+                evidence=_evidence(attack_rows), cases=sessions.sources(attack_rows))
 
     # ── 지켜볼 것: 보호 라벨이 없는 워크로드에서 드물게 걸린 감시 기록 ──
     unlabeled: dict[tuple[str, str], list[Event]] = defaultdict(list)
@@ -260,7 +305,8 @@ def analyze(events: list[Event], *, decided: Decided = Decided(), now: datetime 
     return {
         "generated_at": (now or datetime.now(timezone.utc)).isoformat()[:19] + "Z",
         "stats": {"events": len(events), "exec": sum(e.kind == "exec" for e in events), "blocked": sessions.block_count, "sessions": sessions.count,
-                  "quarantined_pods": len(sessions.quarantined), "days": len(all_days), "workloads": len(days),
+                  "quarantined_pods": len(sessions.cases),
+                  "human_quarantines": sum(q.kind == "human" for q in sessions.cases), "days": len(all_days), "workloads": len(days),
                   "enforce": len(enforce_workloads), "audit": sum(g == "audit" for g in guard.values())},
         "proposals": proposals,
         "not_proposed": skipped,

@@ -25,6 +25,7 @@ EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT", "tetragon-policy")
 DECISIONS_MODEL = os.environ.get("DECISIONS_MODEL", "tetragon-policy")
 OUTPUTS = Path(os.environ.get("OUTPUTS_DIR", "/tmp/outputs"))
 PREFIX = "policy-learn/events"
+QUARANTINES_KEY = "policy-learn/quarantines.jsonl.gz"  # 감사 기록에서 읽은 격리 (Loki 보존 7일보다 오래 쓰려고 쌓는다)
 
 
 def emit(name: str, value: Any) -> None:
@@ -96,6 +97,31 @@ def save_days(rows: list[Event], only: set[str]) -> None:
         s3.put_object(Bucket=bucket, Key=f"{PREFIX}/{day}.jsonl.gz", Body=pack(items))
 
 
+def merge_quarantines(old: list[ev.Quarantine], new: list[ev.Quarantine]) -> list[ev.Quarantine]:
+    """쌓아 둔 격리와 방금 읽은 격리. 파드마다 처음 한 건."""
+    first: dict[tuple[str, str], ev.Quarantine] = {}
+    for q in sorted([*old, *new], key=lambda q: q.at):
+        first.setdefault((q.namespace, q.pod), q)
+    return sorted(first.values(), key=lambda q: q.at)
+
+
+def load_quarantines(days: int) -> list[ev.Quarantine]:
+    s3, bucket = _s3(), os.environ.get("S3_BUCKET", "mlops")
+    try:
+        blob = s3.get_object(Bucket=bucket, Key=QUARANTINES_KEY)["Body"].read()
+    except s3.exceptions.NoSuchKey:
+        return []
+    first = ev.utcnow() - timedelta(days=days)
+    rows = [ev.Quarantine(**json.loads(line)) for line in gzip.decompress(blob).decode().splitlines() if line.strip()]
+    return [q for q in rows if q.at >= first]
+
+
+def save_quarantines(rows: list[ev.Quarantine]) -> None:
+    s3, bucket = _s3(), os.environ.get("S3_BUCKET", "mlops")
+    body = gzip.compress("\n".join(json.dumps(q.to_dict(), ensure_ascii=False) for q in rows).encode())
+    s3.put_object(Bucket=bucket, Key=QUARANTINES_KEY, Body=body)
+
+
 # ── 사람이 이미 정한 것 ──
 
 
@@ -136,13 +162,19 @@ def load_decided() -> an.Decided:
 
 def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]:
     end = ev.utcnow()
-    fresh = ev.parse_lines(ev.fetch_lines(os.environ.get("LOKI_URL", "http://loki.monitoring.svc:3100"), end - timedelta(days=days), end))
+    loki = os.environ.get("LOKI_URL", "http://loki.monitoring.svc:3100")
+    fresh = ev.parse_lines(ev.fetch_lines(loki, end - timedelta(days=days), end))
+    # 격리 (자동, 사람이 누른 버튼): chat-gateway 감사 기록. 사람이 격리한 세션이 공격 사례가 된다
+    quarantines = ev.parse_quarantines(ev.fetch_lines(loki, end - timedelta(days=days), end, query=os.environ.get("AUDIT_SELECTOR", ev.AUDIT_SELECTOR)))
     rows, decided = fresh, an.Decided()
     if not dry_run:
         rows = merge(load_history(history_days), fresh) if history_days > 0 else fresh
         save_days(rows, {e.day for e in fresh})
+        if history_days > 0:
+            quarantines = merge_quarantines(load_quarantines(history_days), quarantines)
+        save_quarantines(quarantines)
         decided = load_decided()
-    result = an.analyze(rows, decided=decided, now=end)
+    result = an.analyze(rows, quarantines=quarantines, decided=decided, now=end)
     result["window"] = {"loki_days": days, "history_days": history_days, "first": rows[0].time[:19] + "Z" if rows else None, "last": rows[-1].time[:19] + "Z" if rows else None}
     if dry_run:
         print(json.dumps(result, ensure_ascii=False, indent=1))
@@ -155,6 +187,8 @@ def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]
     print(json.dumps({k: result[k] for k in ("stats", "window", "run_id")}, ensure_ascii=False))
     for p in result["proposals"]:
         print(f"[제안] {p['id']} {p['template']} {p['values']} · {p['summary']}")
+    for q in quarantines:
+        print(f"[격리] {q.time[:19]}Z {q.namespace}/{q.pod} · {q.kind}")
     for s in result["not_proposed"]:
         print(f"[제안 안 함] {s['template']} {s['values']} · {s['reason']}")
     send(result | {"type": "policy_proposals", "status": "Succeeded"})
@@ -168,7 +202,8 @@ def log_run(result: dict[str, Any]) -> tuple[str, str]:
     experiment = mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name=os.environ.get("ARGO_WORKFLOW_NAME", "local")) as run:
         mlflow.log_params({"loki_days": result["window"]["loki_days"], "history_days": result["window"]["history_days"],
-                           "window_minutes": int(an.WINDOW.total_seconds() // 60), "min_days": an.MIN_DAYS, "propose_weight": 0.7})
+                           "window_minutes": int(an.WINDOW.total_seconds() // 60),
+                           "quarantine_before_minutes": int(an.QUARANTINE_BEFORE.total_seconds() // 60), "min_days": an.MIN_DAYS, "propose_weight": 0.7})
         mlflow.log_metrics({**{k: float(v) for k, v in result["stats"].items()}, "proposals": float(len(result["proposals"])),
                             "not_proposed": float(len(result["not_proposed"])), "watch": float(len(result["watch"]))})
         with tempfile.TemporaryDirectory() as tmp:

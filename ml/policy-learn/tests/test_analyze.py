@@ -2,11 +2,12 @@ import json
 
 from policylearn import risk
 from policylearn.analyze import Decided, analyze
-from policylearn.events import parse_line, parse_lines, workload_of
+from policylearn.events import parse_line, parse_lines, parse_quarantine, parse_quarantines, workload_of
 
 
-def line(kind, t, pod, binary, args="", *, ns="demo", workload=None, wkind="Deployment", labels=None, policy="", action="", hook="", kargs=None, parent="/usr/bin/bash", exec_id=None):
-    proc = {"exec_id": exec_id or f"{pod}:{t}:{binary}", "parent_exec_id": "p", "binary": binary, "arguments": args, "start_time": t,
+def line(kind, t, pod, binary, args="", *, ns="demo", workload=None, wkind="Deployment", labels=None, policy="", action="", hook="", kargs=None, parent="/usr/bin/bash", exec_id=None,
+         parent_id="p"):
+    proc = {"exec_id": exec_id or f"{pod}:{t}:{binary}", "parent_exec_id": parent_id, "binary": binary, "arguments": args, "start_time": t,
             "pod": {"namespace": ns, "name": pod, "workload": workload or pod, "workload_kind": wkind, "pod_labels": labels or {}}}
     body = {"process": proc, "parent": {"binary": parent}}
     if kind == "kprobe":
@@ -153,3 +154,60 @@ def test_decisions_from_tags():
     assert d.ids == {"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"} and d.exec_values == {"shred", "dd"} and d.path_values == {"/app/"}
     out = analyze(parse_lines(iter(attack_rows())), decided=d)
     assert not [p for p in out["proposals"] if p["template"] == "exec-deny"]
+
+
+def audit(op, result, target, at, user="U0TESTUSER1", **extra):
+    return json.dumps({"ts": "x", "level": "info", "logger": "audit", "msg": "audit", "audit": True, "flow": "wf-03-actions", "op": op, "result": result,
+                       "target": target, "user_id": user, "quarantined_at": at, "at": at, **extra})
+
+
+def test_parse_quarantines_from_audit_log():
+    at = day(3, "12:00:00")
+    q = parse_quarantine(audit("quarantine_pod", "quarantined", "demo/app-1", at))
+    assert (q.namespace, q.pod, q.kind, q.by) == ("demo", "app-1", "human", "U0TESTUSER1")
+    assert parse_quarantine(audit("auto_quarantine", "quarantined", "demo/app-1", at)).kind == "auto"
+    assert parse_quarantine(audit("auto_quarantine", "quarantined", "demo/app-1", at, user="alertmanager")).by == ""
+    assert parse_quarantine(audit("quarantine_pod", "refused", "demo/app-1", at)) is None  # 거절·실패는 격리가 아니다
+    assert parse_quarantine(audit("delete_pod", "deleted", "demo/app-1", at)) is None
+    assert parse_quarantine(audit("quarantine_pod", "quarantined", "demo/../x", at)) is None
+    assert parse_quarantine(json.dumps({"logger": "gateway", "op": "quarantine_pod", "result": "quarantined", "target": "demo/app-1", "at": at})) is None
+    assert parse_quarantine("not json") is None
+    rows = parse_quarantines([audit("quarantine_pod", "quarantined", "demo/app-1", day(3, "12:05:00")), audit("quarantine_pod", "quarantined", "demo/app-1", at)])
+    assert len(rows) == 1 and rows[0].time == at  # 파드마다 처음 한 건
+
+
+def rce_rows():
+    """demo-app(enforce): 막힌 실행 없이 웹 셸에서 shred 가 지나갔다. 같은 시간 앱 자신의 gdb, 2시간 전 앱 자신의 xxd."""
+    rows = usual("app-1", "app", ENFORCE, [1, 2, 3])
+    rows.append(line("exec", day(3, "11:30:00"), "app-1", "/bin/sh", "-c id", workload="app", labels=ENFORCE, parent="/usr/local/bin/python3", exec_id="sh-1"))
+    rows.append(line("exec", day(3, "11:40:00"), "app-1", "/usr/bin/shred", "-u /app/main.py", workload="app", labels=ENFORCE, exec_id="shred-1", parent_id="sh-1"))
+    rows.append(line("exec", day(3, "11:45:00"), "app-1", "/usr/bin/gdb", "-p 1", workload="app", labels=ENFORCE, parent="/usr/local/bin/uvicorn"))  # 줄기 밖
+    rows.append(line("exec", day(3, "10:00:00"), "app-1", "/usr/bin/xxd", "", workload="app", labels=ENFORCE, parent="/usr/local/bin/uvicorn"))  # 60분 밖
+    return rows
+
+
+def test_human_quarantine_makes_attack_session():
+    events = parse_lines(iter(rce_rows()))
+    assert not [p for p in analyze(events)["proposals"] if p["template"] == "exec-deny"]  # 막힌 실행이 없으면 공격 세션도 없다
+    qs = parse_quarantines([audit("quarantine_pod", "quarantined", "demo/app-1", day(3, "12:00:00"))])
+    out = analyze(events, quarantines=qs)
+    (p,) = [p for p in out["proposals"] if p["template"] == "exec-deny"]
+    assert p["values"] == ["shred"]  # gdb 는 같은 60분이어도 셸 줄기 밖이라 공격 쪽이 아니다
+    assert p["cases"] == {"quarantines": [{"time": day(3, "12:00:00"), "namespace": "demo", "pod": "app-1", "kind": "human", "by": "U0TESTUSER1"}], "blocked_sessions": 0}
+    assert out["stats"]["human_quarantines"] == 1 and out["stats"]["sessions"] == 1
+
+
+def test_quarantine_window_leaves_outside_runs_usual():
+    rows = rce_rows() + [line("exec", day(3, "10:30:00"), "app-1", "/usr/bin/shred", "old.log", workload="app", labels=ENFORCE)]  # 60분 밖: 평소
+    qs = parse_quarantines([audit("quarantine_pod", "quarantined", "demo/app-1", day(3, "12:00:00"))])
+    out = analyze(parse_lines(iter(rows)), quarantines=qs)
+    assert not [p for p in out["proposals"] if p["template"] == "exec-deny"]
+    assert any(s["template"] == "exec-deny" and "평소에 쓴다" in s["reason"] for s in out["not_proposed"])
+
+
+def test_quarantine_label_without_audit_record():
+    """감사 기록 전의 격리: 실행 기록의 격리 라벨이 처음 보인 시각으로 (지금까지의 demo 결과와 같게)."""
+    rows = rce_rows() + [line("exec", day(3, "12:00:00"), "app-1", "/usr/bin/ls", workload="app", labels={"security.kube-chatops/quarantine": "true"}, exec_id="ls-1", parent_id="sh-1")]
+    out = analyze(parse_lines(iter(rows)))
+    (p,) = [p for p in out["proposals"] if p["template"] == "exec-deny"]
+    assert p["values"] == ["shred"] and p["cases"]["quarantines"][0]["kind"] == "label" and out["stats"]["quarantined_pods"] == 1
