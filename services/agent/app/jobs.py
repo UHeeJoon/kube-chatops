@@ -42,6 +42,25 @@ from psycopg_pool import AsyncConnectionPool
 
 log = logging.getLogger("agent.jobs")
 
+
+def usage_limited(e: BaseException) -> bool:
+    """Anthropic API 사용 한도(콘솔에서 정한 월 한도)에 걸린 실패인지. 묶인 예외(TaskGroup)와 원인 사슬까지 본다.
+
+    이 실패는 다시 요청해도 한도를 올리기 전까지 계속 같으므로 보통 실패(500)와 나눠 알린다.
+    """
+    seen: set[int] = set()
+    todo: list[BaseException] = [e]
+    while todo:
+        x = todo.pop()
+        if id(x) in seen:
+            continue
+        seen.add(id(x))
+        if getattr(x, "status_code", None) == 400 and "usage limits" in str(getattr(x, "message", x)):
+            return True
+        todo += [c for c in (x.__cause__, x.__context__) if c is not None]
+        todo += list(getattr(x, "exceptions", ()))
+    return False
+
 DEPTH = Gauge("agent_jobs", "대기열의 작업 수. state: queued | running | undelivered(끝났지만 결과를 전달하지 못함)", ["state"])
 OLDEST = Gauge("agent_job_oldest_queued_seconds", "가장 오래 기다린 작업의 대기 시간 (없으면 0)")
 WAIT = Histogram("agent_job_wait_seconds", "작업이 들어와서 처리를 시작하기까지", ["priority"], buckets=(0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600))
@@ -299,8 +318,12 @@ class Jobs:
             log.error("작업 시간 초과 job=%s thread=%s (%ss)", job["id"], job["thread_id"], self.timeout_seconds)
             code, result = 504, {"error": f"조사가 {int(self.timeout_seconds)}초 안에 끝나지 않았습니다"}
         except Exception as e:  # noqa: BLE001
-            log.exception("작업 처리 실패 job=%s", job["id"])
-            code, result = 500, {"error": type(e).__name__}
+            if usage_limited(e):
+                log.error("작업 실패: Anthropic API 사용 한도 job=%s", job["id"])
+                code, result = 503, {"error": "api_usage_limit"}
+            else:
+                log.exception("작업 처리 실패 job=%s", job["id"])
+                code, result = 500, {"error": type(e).__name__}
         finally:
             beat.cancel()
         # 결과 기록은 종료 신호로 끊기지 않게 한다. 끊기면 작업이 running 으로 남아 같은 조사를 처음부터 다시 한다.
