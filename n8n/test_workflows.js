@@ -635,6 +635,9 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   for (const cat of ['config', 'backend', 'frontend']) assert(fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(cat) })[0].json), `수정안 버튼: ${cat}`);
   assert(!fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(null) })[0].json), '인계서 없으면 수정안 버튼 없음');
   assert(/재현 테스트/.test(JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE('backend') })[0].json.blocks)), '코드 수정안 확인 글');
+  const lim = JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 503, body: { error: 'api_usage_limit' } })[0].json);
+  assert(/사용 한도/.test(lim) && !/잠시 뒤/.test(lim), 'API 사용 한도: 다시 요청하라고 하지 않고 한도를 올리라고 함');
+  assert(/잠시 뒤/.test(JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 500, body: { error: 'X' } })[0].json)), '다른 실패는 그대로 다시 요청 안내');
 }
 
 // ── WF-07 수정안 ──

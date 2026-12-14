@@ -679,6 +679,9 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   if (($json.attempts ?? 1) <= 1) followup = { text: clip(more.join('\n\n'), 2900) };
 } else if (res.statusCode === 429) {
   result = 'budget'; text = ':large_orange_circle: 오늘 AI 사용 예산을 다 써서 조사하지 못했습니다. 자정(한국 시간)에 다시 채워집니다. 급하면 알림의 대응 문서를 보고 직접 확인하세요.';
+} else if (res.statusCode === 503 && res.body?.error === 'api_usage_limit') {
+  // 다시 요청해도 같으므로 "잠시 뒤 다시" 대신 할 일을 적는다 (12-14 한도에 걸려 반나절 동안 조사가 모두 실패)
+  result = 'error'; text = ':large_orange_circle: Claude API 사용 한도에 걸려 조사하지 못했습니다. Anthropic 콘솔에서 월 사용 한도를 올리면 바로 다시 됩니다. 그 전에는 다시 요청해도 같습니다.';
 } else {
   result = 'error'; text = `:large_orange_circle: 조사를 끝내지 못했습니다. 잠시 뒤 이 스레드에서 \`@봇 다시 조사\` 처럼 다시 요청해 주세요. _(agent ${res.statusCode ?? '연결 실패'})_`;
 }
