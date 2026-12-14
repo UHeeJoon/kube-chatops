@@ -2,12 +2,17 @@
 
 [![최신 릴리스](https://img.shields.io/github/v/release/UHeeJoon/kube-chatops?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4)](https://github.com/UHeeJoon/kube-chatops/releases) [![위키](https://img.shields.io/badge/%EC%9C%84%ED%82%A4-%EB%AC%B8%EC%84%9C-blue)](https://github.com/UHeeJoon/kube-chatops/wiki)
 
-Slack에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 프로젝트입니다.
+Slack 에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 프로젝트입니다.
 
-AI는 조사와 제안만 합니다. 에이전트가 쓰는 도구는 모두 읽기 전용이고, 클러스터나 저장소를 바꾸는 일은 사람이 버튼으로 승인한 뒤 n8n만 합니다.
+AI 는 조사와 제안만 합니다.
 
-> 📖 **[위키](https://github.com/UHeeJoon/kube-chatops/wiki)** 에 기능마다 만든 배경, 동작 그림, 측정 결과, 겪은 문제를 정리해 두었습니다.
-> [에이전트](https://github.com/UHeeJoon/kube-chatops/wiki/에이전트) · [MCP 서버](https://github.com/UHeeJoon/kube-chatops/wiki/MCP-서버) · [알림 글 형식](https://github.com/UHeeJoon/kube-chatops/wiki/알림-글-형식) · [보안 탐지와 차단](https://github.com/UHeeJoon/kube-chatops/wiki/보안-탐지와-차단) · [런타임 이상 판단](https://github.com/UHeeJoon/kube-chatops/wiki/런타임-이상-판단) · [조치 승인과 방어](https://github.com/UHeeJoon/kube-chatops/wiki/조치-승인과-방어) · [정책 제안 학습](https://github.com/UHeeJoon/kube-chatops/wiki/정책-제안-학습) · [이상 탐지 모델](https://github.com/UHeeJoon/kube-chatops/wiki/이상-탐지-모델) · [LLM 비용 최적화](https://github.com/UHeeJoon/kube-chatops/wiki/LLM-비용-최적화) · [진행 기록](https://github.com/UHeeJoon/kube-chatops/wiki/진행-기록)
+- 에이전트가 조사에 쓰는 도구는 모두 읽기 전용입니다.
+- 재시작, 증설, 롤백 같은 조치는 사람이 버튼으로 승인한 뒤 n8n 만 실행합니다.
+- 설정이나 코드의 수정안은 에이전트가 저장소의 `fix/` 브랜치에만 씁니다. PR 을 올릴지, 병합할지는 사람이 정합니다.
+
+[위키](https://github.com/UHeeJoon/kube-chatops/wiki)에 기능마다 만든 배경, 동작 그림, 측정 결과, 겪은 문제를 정리해 두었습니다.
+
+[에이전트](https://github.com/UHeeJoon/kube-chatops/wiki/에이전트) · [MCP 서버](https://github.com/UHeeJoon/kube-chatops/wiki/MCP-서버) · [알림 글 형식](https://github.com/UHeeJoon/kube-chatops/wiki/알림-글-형식) · [보안 탐지와 차단](https://github.com/UHeeJoon/kube-chatops/wiki/보안-탐지와-차단) · [런타임 이상 판단](https://github.com/UHeeJoon/kube-chatops/wiki/런타임-이상-판단) · [조치 승인과 방어](https://github.com/UHeeJoon/kube-chatops/wiki/조치-승인과-방어) · [정책 제안 학습](https://github.com/UHeeJoon/kube-chatops/wiki/정책-제안-학습) · [이상 탐지 모델](https://github.com/UHeeJoon/kube-chatops/wiki/이상-탐지-모델) · [LLM 비용 최적화](https://github.com/UHeeJoon/kube-chatops/wiki/LLM-비용-최적화) · [진행 기록](https://github.com/UHeeJoon/kube-chatops/wiki/진행-기록)
 
 ## 한 번의 흐름
 
@@ -22,22 +27,26 @@ flowchart LR
   AG -->|결과 webhook| N8N
   AG -->|읽기만| MCP[MCP 서버<br/>observe: k8s · prometheus · loki<br/>anomaly · runbook]
   N8N ==>|operator 승인 뒤에만| ACT[재시작 · 증설 · 롤백<br/>격리 파드 삭제 · 정책 PR]
+  AG -->|수정안: fix/ 브랜치만| GW
+  GW -->|GitHub App| GH[(GitHub)]
   PL[ml/policy-learn<br/>매일 학습] -->|정책 제안| N8N
   RJ[runtime-judge<br/>1분마다 세션 판단] -->|위험도 지표 → 알림 규칙| AM
 ```
 
-1. **들어오는 길**: 알림(Alertmanager)이 울리거나, 사람이 Slack에서 봇을 멘션하거나, KubeScope 채널에서 묻습니다. Slack과 KubeScope 쪽 연결은 `chat-gateway`가 맡고, 모두 n8n의 webhook으로 모입니다.
+1. **들어오는 길**: 알림(Alertmanager)이 울리거나, 사람이 Slack 에서 봇을 멘션하거나, KubeScope 채널에서 묻습니다. Slack 과 KubeScope 쪽 연결은 게이트웨이(`chat-gateway-rs`)가 맡고, 모두 n8n 의 webhook 으로 모입니다.
 2. **n8n**: 권한을 확인하고(WF-01) 조사를 에이전트의 작업 대기열에 넣습니다(WF-02). 반복된 침해 알림이면 조사보다 먼저 파드를 격리합니다(WF-05).
-3. **agent**: Claude가 MCP 도구를 골라 지표·로그·파드 상태·이상 탐지 결과·런북·과거 사건을 읽고 보고서를 씁니다. 비용·호출 수·시간 상한이 코드에 걸려 있습니다.
-4. **보고**: 결과가 webhook으로 n8n에 돌아와, 알림 글 스레드의 "조사 중" 글이 보고서로 바뀝니다(알림 조사는 KubeScope 채널에도). 보고서의 조치 제안은 승인 버튼이 됩니다. 플랫폼 알림(노드·스토리지·Argo CD 등)은 조사 없이 chat-gateway 가 바로 올리고, 해소되면 원래 글을 고칩니다.
-5. **조치**: operator가 버튼을 누르면 n8n이 정해진 조치만 실행합니다(WF-03). 재시작은 쿠버네티스 API PATCH, 증설과 롤백은 배포 저장소 커밋입니다. 버튼 값은 에이전트에 등록된 제안 id 하나뿐이고, 한 번만·1시간 안에만 통합니다.
+3. **agent**: Claude 가 MCP 도구를 골라 지표·로그·파드 상태·이상 탐지 결과·런북·과거 사건을 읽고 보고서를 씁니다. 비용·호출 수·시간 상한이 코드에 걸려 있습니다.
+4. **보고**: 결과가 webhook 으로 n8n 에 돌아와, 알림 글 스레드의 "조사 중" 글이 보고서로 바뀝니다(알림 조사는 KubeScope 채널에도). 보고서의 조치 제안은 승인 버튼이 됩니다. 플랫폼 알림(노드·스토리지·Argo CD 등)은 조사 없이 chat-gateway 가 바로 올리고, 해소되면 원래 글을 고칩니다.
+5. **조치**: operator 가 버튼을 누르면 n8n 이 정해진 조치만 실행합니다(WF-03). 재시작은 쿠버네티스 API PATCH, 증설과 롤백은 배포 저장소 커밋입니다. 버튼 값은 에이전트에 등록된 제안 id 하나뿐이고, 한 번만, 1시간 안에만 통합니다.
+6. **수정안**: 원인이 설정이나 코드라면 보고서에 [수정안 만들기] 가 붙습니다(WF-07). 에이전트가 원인 파일을 찾아 `fix/` 브랜치에 고치고, 검사(허용 필드, 렌더 비교, 서버 dry-run, 저장소 CI)를 통과하지 못하면 이유를 넣어 최대 3번 다시 씁니다. 사람이 [PR 올리기] 를 누르면 PR 이 올라가고, 병합된 뒤에는 지표로 나아졌는지 확인합니다.
 
 ## 디렉터리
 
 | 경로 | 내용 | 언어 |
 |---|---|---|
-| `services/chat-gateway` | Slack Socket Mode 수신과 글 올리기(색 띠 레이아웃), 플랫폼 알림 받기(`/alerts/platform`), n8n 이 재시작하는 동안 멘션·버튼을 90초까지 다시 넘기기, KubeScope 채널 연결(질문·버튼 가져오기, 조사 결과 보내기), 감사 기록, 저장소 연결(GitHub 호출을 연결 목록이 허용한 만큼만 대신 함) | Python |
-| `services/agent` | LangGraph 에이전트. `/route`(의도 분류), `/jobs`(작업 대기열), `/investigate`, `/incidents`(사건 기록), `/proposals`(승인 제안) | Python |
+| `services/chat-gateway-rs` | Slack Socket Mode 수신과 글 올리기(색 띠 레이아웃), 플랫폼 알림 받기(`/alerts/platform`), n8n 이 재시작하는 동안 멘션·버튼을 90초까지 다시 넘기기, KubeScope 채널 연결(질문·버튼 가져오기, 조사 결과 보내기), 감사 기록, 저장소 연결(GitHub 호출을 연결 목록이 허용한 만큼만 대신 함. 에이전트에는 `fix/` 브랜치만) | Rust |
+| `services/chat-gateway` | 예전 Python 게이트웨이. 배포하지 않고, GitHub App 을 만드는 `tools/github_app_setup.py` 만 씁니다 | Python |
+| `services/agent` | LangGraph 에이전트. `/route`(의도 분류), `/jobs`(작업 대기열), `/investigate`, `/incidents`(사건 기록), `/proposals`(승인 제안), `/fixes`(수정안 루프) | Python |
 | `services/mcp-observe` | 쿠버네티스(파드·이벤트·롤아웃), Prometheus(PromQL 범위 검사, 최근 24시간까지), Loki(로그 24시간, Tetragon 보안 이벤트·WAF 차단 7일까지) 조회 MCP 서버. 엔드포인트 `/k8s/mcp`·`/prometheus/mcp`·`/loki/mcp` | Rust |
 | `services/mcp-anomaly` | 이상 탐지 모델(KServe) 호출 MCP 서버, 1분마다 판정 지표 | Python |
 | `services/mcp-runbook` | 런북과 과거 사건 검색 (RAG, pgvector) | Rust |
@@ -63,10 +72,11 @@ flowchart LR
 | WF-03 actions | `act_`·`sec_` 버튼 | operator 확인 → 격리 파드 삭제, 재시작, 증설·롤백 커밋 |
 | WF-04 mlops | `/webhook/mlops` (학습 파이프라인), `mlops_` 버튼 | 학습 결과 카드, 재학습, 모델 승격 |
 | WF-05 quarantine | WF-02 가 대상 파드마다 호출 | 파드 하나 격리 (같은 앱의 격리 파드가 3개면 멈춤) |
-| WF-06 policy | `/webhook/policy` (`ml/policy-learn`), `policy_` 버튼 | 정책 제안 카드 → operator 승인 → 값 재검사 → 브랜치 `policy/<id>` 와 PR. 머지는 사람이 한다 |
+| WF-06 policy | `/webhook/policy` (`ml/policy-learn`), `policy_` 버튼 | 정책 제안 카드 → operator 승인 → 값 재검사 → 브랜치 `policy/<id>` 와 PR. 병합은 사람이 한다 |
+| WF-07 fix | `fix_make`·`act_fix_*` 버튼, `/webhook/fix-event` (agent) | 수정안 만들기, 진행 글 고치기와 diff, [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기]. operator 만, Slack 에서만 |
 | WF-99 audit | 다른 워크플로가 호출 | 결과와 오류를 chat-gateway `/audit` 로 보내 Loki 에 남김 |
 
-워크플로에는 저장소 이름과 GitHub 토큰이 없습니다. 커밋과 PR 은 `chat-gateway` 의 저장소 연결(`/repos/<연결>/github/...`, 연결 이름 `model`·`workloads`·`policy`)을 거치고, 어느 저장소의 어느 파일을 바로 커밋 또는 PR 로 고칠 수 있는지는 배포 쪽 연결 목록이 정합니다. 인증은 GitHub App(권장) 또는 토큰 하나입니다.
+워크플로에는 저장소 이름과 GitHub 토큰이 없습니다. 커밋과 PR 은 게이트웨이의 저장소 연결(`/repos/<연결>/github/...`, 연결 이름 `model`·`workloads`·`policy`)을 거치고, 어느 저장소의 어느 파일을 바로 커밋 또는 PR 로 고칠 수 있는지는 배포 쪽 연결 목록이 정합니다. 에이전트의 수정안은 연결 목록에서 `role` 을 준 연결에만, `fix/` 브랜치로만 씁니다. 인증은 GitHub App(권장) 또는 토큰 하나입니다.
 
 GitHub App 은 `services/chat-gateway/tools/github_app_setup.py` 로 만듭니다 (운영자 PC 에서 한 번, 표준 라이브러리만 씀). 브라우저에서 앱 이름만 확인하면 권한(Contents·Pull requests 쓰기, Metadata 읽기, 웹훅 꺼짐, 비공개)이 정해진 앱이 만들어지고, 앱 ID 와 개인 키는 화면에 찍히지 않고 고른 곳으로 들어갑니다.
 
@@ -79,7 +89,7 @@ python3 services/chat-gateway/tools/github_app_setup.py --store files --out ./gi
 
 Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이 그 경로에 쓸 수 있는지를 먼저 봅니다. Vault 가 SSO 프록시(예: Cloudflare Access) 뒤에 있으면 스크립트가 닿지 못하므로 `kubectl port-forward svc/vault 8200` 으로 열고 `--vault-addr http://127.0.0.1:8200` 을 줍니다.
 
-끝나면 앱 설치 화면이 열립니다. 연결 목록에 있는 저장소만 골라 설치하고 `chat-gateway` 를 다시 띄우면 로그의 `auth` 가 `app` 으로 바뀝니다. 이 일을 `chat-gateway` 가 직접 하지 않는 것은 일부러입니다: 게이트웨이는 클러스터 API 권한도 바깥에서 들어오는 길도 없는 채로 둡니다.
+끝나면 앱 설치 화면이 열립니다. 연결 목록에 있는 저장소만 골라 설치하고 게이트웨이를 다시 띄우면 로그의 `auth` 가 `app` 으로 바뀝니다. 앱 만들기를 게이트웨이가 직접 하지 않는 것은 일부러입니다. 게이트웨이에는 클러스터 API 권한도, 바깥에서 들어오는 길도 주지 않습니다.
 
 워크플로를 고칠 때는 `n8n/build_workflows.py` 를 고치고 `python3 n8n/build_workflows.py` 로 JSON 을 다시 만듭니다. CI 가 생성 결과와 커밋된 JSON 이 같은지, `node n8n/test_workflows.js n8n/workflows` 가 통과하는지 봅니다.
 
@@ -88,8 +98,8 @@ Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이
 모든 알림 글은 같은 틀을 씁니다: 왼쪽 색 띠(심각도), 굵은 머리 한 줄(`경고 · 무슨 일`), 영향과 할 일, 근거 칸(지금 값과 평소 값), 버튼(대응 문서·KubeScope·Grafana), 꼬리(대상·네임스페이스). 머리와 영향·할 일은 Prometheus 규칙의 어노테이션 `title`·`impact`·`action` 에서, 근거 칸은 `value`(`이름: 값 (비교)` 를 줄바꿈이나 ` | `(앞뒤 공백)로 이어 최대 4개)에서 옵니다. 플랫폼 알림에서는 건수를 세는 규칙에 `window` 를 적어 해소 글이 "15분 동안 새로 생기지 않았습니다" 처럼 나오게 합니다.
 
 - n8n 이 쓰는 글(demo·보안 알림, 격리, 조사 보고서, 학습·정책 카드)은 `n8n/build_workflows.py` 의 공통 틀 `FMT` 로 만듭니다.
-- 플랫폼 알림은 `services/chat-gateway/app/alerts.py` 가 같은 규칙으로 만듭니다.
-- 색 띠는 `services/chat-gateway/app/layout.py` 가 머리 아래 블록을 Slack attachment 로 옮겨 붙입니다.
+- 플랫폼 알림은 `services/chat-gateway-rs/src/alerts` 가 같은 규칙으로 만듭니다.
+- 색 띠는 게이트웨이(`services/chat-gateway-rs/src/slack/layout.rs`)가 머리 아래 블록을 Slack attachment 로 옮겨 붙입니다.
 
 ## 런타임 보호와 정책 제안
 
@@ -108,7 +118,7 @@ main push → GitHub Actions: 시험(test.yml) 통과 → 바뀐 서비스만 �
 ```
 
 - 서비스는 Dockerfile 이 있는 `services/*`, `demo/*`, `ml/*` 폴더이고, 이미지 이름은 폴더 이름입니다.
-- `test.yml` 은 비밀 값 검사(gitleaks), ruff, 학습·서빙·정책 제안 시험, MCP 서버 범위 시험, chat-gateway 단위 시험, mcp-runbook 단위 테스트, n8n 워크플로 시험, 에이전트 시험(작업 대기열은 실제 Postgres)을 돌립니다.
+- `test.yml` 은 비밀 값 검사(gitleaks), ruff, 학습·서빙·정책 제안 시험, MCP 서버 범위 시험, 게이트웨이와 Rust MCP 서버 시험, n8n 워크플로 시험, 에이전트 시험(작업 대기열은 실제 Postgres)을 돌립니다. `fix/` 브랜치에서는 수정안을 판정하는 검사가 돕니다.
 
 플랫폼(Argo CD, Vault, 모니터링, Tetragon 정책)은 [`UHeeJoon/homelab`](https://github.com/UHeeJoon/homelab)에서 관리합니다.
-비밀 값은 Vault `secret/kube-chatops/*`에 두고 External Secrets로 주입합니다. 이 저장소에는 비밀 값을 두지 않습니다.
+비밀 값은 Vault `secret/kube-chatops/*`에 두고 External Secrets 로 주입합니다. 이 저장소에는 비밀 값을 두지 않습니다.
