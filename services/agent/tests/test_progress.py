@@ -72,7 +72,7 @@ def test_kubescope_snapshot_names_ids_and_place():
                        {"at": "2026-12-16T08:05:00+00:00", "from": "ready", "to": "pr_open", "note": "PR 올리기", "by": "U0123ABCD"},
                        {"at": "2026-12-16T08:06:00+00:00", "from": "pr_open", "to": "pr_open", "by": "<bad>"}]}
     ks = pg.event(run)["kubescope"]
-    assert ks["place"] == "1765872000.000500" and ks["pr"] == 57 and ks["title"] == "StatefulSet demo/loki 설정 수정안"
+    assert ks["place"] == "1765872000.000500" and ks["thread"] == "1765871000.000100" and ks["pr"] == 57 and ks["title"] == "StatefulSet demo/loki 설정 수정안"
     assert ks["history"][0] == {"at": at.isoformat(), "from": "", "to": "queued", "by": "kubescope:0d7f9c2e-1111-4222-8333-944455556666"}
     assert ks["history"][1]["by"] == "U0123ABCD" and "by" not in ks["history"][2]
     assert ks["diff"].splitlines() == ["# apps/loki/values.yaml 3번째 줄부터", "-a", "+b"]

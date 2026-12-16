@@ -138,6 +138,7 @@ def _iso(v: Any) -> str | None:
 def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
     """KubeScope 의 수정안 한 줄 (통째로 보낸다, 같은 id 면 KubeScope 가 고친다).
     place 는 진행 글의 Slack ts: gateway 가 그 글을 KubeScope 채널에 스레드 답글로 넣을 때 쓴 key 와 같다.
+    thread 는 그 글이 달린 Slack 스레드: 진행 글이 채널에 없어도 같은 스레드의 보고서 카드가 있는 채널에서 보인다.
     누가 만들고 눌렀는지는 ID 로 보내고, KubeScope 가 이름으로 바꿔 보인다."""
     place = run.get("place") or {}
     key = str(place.get("ts") or "")
@@ -180,6 +181,7 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "diff": readable_diff(run.get("patch") or "", run.get("path")),
         "history": history,
         "place": key,
+        "thread": str(place.get("thread_ts") or ""),
         "created_by": by if _BY.match(by) else "",
         "created_at": created,
     }
