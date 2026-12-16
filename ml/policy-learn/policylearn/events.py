@@ -52,6 +52,7 @@ class Event:
     labels_known: bool = field(default=True, compare=False)
     ints: tuple[int, ...] = field(default=(), compare=False)  # kprobe 의 정수 인자 (sys_kill: 받는 pid, 시그널)
     cpid: int = field(default=0, compare=False)  # 컨테이너 안의 PID (1 이면 컨테이너 시작 프로세스)
+    image: str = field(default="", compare=False)  # 컨테이너 이미지 (태그나 digest 까지). 바뀐 시각을 구해 배포 직후를 따로 본다
 
     @property
     def at(self) -> datetime:
@@ -196,6 +197,7 @@ def parse_line(line: str) -> Event | None:
         quarantined=labels.get(QUARANTINE_LABEL) == "true",
         ints=_ints(ev) if kind == "kprobe" else (),
         cpid=_int((pod.get("container") or {}).get("pid")),
+        image=str(((pod.get("container") or {}).get("image") or {}).get("name") or "")[:200],
     )
 
 
