@@ -28,6 +28,9 @@ _USER = re.compile(r"^(U[A-Z0-9]{4,20}|kubescope:[0-9a-f-]{36})$")
 _POD_SUFFIX = re.compile(r"^(?P<w>.+?)(?:-[a-f0-9]{6,10})?-(?:[a-z0-9]{5}|\d+)$")
 _RUNC = re.compile(r"^/proc/self/fd/\d+$|/runc$")
 BLOCK_ACTIONS = {"SIGKILL", "OVERRIDE"}
+# 워크로드를 고르는 파드 라벨 (실행 허용 목록 정책의 podSelector). 앞의 것이 있으면 그것을 쓴다
+APP_LABELS = ("app.kubernetes.io/name", "app")
+_LABEL_VALUE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class Event:
     ints: tuple[int, ...] = field(default=(), compare=False)  # kprobe 의 정수 인자 (sys_kill: 받는 pid, 시그널)
     cpid: int = field(default=0, compare=False)  # 컨테이너 안의 PID (1 이면 컨테이너 시작 프로세스)
     image: str = field(default="", compare=False)  # 컨테이너 이미지 (태그나 digest 까지). 바뀐 시각을 구해 배포 직후를 따로 본다
+    app: str = field(default="", compare=False)  # 워크로드 라벨 "키=값" (APP_LABELS 중 처음 있는 것). 없거나 모양이 틀리면 ""
 
     @property
     def at(self) -> datetime:
@@ -198,7 +202,17 @@ def parse_line(line: str) -> Event | None:
         ints=_ints(ev) if kind == "kprobe" else (),
         cpid=_int((pod.get("container") or {}).get("pid")),
         image=str(((pod.get("container") or {}).get("image") or {}).get("name") or "")[:200],
+        app=app_label(labels),
     )
+
+
+def app_label(labels: dict[str, Any]) -> str:
+    """워크로드를 고르는 라벨 "키=값". 값이 쿠버네티스 라벨 모양이 아니면 버린다 (정책 파일에 들어간다)."""
+    for key in APP_LABELS:
+        v = labels.get(key)
+        if isinstance(v, str) and v:
+            return f"{key}={v}" if _LABEL_VALUE.match(v) else ""
+    return ""
 
 
 def _int(v: Any) -> int:

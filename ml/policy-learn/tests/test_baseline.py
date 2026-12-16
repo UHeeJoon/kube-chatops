@@ -37,14 +37,14 @@ def test_first_image_is_not_a_change():
 def test_ready_when_recent_week_has_nothing_new():
     rows = [ex(d) for d in range(10, 29)] + [ex(d, "/usr/bin/id") for d in (12, 25)]
     b = ready(rows)
-    assert b["ready"] and b["train_days"] == 13 and b["holdout_days"] == 6 and b["usual"][0] == "uvicorn"
+    assert b["ready"] and b["train_days"] == 13 and b["holdout_days"] == 6 and b["usual"][0] == "/usr/local/bin/uvicorn" and b["paths"] == ["/usr/bin/id", "/usr/local/bin/uvicorn"]
 
 
 def test_new_binary_in_holdout_is_not_ready():
     # 주 단위 작업: 학습 기간에 없던 backup 이 시험 기간에 처음 보인다 → 아직 덜 모임
     rows = [ex(d) for d in range(10, 29)] + [ex(27, "/usr/bin/backup")]
     b = ready(rows)
-    assert not b["ready"] and "backup 1번" in b["reason"] and b["novel"] == ["backup"]
+    assert not b["ready"] and "backup 1번" in b["reason"] and b["novel"] == ["/usr/bin/backup"]
     # 같은 기록에 대 보면 걸리지 않는다: 나누지 않으면 이런 경우를 놓친다
     assert ready(rows, holdout_days=0)["holdout_days"] == 0
 
@@ -58,7 +58,7 @@ def test_short_history_and_just_deployed():
 def test_attack_rows_are_not_usual():
     rows = [ex(d) for d in range(10, 29)] + [ex(15, "/usr/bin/curl")]
     b = readiness(rows, attack=lambda e: e.binary.endswith("curl"), workloads=[KEY], now=NOW)[KEY]
-    assert "curl" not in b["usual"]
+    assert "/usr/bin/curl" not in b["usual"] and "/usr/bin/curl" not in b["paths"]
 
 
 def test_label_enforce_waits_after_deploy():
@@ -71,3 +71,41 @@ def test_label_enforce_waits_after_deploy():
     assert out["proposals"] == []
     assert any(s["reason"].startswith("배포 직후") for s in out["not_proposed"])
     assert out["stats"]["baseline_workloads"] == 1 and out["baselines"][0]["workload"] == "demo/web"
+
+
+def allow_rows(app="app.kubernetes.io/name=web"):
+    rows = [ex(d) for d in range(10, 29)] + [ex(d, "/usr/bin/id") for d in (12, 25)]
+    return [Event(**{**e.__dict__, "app": app}) for e in rows]
+
+
+def test_selector_and_pid1_are_kept_apart():
+    rows = allow_rows() + [Event(**{**ex(20, "/docker-entrypoint.sh").__dict__, "cpid": 1, "app": "app.kubernetes.io/name=web"})]
+    b = ready(rows)
+    assert b["selector"] == "app.kubernetes.io/name=web" and "/docker-entrypoint.sh" not in b["paths"]  # PID 1 은 정책이 늘 허용
+    assert ready(allow_rows("") + [Event(**{**ex(20).__dict__, "app": "app=x"}), Event(**{**ex(21).__dict__, "app": "app=y"})])["selector"] == ""
+
+
+def test_exec_allow_proposed_only_for_ready_labeled_workloads():
+    out = analyze(allow_rows(), now=NOW)
+    p = [x for x in out["proposals"] if x["template"] == "exec-allow"]
+    assert len(p) == 1 and p[0]["values"] == ["demo/web", "app.kubernetes.io/name=web", "/usr/bin/id", "/usr/local/bin/uvicorn"]
+    assert p[0]["simulation"]["normal_hits"] == 0 and p[0]["baseline"] == {"train_days": 13, "holdout_days": 6, "paths": 2}
+    # 라벨이 없으면 고를 수 없어 제안하지 않는다
+    out = analyze(allow_rows(""), now=NOW)
+    assert not [x for x in out["proposals"] if x["template"] == "exec-allow"]
+    assert any(s["template"] == "exec-allow" and "라벨" in s["reason"] for s in out["not_proposed"])
+    # 이미 정한 워크로드는 목록이 바뀌어도 다시 내지 않는다
+    from policylearn.analyze import Decided
+    out = analyze(allow_rows(), now=NOW, decided=Decided(allow_workloads=frozenset({"demo/web"})))
+    assert not [x for x in out["proposals"] if x["template"] == "exec-allow"]
+
+
+def test_allow_values_are_checked():
+    from policylearn import risk
+    ok = ["demo/web", "app=web", "/usr/bin/id", "/usr/local/bin/uvicorn"]
+    assert risk.validate("exec-allow", ok) is None
+    assert risk.validate("exec-allow", ok[:2]) is not None  # 경로 없음
+    assert risk.validate("exec-allow", ["demo/web", "team=web", "/usr/bin/id"]) is not None  # 고르는 라벨이 아님
+    assert risk.validate("exec-allow", ["demo/web", "app=web", "/usr/../bin/sh"]) is not None
+    assert risk.validate("exec-allow", ["demo/web", "app=web", "/usr/local/bin/uvicorn", "/usr/bin/id"]) is not None  # 정렬 안 됨
+    assert risk.validate("exec-allow", ["demo/web", "app=web", *[f"/opt/b{i:03d}" for i in range(65)]]) is not None

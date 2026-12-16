@@ -150,8 +150,9 @@ def test_history_merge_and_pack():
 def test_decisions_from_tags():
     from policylearn.steps import decided_from_tags
 
-    d = decided_from_tags({"decision.aaaaaaaaaaaa": "pr:12|exec-deny|shred,dd", "decision.bbbbbbbbbbbb": "ignored|path-delete-deny|/app/", "decision.cccccccccccc": "ignored|label-enforce|demo/x", "other": "x"})
-    assert d.ids == {"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"} and d.exec_values == {"shred", "dd"} and d.path_values == {"/app/"}
+    d = decided_from_tags({"decision.aaaaaaaaaaaa": "pr:12|exec-deny|shred,dd", "decision.bbbbbbbbbbbb": "ignored|path-delete-deny|/app/", "decision.cccccccccccc": "ignored|label-enforce|demo/x", "decision.dddddddddddd": "pr:3|exec-allow|demo/web", "values.dddddddddddd": "{}", "other": "x"})
+    assert d.ids == {"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"} and d.exec_values == {"shred", "dd"} and d.path_values == {"/app/"}
+    assert d.allow_workloads == {"demo/web"}
     out = analyze(parse_lines(iter(attack_rows())), decided=d)
     assert not [p for p in out["proposals"] if p["template"] == "exec-deny"]
 

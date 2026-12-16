@@ -44,6 +44,7 @@ class Decided:
     ids: frozenset[str] = frozenset()  # 제안 id (무시했거나 PR 을 올린 것)
     exec_values: frozenset[str] = frozenset()  # exec-deny 로 이미 다룬 실행 파일
     path_values: frozenset[str] = frozenset()
+    allow_workloads: frozenset[str] = frozenset()  # exec-allow 로 이미 다룬 워크로드 (목록이 늘어 id 가 바뀌어도 다시 내지 않는다)
 
 
 class Sessions:
@@ -299,6 +300,33 @@ def analyze(events: list[Event], *, quarantines: Iterable[Quarantine] = (), deci
                 summary=f"공격 중에 시스템 경로를 지우려는 실행이 {len(attack_rows)}번 있었습니다. 기록을 본 {watched}일 동안 차단 대상 워크로드의 평소 지우기는 0번입니다.",
                 simulation={"days": watched, "attack_hits": len(attack_rows), "normal_hits": 0, "workloads": len(enforce_workloads)},
                 evidence=_evidence(attack_rows), cases=sessions.sources(attack_rows))
+
+    # ── 4) 평소 실행 목록이 모인 워크로드 → exec-allow (목록 밖 실행을 기록만) ──
+    for key, b in sorted(baselines.items()):
+        name = b["workload"]
+        if not b["ready"]:
+            continue  # 까닭은 baselines 에 있다
+        if name in decided.allow_workloads:
+            skipped.append({"template": "exec-allow", "values": [name], "reason": "이미 정한 워크로드 (무시했거나 PR 을 올림)"})
+            continue
+        if not b["selector"]:
+            skipped.append({"template": "exec-allow", "values": [name],
+                            "reason": f"워크로드를 고를 라벨이 없거나 여럿이다 ({' 나 '.join(risk.APP_LABELS)} 하나가 있어야 정책이 이 워크로드만 고른다)"})
+            continue
+        paths = [p for p in b["paths"] if risk.allow_path_ok(p)]
+        if len(paths) != len(b["paths"]) or not paths or len(paths) > risk.MAX_ALLOW_PATHS:
+            skipped.append({"template": "exec-allow", "values": [name],
+                            "reason": f"평소 실행 경로 {len(b['paths'])}개 가운데 정책에 넣을 수 없는 것이 있거나 {risk.MAX_ALLOW_PATHS}개를 넘는다"})
+            continue
+        allowed = set(paths)
+        outside = [e for e in events if (e.namespace, e.workload) == key and e.kind == "exec" and attack(e) and e.cpid != 1 and e.binary not in allowed]
+        add("exec-allow", [name, b["selector"], *paths], category="allowlist", score=0.5 + (0.3 if outside else 0.0),
+            title=f"{name} 의 평소 실행 목록 ({len(paths)}개) 밖 실행을 기록",
+            summary=f"학습 {b['train_days']}일로 만든 평소 실행 목록이 최근 {b['holdout_days']}일의 실행을 모두 덮습니다. "
+                    f"목록 밖의 실행을 기록합니다 (막지 않음)." + (f" 지난 공격 중 목록 밖 실행은 {len(outside)}번이었습니다." if outside else ""),
+            simulation={"days": b["train_days"] + b["holdout_days"], "attack_hits": len(outside), "normal_hits": 0},
+            baseline={"train_days": b["train_days"], "holdout_days": b["holdout_days"], "paths": len(paths)},
+            evidence=_evidence(outside), cases=sessions.sources(outside))
 
     # ── 지켜볼 것: 보호 라벨이 없는 워크로드에서 드물게 걸린 감시 기록 ──
     unlabeled: dict[tuple[str, str], list[Event]] = defaultdict(list)

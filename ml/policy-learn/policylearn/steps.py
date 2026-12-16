@@ -130,6 +130,7 @@ def decided_from_tags(tags: dict[str, str]) -> an.Decided:
     ids: set[str] = set()
     execs: set[str] = set()
     paths: set[str] = set()
+    allow: set[str] = set()
     for key, value in tags.items():
         if not key.startswith("decision."):
             continue
@@ -141,7 +142,19 @@ def decided_from_tags(tags: dict[str, str]) -> an.Decided:
             execs |= items
         elif template == "path-delete-deny":
             paths |= items
-    return an.Decided(ids=frozenset(ids), exec_values=frozenset(execs), path_values=frozenset(paths))
+        elif template == "exec-allow":  # 값은 워크로드 하나만 적는다 (경로 목록은 values.<id> 태그에)
+            allow |= {v for v in values.split(",")[:1] if v}
+    return an.Decided(ids=frozenset(ids), exec_values=frozenset(execs), path_values=frozenset(paths), allow_workloads=frozenset(allow))
+
+
+def save_values(proposals: list[dict[str, Any]]) -> None:
+    """버튼에 다 담지 못하는 값(exec-allow 의 경로 목록)을 MLflow 등록 모델 태그 values.<제안 id> 에 둔다. n8n 이 승인할 때 읽고 다시 검사한다."""
+    from mlflow import MlflowClient
+
+    client = MlflowClient()
+    for p in proposals:
+        if p["template"] == "exec-allow":
+            client.set_registered_model_tag(DECISIONS_MODEL, f"values.{p['id']}", json.dumps({"t": p["template"], "v": p["values"]}, separators=(",", ":")))
 
 
 def load_decided() -> an.Decided:
@@ -180,6 +193,10 @@ def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return result
     result["run_id"], experiment_id = log_run(result)
+    try:
+        save_values(result["proposals"])
+    except Exception as e:  # noqa: BLE001 - 태그를 못 남기면 승인 때 n8n 이 "값을 찾지 못함" 으로 멈춘다 (잘못된 PR 은 나가지 않는다)
+        print(f"제안 값 태그를 남기지 못함: {e}")
     # 카드·PR 이 학습 기록으로 바로 잇도록 (MLflow UI 의 #/experiments/<실험>/runs/<run>)
     result["mlflow"] = {"experiment_id": experiment_id, "run_id": result["run_id"]}
     emit("proposals", str(len(result["proposals"])))

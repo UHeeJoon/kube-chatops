@@ -339,12 +339,14 @@ assert(preq('policy_approve', val('exec-deny', ['python3.12'])).op === 'deny' &&
   && preq('policy_approve', val('path-delete-deny', ['/'])).op === 'deny' && preq('policy_approve', val('nope', ['x'])).op === 'deny'
   && preq('policy_approve', val('exec-deny', ['shred'], '../x')).op === 'deny' && preq('policy_approve', 'not json').op === 'deny'
   && preq('policy_approve', val('label-enforce', ['demo/a', 'demo/b'])).op === 'deny', '정책 버튼: 값은 다시 검사한다 (런타임, 셸 문자, 루트 경로, 모르는 틀, 틀린 id)');
-const plan6 = (t, v) => run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1' })[0].json;
+// '계획' 은 '요청 정리' 의 버튼 값과 바로 앞 '값 읽기'(MLflow 등록 모델) 응답을 본다
+const mlTags = (tags = []) => ({ statusCode: 200, body: { registered_model: { name: 'tetragon-policy', tags } } });
+const plan6 = (t, v, tags = [], extra = {}) => run(codeOf(pol, '계획'), mlTags(tags), { '요청 정리': { proposal: 'abcdef012345', template: t, values: v, user_id: 'U1', ...extra } })[0].json;
 // PR 만 봐도 근거를 알 수 있게: 승인한 카드의 근거·시뮬레이션과 MLflow 학습 기록 링크, 제안 번호가 이어지는 곳
 const withRun = cards({ status: 'Succeeded', workflow: 'w', mlflow: { experiment_id: '7', run_id: 'a'.repeat(32) }, stats: {}, proposals: [prop('exec-deny', ['shred'])] })[0].json;
 const runLink = withRun.blocks.at(-2).elements.find(e => e.action_id === 'policy_link').url;
 assert(/#\/experiments\/7\/runs\/a{32}$/.test(runLink), '정책 카드: MLflow 버튼은 그 학습 run 으로');
-const planned = run(codeOf(pol, '계획'), { proposal: 'abcdef012345', template: 'exec-deny', values: ['shred'], user_id: 'kubescope:00000000-0000-0000-0000-000000000001', message: { blocks: withRun.blocks } })[0].json.plan;
+const planned = plan6('exec-deny', ['shred'], [], { user_id: 'kubescope:00000000-0000-0000-0000-000000000001', message: { blocks: withRun.blocks } }).plan;
 assert(/\*\*기록에서 본 것\*\*/.test(planned.body) && /지난 기록에 걸어 보면/.test(planned.body) && planned.body.includes(runLink) && /decision\.abcdef012345/.test(planned.body) && /KubeScope 에서 승인/.test(planned.body) && !/kubescope:/.test(planned.body + planned.doc),
   'PR 본문: 카드의 근거·시뮬레이션, MLflow 링크, 번호가 이어지는 곳, 승인한 곳 (사용자 ID 없이)');
 { const s = plan6('exec-deny', ['shred']).plan; assert(/Slack 승인/.test(s.doc) && !/\bU1\b/.test(s.doc + s.body + s.title), '정책 파일·PR: Slack 사용자 ID 를 남기지 않는다'); }
@@ -368,6 +370,33 @@ pe = pedit(plan6('label-enforce', ['demo/x']), file(dep6));
 assert(pe.ok && Buffer.from(pe.put.content, 'base64').toString().includes('runtime-guard: enforce }'), '정책 파일: 라벨 한 줄만 바꾼다');
 assert(pedit(plan6('label-enforce', ['demo/x']), file(dep6 + dep6)).ok === false && pedit(plan6('label-enforce', ['demo/x']), file('labels: {}\n')).ok === false
   && pedit(plan6('label-enforce', ['demo/x']), { statusCode: 404 }).ok === false, '정책 파일: 라벨이 정확히 한 번 있을 때만');
+// 실행 허용 목록 (exec-allow): 버튼에는 워크로드·라벨만, 경로는 MLflow 태그에서 읽어 다시 검사
+{
+  const allowVals = ['demo/demo-app', 'app.kubernetes.io/name=demo-app', '/usr/bin/id', '/usr/local/bin/python3.12', '/usr/local/bin/uvicorn'];
+  const ac = cards({ status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ ...prop('exec-allow', allowVals), baseline: { train_days: 13, holdout_days: 7, paths: 3 } }] })[0].json;
+  const ab = ac.blocks.find(b => b.type === 'actions').elements[0];
+  assert(ab.text.text === '기록으로 PR' && JSON.parse(ab.value).v.join() === 'demo/demo-app,app.kubernetes.io/name=demo-app' && /평소 실행 목록/.test(JSON.stringify(ac.blocks))
+    && /\/usr\/local\/bin\/uvicorn/.test(JSON.stringify(ac.blocks)) && ac.kubescope.labels.namespace === 'demo', '실행 허용 카드: 버튼은 워크로드·라벨만, 목록은 본문에, KubeScope 는 그 네임스페이스');
+  assert(cards({ status: 'Succeeded', stats: {}, proposals: [prop('exec-allow', ['demo/x', 'team=x', '/bin/a'])] })[0].json.blocks === undefined
+    && cards({ status: 'Succeeded', stats: {}, proposals: [prop('exec-allow', ['demo/x', 'app=x', '/b', '/a'])] })[0].json.blocks === undefined
+    && cards({ status: 'Succeeded', stats: {}, proposals: [prop('exec-allow', ['demo/x', 'app=x', '/usr/../bin/sh'])] })[0].json.blocks === undefined, '실행 허용 카드: 고르는 라벨·정렬·경로 모양이 틀리면 카드 없음');
+  assert(preq('policy_approve', val('exec-allow', allowVals.slice(0, 2))).op === 'approve' && preq('policy_approve', val('exec-allow', ['demo/x', 'app=x; rm'])).op === 'deny'
+    && preq('policy_approve', val('exec-allow', allowVals)).op === 'deny', '실행 허용 버튼: 워크로드·라벨 두 값만 받는다');
+  const tag = [{ key: 'values.abcdef012345', value: JSON.stringify({ t: 'exec-allow', v: allowVals }) }];
+  const ap = plan6('exec-allow', allowVals.slice(0, 2), tag);
+  const ad = ap.plan.doc;
+  assert(ap.ok && ad.includes('kind: TracingPolicyNamespaced') && ad.includes('namespace: demo') && ad.includes('app.kubernetes.io/name: demo-app')
+    && ad.includes('values: [audit, enforce, strict]') && ad.includes('operator: NotEqual') && ad.includes('- /usr/local/bin/uvicorn') && ad.includes('isNamespacePID: true')
+    && ad.includes('action: Post') && !/Sigkill|Override/.test(ad) && ap.plan.path === '@file:abcdef012345', '실행 허용 계획: 그 워크로드만, 목록 밖 실행을 기록만 (PID 1 은 허용)');
+  assert(/평소 실행 목록 \(3개\)/.test(ap.plan.body), '실행 허용 PR: 목록 전체를 본문에');
+  assert(plan6('exec-allow', allowVals.slice(0, 2)).ok === false, '실행 허용 계획: MLflow 태그가 없으면 멈춘다');
+  assert(plan6('exec-allow', ['demo/other', allowVals[1]], tag).ok === false, '실행 허용 계획: 태그의 워크로드가 버튼과 다르면 멈춘다');
+  const badTag = [{ key: 'values.abcdef012345', value: JSON.stringify({ t: 'exec-allow', v: [...allowVals.slice(0, 2), '/tmp/x y'] }) }];
+  assert(plan6('exec-allow', allowVals.slice(0, 2), badTag).ok === false, '실행 허용 계획: 태그의 경로도 다시 검사한다');
+  const ig = run(codeOf(pol, '무시 정리'), { proposal: 'abcdef012345', template: 'exec-allow', values: allowVals.slice(0, 2), user_id: 'U1' })[0].json;
+  assert(ig.decision === 'ignored|exec-allow|demo/demo-app', '실행 허용 결정: 워크로드만 남긴다 (학습이 같은 워크로드를 다시 내지 않음)');
+  if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT + '.allow.yaml', ad);
+}
 if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, pl.doc + '---\n' + pdel.doc);
 
 // ---- WF-04 학습 결과 카드: 판정 → 할 일 → 좋아진/나빠진 점 → 같은 데이터 비교 → 바뀐 것, 세부는 스레드 ----

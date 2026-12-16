@@ -9,6 +9,8 @@
 - 이미지가 바뀐 뒤 SETTLE_DAYS 동안은 판단하지 않는다 (배포 직후). 새 버전의 평소가 아직 기록에 없다.
 
 공격 구간과 일부러 공격받는 워크로드(security-test)의 실행은 평소에 넣지 않는다 (호출하는 쪽이 attack 으로 넘긴다).
+목록은 실행 파일의 전체 경로다. 이름만 맞추면 /tmp/uvicorn 처럼 이름만 같은 파일이 통과한다.
+컨테이너 시작 프로세스(PID 1)의 실행은 빼고 본다. 정책도 PID 1 은 늘 허용한다.
 """
 
 from __future__ import annotations
@@ -18,12 +20,13 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
-from .events import Event, basename
+from .events import Event
 
 HOLDOUT_DAYS = 7  # 시험 기간
 MIN_TRAIN_DAYS = 7  # 학습 기간에 기록이 있어야 하는 날 수 (주 단위 작업을 한 번은 보도록)
 SETTLE_DAYS = 3  # 이미지가 바뀐 뒤 판단하지 않는 날 수
 MAX_LISTED = 30  # 보고에 적는 실행 파일 수
+MAX_PATHS = 64  # 허용 목록에 넣는 경로 수 (이보다 많으면 목록이 너무 넓어 근거가 약하다)
 
 
 def image_changes(events: Iterable[Event]) -> dict[tuple[str, str], datetime]:
@@ -43,7 +46,8 @@ def image_changes(events: Iterable[Event]) -> dict[tuple[str, str], datetime]:
 
 def readiness(events: Iterable[Event], *, attack: Callable[[Event], bool], workloads: Iterable[tuple[str, str]], now: datetime,
               holdout_days: int = HOLDOUT_DAYS, min_train_days: int = MIN_TRAIN_DAYS, settle_days: int = SETTLE_DAYS) -> dict[tuple[str, str], dict[str, Any]]:
-    """워크로드마다 {ready, reason, train_days, holdout_days, usual, novel, image_changed_at}."""
+    """워크로드마다 {ready, reason, train_days, holdout_days, usual, paths, usual_count, novel, image_changed_at, selector}.
+    paths 는 학습·시험 기간 모두의 평소 실행 경로 (허용 목록에 넣는 것), selector 는 워크로드 라벨 하나 (여럿이거나 없으면 "")."""
     events = list(events)
     wanted = set(workloads)
     split = now - timedelta(days=holdout_days)
@@ -53,21 +57,25 @@ def readiness(events: Iterable[Event], *, attack: Callable[[Event], bool], workl
     test_days: dict[tuple[str, str], set[str]] = defaultdict(set)
     novel: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
     tested: list[Event] = []
+    apps: dict[tuple[str, str], set[str]] = defaultdict(set)
     for e in events:
         key = (e.namespace, e.workload)
-        if key not in wanted or e.kind != "exec" or attack(e):
+        if key not in wanted:
+            continue
+        if e.app and not e.quarantined:
+            apps[key].add(e.app)
+        if e.kind != "exec" or attack(e) or e.cpid == 1 or not e.binary.startswith("/"):
             continue
         if e.at < split:
-            train[key][basename(e.binary)] += 1
+            train[key][e.binary] += 1
             train_days[key].add(e.day)
         elif e.at <= now:
             test_days[key].add(e.day)
             tested.append(e)
     for e in tested:
         key = (e.namespace, e.workload)
-        name = basename(e.binary)
-        if name not in train[key]:
-            novel[key][name] += 1
+        if e.binary not in train[key]:
+            novel[key][e.binary] += 1
 
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for key in sorted(wanted):
@@ -86,7 +94,8 @@ def readiness(events: Iterable[Event], *, attack: Callable[[Event], bool], workl
         else:
             ready, reason = True, f"학습 {n_train}일로 만든 목록이 최근 {n_test}일의 실행을 모두 덮는다"
         usual = sorted(train[key], key=lambda n: (-train[key][n], n))
+        paths = sorted(set(train[key]) | {e.binary for e in tested if (e.namespace, e.workload) == key})
         out[key] = {"workload": f"{key[0]}/{key[1]}", "ready": ready, "reason": reason, "train_days": n_train, "holdout_days": n_test,
-                    "usual": usual[:MAX_LISTED], "usual_count": len(usual), "novel": [n for n, _ in fresh[:MAX_LISTED]],
-                    "image_changed_at": at.isoformat()[:19] + "Z" if at else ""}
+                    "usual": usual[:MAX_LISTED], "usual_count": len(usual), "paths": paths, "novel": [n for n, _ in fresh[:MAX_LISTED]],
+                    "image_changed_at": at.isoformat()[:19] + "Z" if at else "", "selector": next(iter(apps[key])) if len(apps[key]) == 1 else ""}
     return out
