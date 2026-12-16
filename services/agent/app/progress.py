@@ -122,6 +122,66 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         # 바꾼 내용 (쓴 직후부터 Slack 본문에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
         "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in st.buttons],
+        # KubeScope 수정안 화면에 보낼 것 (n8n 이 gateway 를 거쳐 /hooks/fixes 로). 진행 글이 없으면 None
+        "kubescope": kubescope(run),
+    }
+
+
+_KIND = {"config": "설정", "code": "코드"}
+_BY = re.compile(r"^([UW][A-Z0-9]{4,20}|kubescope:[0-9a-f-]{36})$")
+
+
+def _iso(v: Any) -> str | None:
+    return v.isoformat() if isinstance(v, datetime) else (str(v) if v else None)
+
+
+def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
+    """KubeScope 의 수정안 한 줄 (통째로 보낸다, 같은 id 면 KubeScope 가 고친다).
+    place 는 진행 글의 Slack ts: gateway 가 그 글을 KubeScope 채널에 스레드 답글로 넣을 때 쓴 key 와 같다.
+    누가 만들고 눌렀는지는 ID 로 보내고, KubeScope 가 이름으로 바꿔 보인다."""
+    place = run.get("place") or {}
+    key = str(place.get("ts") or "")
+    if not key:
+        return None
+    h, w = run.get("handoff") or {}, run.get("work") or {}
+    targets = [{"kind": t.get("kind", ""), "namespace": t.get("namespace", ""), "name": t.get("name", "")} for t in (h.get("targets") or [])[:5]]
+    first = targets[0] if targets else None
+    what = f"{first['kind']} {first['namespace'] + '/' if first['namespace'] else ''}{first['name']}" if first else (w.get("app") or "")
+    created = _iso(run.get("created_at"))
+    history = []
+    for x in (run.get("history") or [])[-100:]:
+        step = {"at": _iso(x.get("at")) or created, "from": x.get("from") or "", "to": x.get("to") or ""}
+        if x.get("note"):
+            step["note"] = str(x["note"])[:300]
+        if _BY.match(str(x.get("by") or "")):
+            step["by"] = x["by"]
+        if step["at"]:
+            history.append(step)
+    by = str(run.get("created_by") or "")
+    return {
+        "id": run["id"],
+        "state": run["state"],
+        "label": STATES[run["state"]].label,
+        "terminal": run["state"] in TERMINAL,
+        "kind": run.get("kind") or "config",
+        "incident": run.get("incident_id"),
+        "title": f"{what} {_KIND.get(run.get('kind') or '', '')} 수정안".strip() if what else "수정안",
+        "reason": w.get("reason") or "",
+        "hypothesis": h.get("hypothesis") or "",
+        "repo": run.get("repo") or "",
+        "path": run.get("path") or "",
+        "branch": run.get("branch") or "",
+        "pr": run.get("pr_number"),
+        "attempts": run.get("attempts", 0),
+        "error": run.get("error") or "",
+        "targets": targets,
+        "changes": (w.get("changes") or [])[:50],
+        "impact": w.get("impact") or [],
+        "diff": readable_diff(run.get("patch") or "", run.get("path")),
+        "history": history,
+        "place": key,
+        "created_by": by if _BY.match(by) else "",
+        "created_at": created,
     }
 
 

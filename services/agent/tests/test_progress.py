@@ -1,5 +1,6 @@
 """수정안 진행기의 상태 표 (app/progress.py)."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -57,3 +58,24 @@ def test_checking_shows_discard_and_still_fails_on_overdue():
         assert pg.can(st, "discarded") and st in pg.BUTTON_FROM["act_fix_discard"]
         assert pg.on_overdue(st) == "failed"
     assert "checking" not in pg.BUTTON_FROM["act_fix_pr"]
+
+
+def test_kubescope_snapshot_names_ids_and_place():
+    at = datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc)
+    run = {"id": "0123456789ab", "state": "pr_open", "kind": "config", "attempts": 1, "incident_id": 812, "pr_number": 57,
+           "place": {"channel": "C1", "ts": "1765872000.000500", "thread_ts": "1765871000.000100"},
+           "handoff": {"targets": [{"kind": "StatefulSet", "namespace": "demo", "name": "loki"}], "hypothesis": "메모리 한도가 작다"},
+           "work": {"reason": "한도를 2Gi 로", "changes": ["StatefulSet demo/loki · limits.memory 1Gi → 2Gi"], "impact": ["Pod 가 다시 뜸"]},
+           "repo": "o/r", "path": "apps/loki/values.yaml", "branch": "fix/0123456789ab", "patch": "--- before\n+++ after\n@@ -3,1 +3,1 @@\n-a\n+b",
+           "created_by": "kubescope:0d7f9c2e-1111-4222-8333-944455556666", "created_at": at,
+           "history": [{"to": "queued", "by": "kubescope:0d7f9c2e-1111-4222-8333-944455556666"},
+                       {"at": "2026-12-16T08:05:00+00:00", "from": "ready", "to": "pr_open", "note": "PR 올리기", "by": "U0123ABCD"},
+                       {"at": "2026-12-16T08:06:00+00:00", "from": "pr_open", "to": "pr_open", "by": "<bad>"}]}
+    ks = pg.event(run)["kubescope"]
+    assert ks["place"] == "1765872000.000500" and ks["pr"] == 57 and ks["title"] == "StatefulSet demo/loki 설정 수정안"
+    assert ks["history"][0] == {"at": at.isoformat(), "from": "", "to": "queued", "by": "kubescope:0d7f9c2e-1111-4222-8333-944455556666"}
+    assert ks["history"][1]["by"] == "U0123ABCD" and "by" not in ks["history"][2]
+    assert ks["diff"].splitlines() == ["# apps/loki/values.yaml 3번째 줄부터", "-a", "+b"]
+    assert ks["created_at"] == at.isoformat()
+    json.dumps(pg.event(run))  # n8n 에 그대로 보낼 수 있어야 한다 (datetime 없음)
+    assert pg.kubescope({**run, "place": {"channel": "C1"}}) is None

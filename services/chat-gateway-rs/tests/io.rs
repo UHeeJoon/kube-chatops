@@ -39,6 +39,7 @@ fn config(n8n: &str, slack: &str) -> Config {
         kubescope_questions_url: String::new(),
         kubescope_chat_links_url: String::new(),
         kubescope_delegations_url: String::new(),
+        kubescope_fixes_url: String::new(),
         repo_connections_file: String::new(),
         github_app_id: String::new(),
         github_app_private_key: String::new(),
@@ -184,6 +185,12 @@ async fn api_checks_token_body_and_blocks() {
         call(&router, "POST", "/slack/post", Some(&token), r#"{"channel": "kubescope", "thread_ts": "1.2", "text": "t"}"#).await;
     assert_eq!((s, body), (StatusCode::BAD_REQUEST, json!({"detail": "kubescope: thread_ts 는 질문 ID"})));
     assert_eq!(call(&router, "POST", "/audit", Some(&token), r#"{"flow": "wf-01", "result": "ok"}"#).await.0, StatusCode::OK);
+    // 수정안을 KubeScope 로: 객체만 받고, KubeScope 를 쓰지 않으면 보내지 않고 200 (n8n 흐름을 멈추지 않는다)
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", None, "{}").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&token), "[1]").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, body) = call(&router, "POST", "/kubescope/fixes", Some(&token), r#"{"id": "0123456789ab"}"#).await;
+    assert_eq!((s, body), (StatusCode::OK, json!({"ok": true, "sent": false})));
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&token), "null").await.1, json!({"ok": true, "sent": false}));
     // 저장소 연결 목록을 아직 읽지 않았으면 503
     assert_eq!(call(&router, "GET", "/repos", Some(&token), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
     // agent 토큰은 /repos 만 (Slack·감사에는 쓰지 못한다)
@@ -191,6 +198,7 @@ async fn api_checks_token_body_and_blocks() {
     assert_eq!(call(&router, "GET", "/repos", Some(&agent), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(call(&router, "POST", "/slack/post", Some(&agent), r#"{"channel": "C1", "text": "t"}"#).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(call(&router, "POST", "/audit", Some(&agent), r#"{"flow": "x"}"#).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&agent), "{}").await.0, StatusCode::UNAUTHORIZED);
 }
 
 /// 가짜 Slack: Web API(apps.connections.open, reactions.add, chat.postMessage)와 wss.
