@@ -79,3 +79,10 @@ def test_kubescope_snapshot_names_ids_and_place():
     assert ks["created_at"] == at.isoformat()
     json.dumps(pg.event(run))  # n8n 에 그대로 보낼 수 있어야 한다 (datetime 없음)
     assert pg.kubescope({**run, "place": {"channel": "C1"}}) is None
+    # Slack 채널은 Slack 모양일 때만, 버튼은 그 상태의 것 (PR 을 올린 뒤에는 없음)
+    assert ks["slack"] == "" and ks["actions"] == []
+    ready = pg.kubescope({**run, "state": "ready", "place": {**run["place"], "channel": "C0123ABCD"}})
+    assert ready["slack"] == "C0123ABCD"
+    assert [(a["id"], a["value"], a["label"], a["style"]) for a in ready["actions"]] == [
+        ("act_fix_pr", "0123456789ab", "PR 올리기", "primary"), ("act_fix_discard", "0123456789ab", "버리기", "")]
+    assert ready["actions"][1]["confirm"] == {"title": "버리기", "text": "이 수정안과 fix 브랜치를 버립니다.", "ok": "확인"}

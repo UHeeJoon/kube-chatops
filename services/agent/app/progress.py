@@ -62,6 +62,10 @@ STATES: dict[str, State] = {
 }
 
 BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기"}
+# 누르기 전 확인 문구 (Slack 진행 글은 n8n 이 같은 문구를 쓴다. KubeScope 수정안 화면은 이것을 받는다)
+BUTTON_CONFIRM = {"act_fix_pr": "이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.",
+                  "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
+                  "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다."}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
 BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
                "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"})}
@@ -69,6 +73,7 @@ BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_r
 MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
 
 assert all(n in STATES for s in STATES.values() for n in s.next), "모르는 상태로 가는 길"
+assert BUTTON_CONFIRM.keys() == BUTTON_LABELS.keys(), "확인 문구 없는 버튼"
 assert TERMINAL == {k for k, v in STATES.items() if not v.next}, "끝 상태 표가 맞지 않음"
 
 
@@ -129,6 +134,7 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
 
 _KIND = {"config": "설정", "code": "코드"}
 _BY = re.compile(r"^([UW][A-Z0-9]{4,20}|kubescope:[0-9a-f-]{36})$")
+_SLACK = re.compile(r"^[CDG][A-Z0-9]{4,20}$")  # 진행 글의 Slack 채널 ID (KubeScope 가 같은 모양만 받는다)
 
 
 def _iso(v: Any) -> str | None:
@@ -139,6 +145,7 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
     """KubeScope 의 수정안 한 줄 (통째로 보낸다, 같은 id 면 KubeScope 가 고친다).
     place 는 진행 글의 Slack ts: gateway 가 그 글을 KubeScope 채널에 스레드 답글로 넣을 때 쓴 key 와 같다.
     thread 는 그 글이 달린 Slack 스레드: 진행 글이 채널에 없어도 같은 스레드의 보고서 카드가 있는 채널에서 보인다.
+    slack 과 actions 는 그 글의 Slack 채널과 지금 누를 수 있는 버튼: KubeScope 수정안 화면에서 누르면 그 글에서 누른 것처럼 온다.
     누가 만들고 눌렀는지는 ID 로 보내고, KubeScope 가 이름으로 바꿔 보인다."""
     place = run.get("place") or {}
     key = str(place.get("ts") or "")
@@ -182,6 +189,9 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "history": history,
         "place": key,
         "thread": str(place.get("thread_ts") or ""),
+        "slack": str(place.get("channel") or "") if _SLACK.match(str(place.get("channel") or "")) else "",
+        "actions": [{"id": b, "value": run["id"], "label": BUTTON_LABELS[b], "style": "primary" if b == "act_fix_pr" else "",
+                     "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b in STATES[run["state"]].buttons],
         "created_by": by if _BY.match(by) else "",
         "created_at": created,
     }
