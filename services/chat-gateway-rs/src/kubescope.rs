@@ -443,13 +443,20 @@ mod tests {
                 {"type": "button", "action_id": "other_x", "value": "1", "text": {"type": "plain_text", "text": "모름"}}]}),
         ];
         let out = reply("171.2", "171.5", "수정안", Some(&blocks), origin("C1", "171.5", "171.2", "수정안", Some(&blocks)));
-        assert_eq!(out["parent"], "171.2");
-        assert_eq!(out["key"], "171.5");
-        assert_eq!(out["kind"], "bot");
-        assert_eq!(out["title"], "수정안 · PR 을 올릴 수 있음");
-        let ids: Vec<&str> = out["actions"].as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
+        let get = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or_default();
+        assert_eq!(get("parent"), "171.2");
+        assert_eq!(get("key"), "171.5");
+        assert_eq!(get("kind"), "bot");
+        assert_eq!(get("title"), "수정안 · PR 을 올릴 수 있음");
+        let ids: Vec<&str> = out
+            .get("actions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.get("id").and_then(Value::as_str))
+            .collect();
         assert_eq!(ids, ["act_fix_pr", "fix_make"]);
-        assert_eq!(out["origin"]["thread"], "171.2");
+        assert_eq!(out.get("origin").and_then(|o| o.get("thread")).and_then(Value::as_str), Some("171.2"));
     }
 
     #[test]
