@@ -164,6 +164,8 @@ def test_pr_text():
     # 칸 경로 목록과 diff 머리 줄은 빼고, 머리 줄 자리에 주석 한 줄
     assert "limits.memory" not in body and "--- before" not in body and "+++ after" not in body and "@@" not in body
     assert "# v.yaml 33번째 줄부터" in body
+    assert "Slack 에서 `U1` 가 올림" in body
+    assert "KubeScope 에서 `kubescope:" in fixwork.pr_body(run, "kubescope:0b6f7c1e-1111-4a5b-9c3d-2e4f6a8b0c1d")
 
 
 def test_readable_diff_code_paths():

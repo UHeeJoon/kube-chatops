@@ -200,6 +200,21 @@ impl App {
         }
     }
 
+    /// kubescope 정보 없이 Slack 스레드에 단 글: KubeScope 에 스레드의 첫 글이 있으면 그 아래 답글로 넣는다 (없으면 KubeScope 가 버린다).
+    pub async fn mirror_reply(&self, channel: String, parent: String, ts: String, text: String, blocks: Option<Vec<Value>>) {
+        if !self.cfg.hook_ready() || ts.is_empty() {
+            return;
+        }
+        let origin = kubescope::origin(&channel, &ts, &parent, &text, blocks.as_deref());
+        match self.hook_post(&kubescope::reply(&parent, &ts, &text, blocks.as_deref(), origin)).await {
+            Ok(()) => Metrics::inc(&self.metrics.mirrors, &["reply_ok"]),
+            Err(e) => {
+                Metrics::inc(&self.metrics.mirrors, &["reply_error"]);
+                log::warn("kubescope reply failed", json!({"error": e}));
+            }
+        }
+    }
+
     /// kubescope 정보 없이 고친 Slack 카드(버튼을 누른 뒤 등): KubeScope 에 같은 글이 있으면 고친다 (없으면 아무 일도 없다).
     pub async fn mirror_update(&self, channel: String, ts: String, text: String, blocks: Option<Vec<Value>>) {
         if !self.cfg.hook_ready() {

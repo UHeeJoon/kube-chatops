@@ -223,10 +223,18 @@ async fn slack_post(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     };
     Metrics::inc(&app.metrics.posts, &["post", "ok"]);
     let (ch, ts) = (str_field(&resp, "channel"), str_field(&resp, "ts"));
+    let parent = body.thread_ts.clone().filter(|t| !t.is_empty());
     let thread = body.thread_ts.filter(|t| !t.is_empty()).unwrap_or_else(|| ts.clone());
-    let (bg, ks) = (app.clone(), body.kubescope);
+    let (bg, ks) = (app.clone(), body.kubescope.filter(|r| !r.is_null()));
     let (mch, mts) = (ch.clone(), ts.clone());
-    tokio::spawn(async move { bg.mirror(ks, text, blocks, thread, mch, mts).await });
+    // KubeScope 정보가 있으면 새 글로, 없고 스레드에 단 글이면 그 스레드 첫 글의 답글로 (상세 조사, 수정안 진행, 바뀌는 줄)
+    tokio::spawn(async move {
+        match (ks, parent) {
+            (Some(raw), _) => bg.mirror(Some(raw), text, blocks, thread, mch, mts).await,
+            (None, Some(p)) => bg.mirror_reply(mch, p, mts, text, blocks).await,
+            (None, None) => {}
+        }
+    });
     axum::Json(json!({"ok": true, "channel": ch, "ts": ts})).into_response()
 }
 

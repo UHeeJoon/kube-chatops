@@ -253,6 +253,6 @@ def pr_body(run: dict[str, Any], user: str) -> str:
         "",
         "---",
         f"kube-chatops 수정안 `{run['id']}`" + (f" · 사건 #{run['incident_id']}" if run.get("incident_id") else "")
-        + f" · Slack 에서 `{user}` 가 올림. 병합은 사람이 합니다. 되돌리려면 이 PR 을 revert 하세요.",
+        + f" · {'KubeScope' if user.startswith('kubescope:') else 'Slack'} 에서 `{user}` 가 올림. 병합은 사람이 합니다. 되돌리려면 이 PR 을 revert 하세요.",
     ]
     return "\n".join(lines)[:60000]

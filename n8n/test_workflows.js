@@ -648,7 +648,10 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(req({ id: 'act_fix_pr', value: '0123456789ab' }).fix_run === '0123456789ab', '진행 글 버튼: 수정안 id');
   assert(req({ id: 'act_fix_pr', value: '../x' }).op === 'deny', '수정안 id 형식');
   assert(run(codeOf(fx, '버튼 정리'), { platform: 'slack', role: 'viewer', action: { id: 'fix_make', value: '1' } })[0].json.op === 'deny', 'viewer 는 못 누름');
-  assert(run(codeOf(fx, '버튼 정리'), { platform: 'kubescope', role: 'operator', action: { id: 'fix_make', value: '1' } })[0].json.op === 'deny', 'KubeScope 에서는 못 누름');
+  // KubeScope 채널에서 누른 것도 (KubeScope 가 channel.act 를 확인해 operator 로 넘김) 같은 규칙으로
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'kubescope', role: 'operator', action: { id: 'fix_make', value: '1' } })[0].json.op === 'make', 'KubeScope 에서도 누름');
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'kubescope', role: 'viewer', action: { id: 'act_fix_pr', value: 'f3a9c1aa00bb' } })[0].json.op === 'deny', 'KubeScope viewer 는 못 누름');
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'discord', role: 'operator', action: { id: 'fix_make', value: '1' } })[0].json.op === 'deny', '다른 곳에서는 못 누름');
   const ev = { fix_run: '0123456789ab', state: 'ready', label: '준비됨 · PR 을 올릴지 정해 주세요', attempts: 1, incident_id: 72,
     place: { channel: 'C1', ts: '2.2', thread_ts: '1.1' }, error: null,
     buttons: [{ action_id: 'act_fix_pr', text: 'PR 올리기', value: '0123456789ab' }, { action_id: 'act_fix_discard', text: '버리기', value: '0123456789ab' }],
