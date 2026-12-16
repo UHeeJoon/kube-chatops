@@ -21,3 +21,16 @@ def test_non_get_calls_send_a_json_object(monkeypatch):
     asyncio.run(gw.github("GET", "workloads", "pulls/1"))
     assert seen[0][0] == "DELETE" and json.loads(seen[0][1]) == {}
     assert seen[1] == ("GET", b"")
+
+
+def test_kubescope_fix_posts_the_snapshot(monkeypatch):
+    seen = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen.append((req.method, req.url.path, json.loads(req.content), req.headers["authorization"]))
+        return httpx2.Response(200, json={"ok": True, "sent": True})
+
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(gateway.httpx2, "AsyncClient", lambda **kw: real(transport=httpx2.MockTransport(handler), **kw))
+    assert asyncio.run(gateway.Gateway("http://gw", "t").kubescope_fix({"id": "0123456789ab"})) is True
+    assert seen == [("POST", "/kubescope/fixes", {"id": "0123456789ab"}, "Bearer t")]

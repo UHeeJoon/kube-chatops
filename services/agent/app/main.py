@@ -129,9 +129,14 @@ async def lifespan(app: FastAPI):
         app.state.fix_blocked = await g.enable_handoff()
     log.info("수정안 루프 %s, 바깥 수단 %s", "켜짐" if settings.fix_enabled else "꺼짐",
              ("못 씀: " + app.state.fix_blocked) if app.state.fix_blocked else "준비됨")
+    # KubeScope 의 수정안 화면 채우기: 그 화면이 생기기 전에 만든 것과, KubeScope 가 꺼져 있던 사이에 바뀐 것을 다시 보낸다.
+    # 같은 id 면 KubeScope 가 고치므로 뜰 때마다 보내도 된다. 기다리지 않는다 (뜨는 것을 늦추지 않게)
+    backfill = asyncio.create_task(_kubescope_backfill(fixes)) if settings.agent_repo_token else None
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
+    if backfill and not backfill.done():
+        backfill.cancel()
     await fixes.stop()
     await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
     await pool.close()
@@ -226,6 +231,29 @@ async def _run_job(state: Any, req: dict[str, Any]) -> tuple[int, dict[str, Any]
     except Exception:
         REQUESTS.labels("investigate", "500").inc()
         raise
+
+
+async def _kubescope_backfill(fixes: FixRuns) -> int:
+    """최근 30일의 수정안을 KubeScope 로 보낸다. 넘긴 수. 하나가 실패해도 나머지는 보내고, gateway 에 못 닿으면 그만둔다."""
+    gw = Gateway(settings.gateway_url, settings.agent_repo_token.get_secret_value()) if settings.agent_repo_token else None
+    if gw is None:
+        return 0
+    sent = 0
+    try:
+        for run in await fixes.recent():
+            snap = progress.kubescope(run)
+            if snap is None:
+                continue
+            try:
+                sent += await gw.kubescope_fix(snap)
+            except GatewayDenied as e:
+                log.warning("KubeScope 수정안 다시 보내기 거절 id=%s: %s", run["id"], e)
+    except GatewayUnavailable as e:
+        log.warning("KubeScope 수정안 다시 보내기 멈춤: %s", e)
+    except Exception:  # noqa: BLE001 — 뜨는 것과 상관없는 일이라 남기고 넘어간다
+        log.exception("KubeScope 수정안 다시 보내기 실패")
+    log.info("KubeScope 수정안 다시 보냄 %d개", sent)
+    return sent
 
 
 async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway, DryRun] | None, str | None]:

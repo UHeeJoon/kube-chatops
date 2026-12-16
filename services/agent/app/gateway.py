@@ -40,6 +40,11 @@ class Gateway:
             raise Unavailable(f"chat-gateway 응답 {r.status_code}")
         return r.json() if r.content else None
 
+    async def kubescope_fix(self, fix: dict[str, Any]) -> bool:
+        """수정안 한 줄을 KubeScope 로 (gateway 가 받는 토큰을 붙여 넘긴다). 넘겼으면 True."""
+        data = await self._req("POST", "/kubescope/fixes", body=fix)
+        return bool((data or {}).get("sent"))
+
     async def connections(self) -> dict[str, dict[str, Any]]:
         """agent 가 쓸 수 있는 연결 (role 있고 usable)."""
         data = await self._req("GET", "/repos")

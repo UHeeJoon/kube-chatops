@@ -561,7 +561,9 @@ async fn repo_call(
 /// KubeScope 를 쓰지 않거나(토큰 없음) 본문이 null(진행 글이 아직 없음)이면 보내지 않는다.
 /// KubeScope 가 받지 못해도 200 으로 답한다: 이 화면은 Slack 진행 글의 사본이라 n8n 흐름(진행 글, diff 댓글)을 멈추지 않는다.
 async fn kubescope_fix(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = require_token(&app, &headers, "kubescope_fixes") {
+    // n8n(진행 이벤트마다) 과 agent(뜰 때 최근 수정안을 다시 보내 채우기). 내용은 둘 다 agent 의 수정안이다
+    let agent = app.cfg.agent_repo_token.as_ref().is_some_and(|t| bearer_ok(&headers, t));
+    if !agent && let Err(r) = require_token(&app, &headers, "kubescope_fixes") {
         return r;
     }
     let fix = match json_body(&body) {

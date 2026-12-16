@@ -263,6 +263,12 @@ class FixRuns:
             sent += 1
         return sent
 
+    async def recent(self, days: int = RETENTION_DAYS, limit: int = 500) -> list[dict[str, Any]]:
+        """최근 days 일 안에 바뀐 수정안, 새것부터 (KubeScope 에 다시 보내 채울 때)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(f"select {COLUMNS} from fix_runs where updated_at > now() - make_interval(days => %s) order by updated_at desc limit %s", (days, limit))
+            return await cur.fetchall()
+
     async def purge(self) -> int:
         async with self.pool.connection() as conn:
             cur = await conn.execute(f"delete from fix_runs where state in {_TERMINAL_SQL} and updated_at < now() - make_interval(days => %s)", (RETENTION_DAYS,))

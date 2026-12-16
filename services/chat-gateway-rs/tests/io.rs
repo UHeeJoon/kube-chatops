@@ -193,12 +193,13 @@ async fn api_checks_token_body_and_blocks() {
     assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&token), "null").await.1, json!({"ok": true, "sent": false}));
     // 저장소 연결 목록을 아직 읽지 않았으면 503
     assert_eq!(call(&router, "GET", "/repos", Some(&token), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
-    // agent 토큰은 /repos 만 (Slack·감사에는 쓰지 못한다)
+    // agent 토큰은 /repos 와 수정안 다시 보내기만 (Slack·감사에는 쓰지 못한다)
     let agent = "g".repeat(32);
     assert_eq!(call(&router, "GET", "/repos", Some(&agent), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(call(&router, "POST", "/slack/post", Some(&agent), r#"{"channel": "C1", "text": "t"}"#).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(call(&router, "POST", "/audit", Some(&agent), r#"{"flow": "x"}"#).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&agent), "{}").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&agent), "{}").await.1, json!({"ok": true, "sent": false}));
+    assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&"h".repeat(32)), "{}").await.0, StatusCode::UNAUTHORIZED);
 }
 
 /// 가짜 Slack: Web API(apps.connections.open, reactions.add, chat.postMessage)와 wss.
