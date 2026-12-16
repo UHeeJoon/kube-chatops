@@ -2002,7 +2002,7 @@ if (dl.length && showDiff) {
 }
 if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
 const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
-  act_fix_discard: '이 수정안과 fix 브랜치를 버립니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
+  act_fix_discard: '이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
   act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };
 const btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({
   type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },
