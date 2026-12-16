@@ -44,7 +44,9 @@ STATES: dict[str, State] = {
     "ready": _s("준비됨 · PR 을 올릴지 정해 주세요", "pr_open discarded file_changed expired" + _END, limit=24 * 60,
                 buttons=("act_fix_pr", "act_fix_discard")),
     "file_changed": _s("그 사이 파일이 바뀌어 PR 을 올리지 않음", "queued discarded expired", limit=24 * 60, buttons=("act_fix_retry", "act_fix_discard")),
-    "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
+    # PR 을 올린 뒤에도 [버리기]: fix 브랜치를 지우면 GitHub 이 열린 PR 을 닫는다
+    "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed" + _END, limit=7 * 24 * 60, poll=600, notify_once=True,
+                  buttons=("act_fix_discard",)),
     "merged": _s("병합됨 · 반영을 기다리는 중", "building deploying" + _END, limit=10, poll=60),
     "building": _s("이미지를 만드는 중", "deploying" + _END, limit=30, poll=120),  # 코드 수정만
     "deploying": _s("배포 저장소와 Argo CD 반영을 기다리는 중", "rolling_out" + _END, limit=30, poll=60),
@@ -64,7 +66,7 @@ STATES: dict[str, State] = {
 BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기"}
 # 누르기 전 확인 문구 (Slack 진행 글은 n8n 이 같은 문구를 쓴다. KubeScope 수정안 화면은 이것을 받는다)
 BUTTON_CONFIRM = {"act_fix_pr": "이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.",
-                  "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
+                  "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
                   "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다."}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
 BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
