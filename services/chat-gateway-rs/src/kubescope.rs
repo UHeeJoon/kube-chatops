@@ -28,7 +28,7 @@ static MENTION: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"<[@#!][^>]*>"));
 static UNKNOWN_EMOJI: LazyLock<Option<Regex>> = LazyLock::new(|| re(r":[a-z0-9_+-]+:"));
 static BLANK_LINES: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"\n{3,}"));
 static KEY: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^ks-([0-9]{1,18})-[0-9a-f]{12}$"));
-static ACTION: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^(act|sec|mlops|policy)_[a-z_]{1,40}$"));
+static ACTION: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"^(act|sec|mlops|policy|fix)_[a-z_]{1,40}$"));
 static KS_MENTION: LazyLock<Option<Regex>> = LazyLock::new(|| re(r"<@kubescope:([0-9a-f-]{36})>"));
 
 fn matches(r: &Option<Regex>, s: &str) -> bool {
@@ -303,7 +303,7 @@ fn txt(x: Option<&Value>) -> String {
     }
 }
 
-/// Slack 카드의 버튼(actions 블록)을 KubeScope 버튼으로. 조치·보안·학습·정책 제안 버튼만, 확인 창 문구까지.
+/// Slack 카드의 버튼(actions 블록)을 KubeScope 버튼으로. 조치·보안·학습·정책 제안·수정안 버튼만, 확인 창 문구까지.
 /// 주소로 가는 버튼(url, 예: MLflow)은 n8n 에 넘길 일이 없어 빼고, 값이 한도를 넘는 버튼도 뺀다 (잘린 값은 거절된다).
 pub fn actions(blocks: Option<&[Value]>) -> Vec<Value> {
     let mut out = Vec::new();
@@ -386,6 +386,15 @@ pub fn update(key: &str, text: &str, blocks: Option<&[Value]>, origin: Value) ->
            "actions": actions(blocks), "origin": origin})
 }
 
+/// Slack 스레드에 단 글(상세 조사, 수정안 진행, 바뀌는 줄)을 KubeScope 의 같은 카드 아래 답글로. parent 는 스레드의 첫 글(ts).
+/// KubeScope 는 그 key 의 챗봇 글이 있는 채널에만 넣고, 없으면 버린다. 답글의 버튼도 같이 넘겨 KubeScope 에서 누를 수 있게 한다.
+pub fn reply(parent: &str, key: &str, text: &str, blocks: Option<&[Value]>, origin: Value) -> Value {
+    let (body, links) = plain(&body_text(text, blocks));
+    let first = py::take(body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), 300);
+    json!({"kind": "bot", "title": if first.is_empty() { "답글".to_string() } else { first }, "key": key, "parent": parent,
+           "text": py::take(&body, 4000), "links": links, "actions": actions(blocks), "origin": origin})
+}
+
 /// n8n 이 승인한 사람을 <@user_id> 로 쓴다. KubeScope 사용자는 Slack 사용자가 아니므로 이름으로 바꾼다.
 pub fn names(text: &str, known: &HashMap<String, String>) -> String {
     match KS_MENTION.as_ref() {
@@ -422,6 +431,25 @@ mod tests {
         assert_eq!(strip_bold("*a**b*"), "*a**b*");
         assert_eq!(strip_bold("(*a*)"), "(a)");
         assert_eq!(strip_bold("*g\nh*"), "*g\nh*");
+    }
+
+    #[test]
+    fn reply_keeps_parent_and_fix_buttons() {
+        let blocks = vec![
+            json!({"type": "section", "text": {"type": "mrkdwn", "text": "*수정안* · PR 을 올릴 수 있음"}}),
+            json!({"type": "actions", "elements": [
+                {"type": "button", "action_id": "act_fix_pr", "value": "f3a9c1aa00bb", "text": {"type": "plain_text", "text": "PR 올리기"}},
+                {"type": "button", "action_id": "fix_make", "value": "812", "text": {"type": "plain_text", "text": "수정안 만들기"}},
+                {"type": "button", "action_id": "other_x", "value": "1", "text": {"type": "plain_text", "text": "모름"}}]}),
+        ];
+        let out = reply("171.2", "171.5", "수정안", Some(&blocks), origin("C1", "171.5", "171.2", "수정안", Some(&blocks)));
+        assert_eq!(out["parent"], "171.2");
+        assert_eq!(out["key"], "171.5");
+        assert_eq!(out["kind"], "bot");
+        assert_eq!(out["title"], "수정안 · PR 을 올릴 수 있음");
+        let ids: Vec<&str> = out["actions"].as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
+        assert_eq!(ids, ["act_fix_pr", "fix_make"]);
+        assert_eq!(out["origin"]["thread"], "171.2");
     }
 
     #[test]

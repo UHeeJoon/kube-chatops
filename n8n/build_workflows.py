@@ -1945,7 +1945,7 @@ quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
 
 # ---------------- WF-07 fix (수정안 루프) ----------------
 # 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기](act_fix_*, 값 = 수정안 id).
-#    operator 만, Slack 에서만. 만들기는 스레드에 진행 글을 먼저 올리고 그 글을 수정안의 자리(place)로 agent 에 넘긴다.
+#    operator 만. Slack 과 KubeScope 채널(channel.act 를 KubeScope 가 확인, 원래 Slack 글·스레드를 함께 받음)에서. 만들기는 스레드에 진행 글을 먼저 올리고 그 글을 수정안의 자리(place)로 agent 에 넘긴다.
 # 2) agent 의 진행 이벤트(webhook fix-event): 자리의 진행 글을 그 상태로 고친다. 준비됨이면 줄 단위 diff 를 스레드에 단다.
 #    같은 이벤트를 두 번 받아도 같은 글이 된다 (diff 댓글만 한 번 더 달릴 수 있다).
 W = WF["fix"]
@@ -1953,7 +1953,7 @@ FIX_REQ = """
 const ev = $json;
 const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
 let op = id === 'fix_make' ? 'make' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';
-if (ev.platform !== 'slack') { op = 'deny'; note = '수정안은 Slack 에서만 만들고 고를 수 있습니다.'; }
+if (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }
 else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
 else if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }
