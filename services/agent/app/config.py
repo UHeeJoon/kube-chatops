@@ -24,10 +24,10 @@ class Settings(BaseSettings):
     light_model: str = "claude-sonnet-5-5"
     light_effort: str = "low"
     light_alerts: str = "DemoHighLatency,DemoHighErrorRate,DemoSinglePodAnomaly"
-    # 시스템 프롬프트 + 도구 정의(약 8.8천 토큰)의 캐시 유효 시간. "1h" 는 쓰기가 2배(5분은 1.25배)지만 한 시간 동안 읽기(0.05배)로 쓴다.
-    # 알림과 질문은 대개 5분~1시간 간격으로 온다 (11-27 기록: 캐시 없이 시작한 34회 중 22회가 그 구간) → 조사마다 다시 쓰던 $0.044 가 $0.002 가 된다.
-    # 한 시간 넘게 조용하다 오는 요청은 $0.026 더 든다. 되돌리려면 SYSTEM_CACHE_TTL=5m.
-    system_cache_ttl: str = "1h"
+    # 시스템 프롬프트 + 도구 정의(약 2.2만 토큰)의 캐시 유효 시간. auto | 1h | 5m.
+    # "1h" 는 쓰기가 2배(5분은 1.25배)라 한 시간 안에 다시 읽힐 때만 이득이다. auto 는 같은 앞부분을 한 시간 안에 보낸 적이
+    # 있으면 1h, 아니면 5m 으로 쓴다: 몰려 오는 알림은 1시간 캐시를 나눠 읽고, 몇 시간 만에 오는 조사는 덜 낸다.
+    system_cache_ttl: str = "auto"
     route_effort: str = "low"
 
     # 조사 한 번의 상한 (호출 수, 시간, 비용)
