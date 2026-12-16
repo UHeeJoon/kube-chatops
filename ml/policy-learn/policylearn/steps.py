@@ -189,6 +189,8 @@ def run(days: float, history_days: int, dry_run: bool = False) -> dict[str, Any]
         print(f"[제안] {p['id']} {p['template']} {p['values']} · {p['summary']}")
     for q in quarantines:
         print(f"[격리] {q.time[:19]}Z {q.namespace}/{q.pod} · {q.kind}")
+    for b in result["baselines"]:
+        print(f"[평소 목록] {b['workload']} {'준비됨' if b['ready'] else '아직'} · {b['reason']}")
     for s in result["not_proposed"]:
         print(f"[제안 안 함] {s['template']} {s['values']} · {s['reason']}")
     send(result | {"type": "policy_proposals", "status": "Succeeded"})

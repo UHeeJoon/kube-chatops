@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from . import risk
+from . import baseline, risk
 from .events import Event, Quarantine, basename
 from .judge import entry_of
 
@@ -183,6 +183,15 @@ def analyze(events: list[Event], *, quarantines: Iterable[Quarantine] = (), deci
             usual[key][basename(e.binary)].add(e.day)
     all_days = sorted({e.day for e in events})
     enforce_workloads = {k for k, g in guard.items() if g == "enforce"}
+    at_now = now or datetime.now(timezone.utc)
+    # 평소 실행 목록이 허용 목록의 근거가 될 만큼 모였나 (보호 라벨 워크로드, 시험 앱 제외). 실행 허용 목록 제안이 이것을 쓴다
+    labeled = {k for k, g in guard.items() if g and purpose.get(k) != "security-test"}
+    baselines = baseline.readiness(events, attack=attack, workloads=labeled, now=at_now)
+    changed = baseline.image_changes(events)
+
+    def just_deployed(key: tuple[str, str]) -> datetime | None:
+        at = changed.get(key)
+        return at if at is not None and at_now - at < timedelta(days=baseline.SETTLE_DAYS) else None
 
     proposals: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -213,6 +222,9 @@ def analyze(events: list[Event], *, quarantines: Iterable[Quarantine] = (), deci
         normal = [e for e in audit_hits.get(key, []) if not attack(e)]
         if seen < min_days:
             skipped.append({"template": "label-enforce", "values": [name], "reason": f"자료 부족: {seen}일 봄 (최소 {min_days}일)"})
+        elif (at := just_deployed(key)) is not None:
+            skipped.append({"template": "label-enforce", "values": [name],
+                            "reason": f"배포 직후: 이미지가 {at:%m-%d %H:%M} 에 바뀌었다. 새 버전이 도구를 쓰는지 {baseline.SETTLE_DAYS}일 본다"})
         elif normal:
             tools = sorted({basename(e.target) for e in normal})
             skipped.append({"template": "label-enforce", "values": [name], "reason": f"평소에 쓰는 도구가 있다: {', '.join(tools)} ({len(normal)}번). 올리면 그 실행이 죽는다",
@@ -307,8 +319,10 @@ def analyze(events: list[Event], *, quarantines: Iterable[Quarantine] = (), deci
         "stats": {"events": len(events), "exec": sum(e.kind == "exec" for e in events), "blocked": sessions.block_count, "sessions": sessions.count,
                   "quarantined_pods": len(sessions.cases),
                   "human_quarantines": sum(q.kind == "human" for q in sessions.cases), "days": len(all_days), "workloads": len(days),
-                  "enforce": len(enforce_workloads), "audit": sum(g == "audit" for g in guard.values())},
+                  "enforce": len(enforce_workloads), "audit": sum(g == "audit" for g in guard.values()),
+                  "baseline_ready": sum(b["ready"] for b in baselines.values()), "baseline_workloads": len(baselines)},
         "proposals": proposals,
         "not_proposed": skipped,
         "watch": watch[:10],
+        "baselines": list(baselines.values()),
     }
