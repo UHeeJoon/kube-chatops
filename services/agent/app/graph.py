@@ -12,8 +12,11 @@
 비용 (프롬프트 캐시) 규칙. 캐시는 앞부분이 1바이트라도 같아야 맞는다.
 - 모든 조사·답 호출은 같은 모델, 같은 도구 목록(이름순 + submit_report), 같은 시스템 프롬프트, 같은 effort 로 부른다.
   보고서를 따로 부르면서 tool_choice, effort, 출력 형식을 바꾸면 대화 캐시가 통째로 깨져 다시 쓰게 된다 (측정: 조사 비용의 44%).
-- 시스템 프롬프트 끝에 캐시 지점을 고정해서 서로 다른 질문끼리도 도구 + 시스템(약 8.8천 토큰)을 공유한다. 이 구간은 1시간 캐시다
-  (SYSTEM_CACHE_TTL. 알림과 질문이 5분~1시간 간격으로 오는 일이 많아, 5분 캐시로는 조사마다 다시 썼다).
+- 시스템 프롬프트 끝에 캐시 지점을 고정해서 서로 다른 질문끼리도 도구 + 시스템(약 2.2만 토큰)을 공유한다.
+  이 구간의 유효 시간은 요청 간격으로 고른다 (system_blocks): 한 시간 안에 같은 앞부분을 보낸 적이 있으면 1시간(쓰기 2배),
+  아니면 5분(쓰기 1.25배). 몇 시간씩 조용하다 오는 조사는 1시간 캐시를 아무도 읽지 않아 쓰기 값만 더 냈다 (12-16 측정:
+  하루 조사 8건이 모두 첫 호출에서 2.26만 토큰을 1시간 캐시에 써 적중률 80% → 59%, Opus 조사 1건 $0.29~0.32 중 $0.18).
+  읽기는 TTL 과 상관없이 맞는다: 5분으로 쓴 것을 1시간 지점으로 읽어도 적중한다.
   대화 끝부분은 요청 최상위 cache_control(자동)이 따라간다.
 - 바뀌는 값(시각, 모드, 질문, 알림)은 user 메시지에만 넣는다.
 
@@ -67,31 +70,47 @@ client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key.get_secret_
 FALLBACK = {"betas": ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"], "fallbacks": "default",
             "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
 
-# 시스템 프롬프트 끝에 캐시 지점 고정 (도구 + 시스템을 모든 요청이 공유)
-# 도구 정의와 시스템 프롬프트는 요청마다 같다 → 여기까지를 길게(기본 1시간) 캐시한다. 대화 쪽 자동 캐시(5분)보다 앞에 있어야 한다.
-SYSTEM_CACHE = {"type": "ephemeral", "ttl": "1h"} if settings.system_cache_ttl == "1h" else {"type": "ephemeral"}
+# 시스템 프롬프트 끝에 캐시 지점 고정 (도구 + 시스템을 모든 요청이 공유). 대화 쪽 자동 캐시(5분)보다 앞에 있다.
 # 수정안 루프를 켜면 인계서 도구(submit_handoff, strict 아님)를 더한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
 # API 가 받는지는 뜰 때 enable_handoff() 가 작은 호출로 확인한 뒤에만 바꾼다 (12-13: 켜자마자 모든 조사가 400 이던 일).
-SYSTEM_BLOCKS = [{"type": "text", "text": INVESTIGATE_SYSTEM, "cache_control": SYSTEM_CACHE}]
+SYSTEM_TEXT = INVESTIGATE_SYSTEM
 REPORT = REPORT_TOOL["name"]
 HANDOFF = _handoff.HANDOFF_TOOL["name"]
 EXTRA_TOOLS: list[dict[str, Any]] = []
-BASE_SYSTEM_BLOCKS = SYSTEM_BLOCKS
+WARM_SECONDS = 3600
+# 앞부분(모델, 도구 이름, 시스템)마다 이 프로세스가 마지막으로 보낸 때. 도구 목록은 묻는 사람의 범위에 따라 달라 앞부분도 다르다
+_warm: dict[tuple[str, str], float] = {}
+
+
+def system_blocks(model: str, tools: list[dict[str, Any]], now: float | None = None) -> list[dict[str, Any]]:
+    """시스템 블록과 그 캐시 지점. SYSTEM_CACHE_TTL 이 auto 면 같은 앞부분을 한 시간 안에 보낸 적이 있을 때만 1시간 캐시."""
+    ttl = settings.system_cache_ttl
+    now = time.monotonic() if now is None else now
+    key = (model, ",".join(t["name"] for t in tools) + "|" + str(hash(SYSTEM_TEXT)))
+    if ttl == "auto":
+        last = _warm.get(key)
+        ttl = "1h" if last is not None and now - last < WARM_SECONDS else "5m"
+    if len(_warm) > 200:
+        _warm.clear()
+    _warm[key] = now
+    cache = {"type": "ephemeral", "ttl": "1h"} if ttl == "1h" else {"type": "ephemeral"}
+    return [{"type": "text", "text": SYSTEM_TEXT, "cache_control": cache}]
 
 
 async def enable_handoff() -> str | None:
     """인계서 도구와 시스템 프롬프트의 인계서 안내를 더해 API 에 한 번 보내 본다 (조사 모델, effort low, 짧은 답).
     받으면 바꾸고 None, 거절하면 지금 도구 그대로 두고 그 이유."""
-    global EXTRA_TOOLS, SYSTEM_BLOCKS
+    global EXTRA_TOOLS, SYSTEM_TEXT
     tool = _handoff.HANDOFF_TOOL
-    blocks = [{"type": "text", "text": INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT, "cache_control": SYSTEM_CACHE}]
+    text = INVESTIGATE_SYSTEM + "\n## 수정 인계서\n" + _handoff.PROMPT
+    blocks = [{"type": "text", "text": text}]  # 시험 호출이라 캐시하지 않는다
     try:
         await client.beta.messages.create(model=settings.model, max_tokens=64, system=blocks, tools=[REPORT_TOOL, tool],
                                           messages=[{"role": "user", "content": "연결 확인입니다. 도구를 부르지 말고 '확인' 이라고만 답하세요."}],
                                           output_config={"effort": "low"}, **FALLBACK)
     except anthropic.BadRequestError as e:
         return f"API 가 인계서 도구를 거절함: {e.message[:300]}"
-    EXTRA_TOOLS, SYSTEM_BLOCKS = [tool], blocks
+    EXTRA_TOOLS, SYSTEM_TEXT = [tool], text
     return None
 
 
@@ -122,7 +141,7 @@ class Ctx:
     usage: Usage
 
 
-async def _llm(ctx: Ctx, endpoint: str, *, model: str, effort: str, system: Any, messages: list, **kw: Any):
+async def _llm(ctx: Ctx, endpoint: str, *, model: str, effort: str, system: Any, messages: list, auto_cache: bool = True, **kw: Any):
     with tracer.start_as_current_span(f"llm {endpoint}", attributes={"llm.model": model, "llm.effort": effort}):
         try:
             resp = await client.beta.messages.create(
@@ -131,7 +150,7 @@ async def _llm(ctx: Ctx, endpoint: str, *, model: str, effort: str, system: Any,
                 system=system,
                 messages=messages,
                 output_config={"effort": effort, **kw.pop("output_config", {})},
-                cache_control={"type": "ephemeral"},  # 대화 끝부분 자동 캐시 (시스템 끝 지점과 함께 2개)
+                **({"cache_control": {"type": "ephemeral"}} if auto_cache else {}),  # 대화 끝부분 자동 캐시 (시스템 끝 지점과 함께 2개)
                 **({} if "haiku" in model else FALLBACK),
                 **kw,
             )
@@ -219,20 +238,22 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
 
 
 async def investigate(state: State, runtime: Runtime[Ctx]) -> dict:
-    global EXTRA_TOOLS, SYSTEM_BLOCKS
+    global EXTRA_TOOLS, SYSTEM_TEXT
     ctx = runtime.context
     call = dict(endpoint="answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model,
                 effort=state.get("effort") or settings.investigate_effort, messages=state["messages"])
+    tools = ctx.toolbox.tools + [REPORT_TOOL] + EXTRA_TOOLS
     try:
-        resp = await _llm(ctx, call.pop("endpoint"), system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL] + EXTRA_TOOLS, **call)
+        resp = await _llm(ctx, call.pop("endpoint"), system=system_blocks(call["model"], tools), tools=tools, **call)
     except anthropic.BadRequestError:
         if not EXTRA_TOOLS:
             raise
         # 뜰 때 시험은 통과해도 MCP 도구와 함께 보내면 거절될 수 있다 (12-13). 이 프로세스에서는 인계서를 끄고 원래 도구로 다시 보낸다.
         log.error("인계서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
-        EXTRA_TOOLS, SYSTEM_BLOCKS = [], BASE_SYSTEM_BLOCKS
+        EXTRA_TOOLS, SYSTEM_TEXT = [], INVESTIGATE_SYSTEM
         endpoint = "answer" if _is_answer(state) else "investigate"
-        resp = await _llm(ctx, endpoint, system=SYSTEM_BLOCKS, tools=ctx.toolbox.tools + [REPORT_TOOL], **call)
+        tools = ctx.toolbox.tools + [REPORT_TOOL]
+        resp = await _llm(ctx, endpoint, system=system_blocks(call["model"], tools), tools=tools, **call)
     update: dict[str, Any] = {
         "messages": [{"role": "assistant", "content": _content(resp)}],
         "llm_calls": state.get("llm_calls", 0) + 1,
@@ -350,8 +371,10 @@ def build(checkpointer) -> Any:
 async def route(text: str, ledger: Ledger, usage: Usage, thread: str | None = None) -> dict[str, Any]:
     """Slack 메시지 의도 분류. 상태가 필요 없어 그래프 없이 한 번 호출한다."""
     ctx = Ctx(toolbox=None, ledger=ledger, usage=usage)  # type: ignore[arg-type]
+    # 분류 프롬프트(약 1.4천 토큰)만 캐시한다. 바뀌는 메시지까지 자동 캐시하면 매번 쓰기만 하고 읽지 못했다 (12-16 로그: 읽기 0)
     resp = await _llm(
-        ctx, "route", model=settings.route_model, effort=settings.route_effort, system=ROUTE_SYSTEM,
+        ctx, "route", model=settings.route_model, effort=settings.route_effort, auto_cache=False,
+        system=[{"type": "text", "text": ROUTE_SYSTEM, "cache_control": {"type": "ephemeral"}}],
         messages=[{"role": "user", "content": (f"<thread>\n{thread}\n</thread>\n" if thread else "") + f"<message>\n{text[:4000]}\n</message>"}],
         output_config={"format": {"type": "json_schema", "schema": ROUTE_SCHEMA}},
     )
