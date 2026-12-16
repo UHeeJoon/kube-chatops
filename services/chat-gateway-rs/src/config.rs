@@ -23,6 +23,8 @@ pub struct Config {
     /// Slack 계정 ↔ KubeScope 사용자 연결 링크, 질문마다 묻는 사람의 위임 (채널에 묶이지 않은 받는 토큰으로)
     pub kubescope_chat_links_url: String,
     pub kubescope_delegations_url: String,
+    /// 수정안을 KubeScope 수정안 화면으로 (n8n WF-07 이 진행 이벤트마다 /kubescope/fixes 로 보낸다)
+    pub kubescope_fixes_url: String,
     /// 저장소 연결: 비밀 없는 JSON 파일 + GitHub App. 파일이 없으면 저장소 기능은 꺼진다.
     pub repo_connections_file: String,
     pub github_app_id: String,
@@ -83,6 +85,7 @@ impl Config {
             kubescope_questions_url: or("KUBESCOPE_QUESTIONS_URL", "http://backend.kubescope.svc:8080/hooks/questions"),
             kubescope_chat_links_url: or("KUBESCOPE_CHAT_LINKS_URL", "http://backend.kubescope.svc:8080/hooks/chat-links"),
             kubescope_delegations_url: or("KUBESCOPE_DELEGATIONS_URL", "http://backend.kubescope.svc:8080/hooks/delegations"),
+            kubescope_fixes_url: or("KUBESCOPE_FIXES_URL", "http://backend.kubescope.svc:8080/hooks/fixes"),
             repo_connections_file: or("REPO_CONNECTIONS_FILE", "/config/repos.json"),
             github_app_id: or("GITHUB_APP_ID", ""),
             github_app_private_key: or("GITHUB_APP_PRIVATE_KEY", ""),

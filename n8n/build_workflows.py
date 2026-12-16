@@ -1947,6 +1947,7 @@ quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
 # 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기](act_fix_*, 값 = 수정안 id).
 #    operator 만. Slack 과 KubeScope 채널(channel.act 를 KubeScope 가 확인, 원래 Slack 글·스레드를 함께 받음)에서. 만들기는 스레드에 진행 글을 먼저 올리고 그 글을 수정안의 자리(place)로 agent 에 넘긴다.
 # 2) agent 의 진행 이벤트(webhook fix-event): 자리의 진행 글을 그 상태로 고친다. 준비됨이면 줄 단위 diff 를 스레드에 단다.
+#    수정안 한 줄(e.kubescope: 상태·바뀌는 줄·기록·만든 사람)은 gateway 를 거쳐 KubeScope 수정안 화면으로 보낸다 (KubeScope 를 안 쓰면 gateway 가 버림).
 #    같은 이벤트를 두 번 받아도 같은 글이 된다 (diff 댓글만 한 번 더 달릴 수 있다).
 W = WF["fix"]
 FIX_REQ = """
@@ -2020,7 +2021,7 @@ if (e.state === 'ready' && cut && place.channel) {
   const body = fenced(ls.slice(0, 60)) + (ls.length > 60 ? `\\n… (${ls.length - 60}줄 더, 브랜치 ${d.branch} 에서)` : '');
   diff = { channel: place.channel, thread_ts: place.thread_ts ?? place.ts, text: `*${clip(d.path, 120)}* 바뀌는 줄\\n${FENCE}\\n${body}\\n${FENCE}` };
 }
-return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: head.replace(/[*:`]/g, ''), blocks, diff,
+return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: head.replace(/[*:`]/g, ''), blocks, diff, kubescope: e.kubescope ?? null,
   audit: { flow: 'wf-07-fix', result: `event:${e.state}`, fix_run: e.fix_run, incident_id: e.incident_id ?? null } } }];
 """
 FIX_START_RESULT = """
@@ -2073,12 +2074,14 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     code(W, "진행 글 그리기", (1760, 650), FIX_RENDER),
     http(W, "진행 글 고치기", (1980, 650), "POST", f"{GATEWAY}/slack/update",
          "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text, blocks: $json.blocks }) }}", "gateway"),
-    if_true(W, "diff 있음?", (2200, 650), "={{ !!$('진행 글 그리기').item.json.diff }}"),
-    http(W, "diff 올리기", (2420, 600), "POST", f"{GATEWAY}/slack/post",
+    http(W, "KubeScope 수정안", (2200, 650), "POST", f"{GATEWAY}/kubescope/fixes",
+         "={{ JSON.stringify($('진행 글 그리기').item.json.kubescope ?? null) }}", "gateway"),
+    if_true(W, "diff 있음?", (2420, 650), "={{ !!$('진행 글 그리기').item.json.diff }}"),
+    http(W, "diff 올리기", (2640, 600), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify($('진행 글 그리기').item.json.diff) }}", "gateway"),
     # 진행 이벤트는 흐름이 끝난 뒤 답한다(lastNode). diff 가 없으면 마지막 노드(IF 거짓)가 항목을 내지 않아
     # n8n 이 "No item to return" 500 을 주던 것 (12-14 운영 시험) → 거짓 쪽도 항목을 내는 끝 노드로 보낸다.
-    node(W, "diff 없음", "n8n-nodes-base.noOp", 1, (2420, 700), {}),
+    node(W, "diff 없음", "n8n-nodes-base.noOp", 1, (2640, 700), {}),
     code(W, "감사 기록", (2420, 300), FIX_AUDIT),
     call_audit(W, "감사 (WF-99)", (2640, 300)),
 ], links(
@@ -2089,7 +2092,7 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     ("고르기?", "버튼 전달", 0), ("고르기?", "거절 답장", 1),
     ("버튼 전달", "고르기 결과"), ("고르기 결과", "고름?"),
     ("고름?", "진행 글 그리기", 0), ("고름?", "고르기 실패 답장", 1), ("고르기 실패 답장", "감사 기록"),
-    ("진행 이벤트", "진행 글 그리기"), ("진행 글 그리기", "진행 글 고치기"), ("진행 글 고치기", "diff 있음?"),
+    ("진행 이벤트", "진행 글 그리기"), ("진행 글 그리기", "진행 글 고치기"), ("진행 글 고치기", "KubeScope 수정안"), ("KubeScope 수정안", "diff 있음?"),
     ("diff 있음?", "diff 올리기", 0), ("diff 있음?", "diff 없음", 1), ("진행 글 그리기", "감사 기록"),
     ("감사 기록", "감사 (WF-99)"),
 ))

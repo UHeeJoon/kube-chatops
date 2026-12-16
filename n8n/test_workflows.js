@@ -676,6 +676,13 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(!f.diff && /렌더 결과가 그대로/.test(flat(f)) && !f.blocks.some(b => b.type === 'actions'), '실패: 이유, 버튼 없음');
   const bad = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, buttons: [{ action_id: 'sec_delete_pod', text: 'x', value: 'demo/p' }] } })[0].json;
   assert(!bad.blocks.some(b => b.type === 'actions'), '수정안 버튼이 아닌 것은 그리지 않음');
+  // KubeScope 수정안 화면: agent 가 만든 한 줄을 그대로 넘기고, 없으면 null (gateway 가 보내지 않음)
+  const ks = { id: '0123456789ab', state: 'ready', kind: 'config', place: '2.2' };
+  assert(JSON.stringify(run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, kubescope: ks } })[0].json.kubescope) === JSON.stringify(ks), 'KubeScope 수정안: 그대로 넘김');
+  assert(o.kubescope === null, 'KubeScope 수정안: 없으면 null');
+  const ksNode = fx.nodes.find(n => n.name === 'KubeScope 수정안');
+  assert(ksNode && /\/kubescope\/fixes$/.test(ksNode.parameters.url) && ksNode.parameters.options.response.response.neverError, 'KubeScope 수정안: gateway 로, 실패해도 흐름은 이어짐');
+  assert(fx.connections['진행 글 고치기'].main[0][0].node === 'KubeScope 수정안' && fx.connections['KubeScope 수정안'].main[0][0].node === 'diff 있음?', 'KubeScope 수정안: 진행 글을 고친 뒤, diff 댓글 전');
 }
 
 // ── 위험 세션 격리 버튼 (sec_quarantine_pod): 카드에 붙는 조건, 누른 뒤 다시 확인, 상한, viewer, 두 번 누름 ──

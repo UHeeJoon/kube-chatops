@@ -34,6 +34,7 @@ const SLACK_BODY: usize = 256 * 1024;
 const REPO_BODY: usize = 256 * 1024;
 const ALERT_BODY: usize = 1024 * 1024;
 const AUDIT_BODY: usize = 64 * 1024;
+const FIX_BODY: usize = 256 * 1024;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -48,6 +49,7 @@ pub fn router(app: Arc<App>) -> Router {
             get(repo_call).put(repo_call).post(repo_call).delete(repo_call).layer(DefaultBodyLimit::max(REPO_BODY)),
         )
         .route("/audit", post(audit).layer(DefaultBodyLimit::max(AUDIT_BODY)))
+        .route("/kubescope/fixes", post(kubescope_fix).layer(DefaultBodyLimit::max(FIX_BODY)))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(60)))
         .layer(GlobalConcurrencyLimitLayer::new(64))
         .with_state(app)
@@ -553,6 +555,35 @@ async fn repo_call(
         log::audit(fields);
     }
     reply(status, data)
+}
+
+/// n8n WF-07 → KubeScope 수정안 화면. 본문(수정안 한 줄)을 그대로 KubeScope /hooks/fixes 에 넘긴다 (모양은 KubeScope 가 확인).
+/// KubeScope 를 쓰지 않거나(토큰 없음) 본문이 null(진행 글이 아직 없음)이면 보내지 않는다.
+/// KubeScope 가 받지 못해도 200 으로 답한다: 이 화면은 Slack 진행 글의 사본이라 n8n 흐름(진행 글, diff 댓글)을 멈추지 않는다.
+async fn kubescope_fix(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = require_token(&app, &headers, "kubescope_fixes") {
+        return r;
+    }
+    let fix = match json_body(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        Ok(Value::Null) => return axum::Json(json!({"ok": true, "sent": false})).into_response(),
+        Ok(_) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "본문은 JSON 객체여야 합니다"),
+        Err(r) => return r,
+    };
+    if !app.cfg.hook_ready() {
+        return axum::Json(json!({"ok": true, "sent": false})).into_response();
+    }
+    match app.hook_call(&app.cfg.kubescope_fixes_url, &fix).await {
+        Ok(_) => {
+            Metrics::inc(&app.metrics.mirrors, &["fix_ok"]);
+            axum::Json(json!({"ok": true, "sent": true})).into_response()
+        }
+        Err(e) => {
+            Metrics::inc(&app.metrics.mirrors, &["fix_error"]);
+            log::warn("kubescope fix failed", json!({"error": e}));
+            axum::Json(json!({"ok": false, "sent": false})).into_response()
+        }
+    }
 }
 
 async fn audit(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
