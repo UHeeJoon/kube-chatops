@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 # 실행 파일 이름 → (분류, 가중치). 가중치는 "이 워크로드에서 평소 없던 실행" 일 때의 위험 정도.
@@ -37,11 +38,20 @@ _EXEC_VALUE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,31}$")
 _PATH_VALUE = re.compile(r"^/[a-z0-9._/-]{1,62}/$")
 
 MAX_VALUES = 8  # 제안 하나의 값 수 (n8n WF-06 의 검사와 같다. 정책 선택자 하나에 들어가는 수)
+# 실행 허용 목록 (exec-allow): 값은 [네임스페이스/워크로드, 워크로드 라벨 "키=값", 실행 파일 전체 경로 1~64개]
+MAX_ALLOW_PATHS = 64
+# 값은 버튼에 다 담지 못해(Slack 2000자, KubeScope 500자) MLflow 등록 모델 태그 values.<제안 id> 에 두고, 승인할 때 n8n 이 읽는다
+ALLOW_JSON_MAX = 4500
+APP_LABELS = ("app.kubernetes.io/name", "app")
+_ALLOW_PATH = re.compile(r"^/[a-zA-Z0-9._/+-]{2,200}$")
+_WORKLOAD = re.compile(r"^[a-z0-9-]{1,63}/[a-z0-9.-]{1,253}$")
+_LABEL_VALUE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 
 TEMPLATES = {
     "label-enforce": "워크로드의 보호 라벨을 audit → enforce 로 (도구·패키지 실행 차단 시작)",
     "exec-deny": "보호 대상(enforce) 파드에서 이 실행 파일들을 종료",
     "path-delete-deny": "보호 대상(enforce) 파드에서 이 경로 아래 지우기를 거부하고 종료",
+    "exec-allow": "한 워크로드에서 평소 실행 목록 밖의 실행을 기록 (막지 않음)",
 }
 
 
@@ -63,10 +73,36 @@ def path_value_ok(path: str) -> bool:
     return bool(_PATH_VALUE.fullmatch(path)) and path not in FORBIDDEN_PATH and ".." not in path and "//" not in path
 
 
+def allow_path_ok(path: str) -> bool:
+    return bool(_ALLOW_PATH.fullmatch(path)) and ".." not in path and "//" not in path and not path.endswith("/")
+
+
+def selector_ok(sel: str) -> bool:
+    key, eq, value = sel.partition("=")
+    return bool(eq) and key in APP_LABELS and bool(_LABEL_VALUE.fullmatch(value))
+
+
+def validate_allow(values: list[str]) -> str | None:
+    """exec-allow 값: [네임스페이스/워크로드, 워크로드 라벨, 경로…]. 경로는 겹치지 않고 정렬돼 있어야 한다 (같은 목록이면 같은 제안 id)."""
+    if len(values) < 3 or len(values) > MAX_ALLOW_PATHS + 2 or not all(isinstance(v, str) for v in values):
+        return f"값은 워크로드, 라벨, 경로 1~{MAX_ALLOW_PATHS}개여야 한다"
+    workload, sel, paths = values[0], values[1], values[2:]
+    bad = ([workload] if not _WORKLOAD.fullmatch(workload) else []) + ([sel] if not selector_ok(sel) else []) + [p for p in paths if not allow_path_ok(p)]
+    if bad:
+        return f"받을 수 없는 값: {', '.join(bad[:5])}"
+    if paths != sorted(set(paths)):
+        return "경로는 겹치지 않고 정렬돼 있어야 한다"
+    if len(json.dumps(values, separators=(",", ":"))) > ALLOW_JSON_MAX:
+        return f"값이 너무 길다 (MLflow 태그 하나에 담는 {ALLOW_JSON_MAX}자 넘음)"
+    return None
+
+
 def validate(template: str, values: list[str]) -> str | None:
     """틀과 값이 받아들일 수 있는 모양이 아니면 그 이유."""
     if template not in TEMPLATES:
         return f"모르는 틀: {template}"
+    if template == "exec-allow":
+        return validate_allow(values)
     if not values or len(values) > MAX_VALUES or len(set(values)) != len(values):
         return f"값은 1~{MAX_VALUES}개, 겹치지 않아야 한다"
     if template == "exec-deny":

@@ -1229,6 +1229,8 @@ mlops = workflow(W, "WF-04 mlops (재학습과 승격)", [
 #       (기록은 공격자가 쓴 글이다). 브랜치 policy/<id> → 파일 고치기 → PR. 머지는 사람이 한다.
 #   exec-deny, path-delete-deny → 저장소 연결 policy 의 파일, 제안마다 하나 (@file:<제안 id>, 클러스터 TracingPolicy, 라벨 enforce 대상)
 #   label-enforce               → 저장소 연결 workloads 의 <네임스페이스>/<워크로드>/deployment.yaml 라벨 한 줄 (audit → enforce)
+#   exec-allow                  → 저장소 연결 policy 의 파일 (네임스페이스 TracingPolicyNamespaced, 그 워크로드만, 평소 목록 밖 실행을 기록만).
+#                                 경로 목록은 버튼에 다 담지 못해 학습이 MLflow 태그 values.<제안 id> 에 두고, 승인할 때 읽어 다시 검사한다.
 # GitHub 호출은 chat-gateway 가 한다. 어느 저장소·파일·브랜치인지와 PR 만 되는지는 연결 목록이 정한다 (여기서는 연결 이름만 안다).
 # 결정은 MLflow 등록 모델 tetragon-policy 의 태그 decision.<id> = <ignored|pr:번호>|<틀>|<값,값> 에 남긴다. 학습이 읽어 다시 제안하지 않는다.
 W = WF["policy"]
@@ -1241,9 +1243,27 @@ const GUARD = 'kube-chatops.io/runtime-guard';
 const FORBIDDEN_EXEC = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'busybox', 'python', 'python3', 'java', 'node', 'php', 'ruby', 'perl', 'go',
   'uvicorn', 'gunicorn', 'nginx', 'apache2', 'httpd', 'caddy', 'sleep', 'env', 'timeout', 'tini', 'dumb-init', 'pause']);
 const FORBIDDEN_PATH = new Set(['/', '/tmp/', '/proc/', '/dev/', '/sys/', '/run/', '/var/', '/var/tmp/', '/home/']);
-const TEMPLATE_KO = { 'label-enforce': '라벨 audit → enforce', 'exec-deny': '실행 차단', 'path-delete-deny': '지우기 차단' };
+const TEMPLATE_KO = { 'label-enforce': '라벨 audit → enforce', 'exec-deny': '실행 차단', 'path-delete-deny': '지우기 차단', 'exec-allow': '평소 실행 목록 (기록)' };
+// exec-allow 값: [네임스페이스/워크로드, 워크로드 라벨 키=값, 실행 파일 전체 경로 1~64개 (정렬, 겹침 없음)]. risk.validate_allow 와 같다.
+const APP_LABELS = ['app.kubernetes.io/name', 'app'];
+const okWorkload = v => /^[a-z0-9-]{1,63}\/[a-z0-9.-]{1,253}$/.test(v);
+const okSelector = v => { const i = String(v).indexOf('='); return i > 0 && APP_LABELS.includes(v.slice(0, i)) && /^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/.test(v.slice(i + 1)); };
+const okAllowPath = v => /^\/[a-zA-Z0-9._\/+-]{2,200}$/.test(v) && !v.includes('..') && !v.includes('//') && !v.endsWith('/');
+// 버튼에는 앞의 둘(워크로드, 라벨)만 담는다
+function invalidHead(values) {
+  return Array.isArray(values) && values.length === 2 && okWorkload(values[0]) && okSelector(values[1]) ? null : '워크로드와 라벨 모양이 아닙니다';
+}
 function invalid(template, values) {
   if (!Object.hasOwn(TEMPLATE_KO, template)) return '모르는 틀';
+  if (template === 'exec-allow') {
+    if (!Array.isArray(values) || values.length < 3 || values.length > 66 || values.some(v => typeof v !== 'string')) return '값은 워크로드, 라벨, 경로 1~64개여야 합니다';
+    const head = invalidHead(values.slice(0, 2));
+    if (head) return head;
+    const paths = values.slice(2), bad = paths.filter(v => !okAllowPath(v));
+    if (bad.length) return `받을 수 없는 경로: ${bad.slice(0, 5).map(v => String(v).slice(0, 60)).join(', ')}`;
+    if (paths.some((v, i) => i > 0 && !(paths[i - 1] < v))) return '경로는 겹치지 않고 정렬돼 있어야 합니다';
+    return null;
+  }
   if (!Array.isArray(values) || values.length < 1 || values.length > 8 || new Set(values).size !== values.length || values.some(v => typeof v !== 'string')) return '값은 1~8개, 겹치지 않는 글이어야 합니다';
   const bad = values.filter(v => {
     if (template === 'exec-deny') return !/^[a-z0-9][a-z0-9._+-]{0,31}$/.test(v) || FORBIDDEN_EXEC.has(v) || FORBIDDEN_EXEC.has(v.replace(/[\d.]+$/, ''));
@@ -1288,19 +1308,28 @@ for (const p of (r.proposals ?? []).slice(0, 5)) {
   if (bad) { out.push({ json: { channel, thread_ts: null, text: `:white_circle: *참고* · 정책 제안 하나는 안전 검사에 걸려 카드로 만들지 않았습니다 (${clean(bad, 200)}). 할 일은 없습니다.`, audit: { flow: 'wf-06-policy', result: 'proposal:invalid' } } }); continue; }
   const sim = p.simulation ?? {};
   const ev = (p.evidence ?? []).slice(0, 4).map(e => `• ${clean(e.time, 20)} \`${clean(e.namespace, 40)}/${clean(e.pod, 60)}\` \`${clean(e.process, 110)}\`` + (e.parent ? ` ← \`${clean(e.parent, 40)}\`` : ''));
-  const what = p.template === 'exec-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 실행을 종료합니다.`
+  const allow = p.template === 'exec-allow';
+  const what = allow ? `\`${p.values[0]}\` 파드(\`${p.values[1]}\`, 보호 라벨 있음)에서 평소 실행 ${p.values.length - 2}개 밖의 실행을 *기록*합니다. 막지 않습니다. 컨테이너 시작 프로세스(PID 1)는 늘 허용합니다.`
+    : p.template === 'exec-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 실행을 종료합니다.`
     : p.template === 'path-delete-deny' ? `보호 대상(\`${GUARD}: enforce\`) 파드에서 \`${p.values.join('`, `')}\` 아래를 지우려 하면 거부하고 그 프로세스를 종료합니다.`
     : `\`${p.values[0]}\` 의 라벨을 \`audit\` → \`enforce\` 로 올립니다 (내려받기·정찰 도구와 패키지 관리자 실행이 종료됩니다).`;
   const head = `:large_blue_circle: *정책 제안 · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}*`;
   const normal = Number(sim.normal_hits ?? 0);
-  const todo = normal === 0 ? `*할 일:* 지난 ${Number(sim.days ?? 0)}일 동안 평소 실행에는 한 번도 걸리지 않았습니다. 내용이 맞으면 [차단으로 PR], 아니면 [무시]`
+  const todo = allow ? `*할 일:* 아래 평소 실행 목록이 이 워크로드가 쓰는 것이 맞는지 보고 [기록으로 PR], 아니면 [무시]. 기록만 하므로 서비스는 멈추지 않습니다`
+    : normal === 0 ? `*할 일:* 지난 ${Number(sim.days ?? 0)}일 동안 평소 실행에는 한 번도 걸리지 않았습니다. 내용이 맞으면 [차단으로 PR], 아니면 [무시]`
     : `*할 일:* 평소 실행 *${normal}건*도 같이 막힙니다. 아래 기록에서 그 실행이 필요한지 본 뒤 정하세요`;
   const blocks = [sec(head), sec(todo)];
   blocks.push(sec(`*기록에서 본 것*\n${clean(p.summary, 400)}` + (ev.length ? `\n${ev.join('\n')}` : '') + (cases(p.cases) ? `\n*사례 출처:* ${cases(p.cases)}` : '')));
-  blocks.push(sec(`*앞으로 이렇게 막자*\n${what}\n*지난 기록에 걸어 보면* (${Number(sim.days ?? 0)}일): 공격 쪽 ${Number(sim.attack_hits ?? 0)}건을 막고, 평소 실행은 *${normal}건* 막습니다`));
-  const value = JSON.stringify({ i: id, t: p.template, v: p.values });
+  if (allow) {
+    const b = p.baseline ?? {}, paths = p.values.slice(2);
+    blocks.push(sec(`*앞으로 이렇게 보자*\n${what}\n*평소 실행 목록* (학습 ${Number(b.train_days ?? 0)}일, 시험 ${Number(b.holdout_days ?? 0)}일 동안 새 것 없음)\n`
+      + paths.slice(0, 20).map(v => `\`${clean(v, 120)}\``).join(' ') + (paths.length > 20 ? ` 외 ${paths.length - 20}개 (PR 에 전부)` : '')
+      + `\n*지난 기록에 걸어 보면*: 공격 중 목록 밖 실행 ${Number(sim.attack_hits ?? 0)}건이 기록되고, 최근 ${Number(b.holdout_days ?? 0)}일의 평소 실행은 *0건* 기록됩니다`));
+  } else blocks.push(sec(`*앞으로 이렇게 막자*\n${what}\n*지난 기록에 걸어 보면* (${Number(sim.days ?? 0)}일): 공격 쪽 ${Number(sim.attack_hits ?? 0)}건을 막고, 평소 실행은 *${normal}건* 막습니다`));
+  // 버튼 값: exec-allow 는 경로 목록이 길어 워크로드와 라벨만 (경로는 승인할 때 MLflow 태그 values.<id> 에서 읽는다)
+  const value = JSON.stringify({ i: id, t: p.template, v: allow ? p.values.slice(0, 2) : p.values });
   blocks.push({ type: 'actions', elements: [
-    { type: 'button', style: 'primary', action_id: 'policy_approve', value, text: { type: 'plain_text', text: '차단으로 PR' },
+    { type: 'button', style: 'primary', action_id: 'policy_approve', value, text: { type: 'plain_text', text: allow ? '기록으로 PR' : '차단으로 PR' },
       confirm: { title: { type: 'plain_text', text: '정책 PR 올리기' }, confirm: { type: 'plain_text', text: 'PR 올리기' }, deny: { type: 'plain_text', text: '취소' },
         text: { type: 'mrkdwn', text: '저장소에 브랜치와 PR 을 만듭니다. 머지는 사람이 리뷰한 뒤에 합니다.' } } },
     { type: 'button', action_id: 'policy_ignore', value, text: { type: 'plain_text', text: '무시' },
@@ -1311,7 +1340,7 @@ for (const p of (r.proposals ?? []).slice(0, 5)) {
   blocks.push(ctx(`제안 ${id} · 승인은 operator 만, 머지는 PR 리뷰 뒤 · 학습 기록 ${Number(r.stats?.events ?? 0)}건, 공격 세션 ${Number(r.stats?.sessions ?? 0)}개 · \`${clean(r.workflow, 80)}\``));
   // KubeScope 채널에도 올린다: 버튼(차단으로 PR·무시)은 KubeScope 에서 눌러도 같은 규칙(operator, 값 다시 검사)으로 처리된다.
   // 증거가 한 네임스페이스면 그 네임스페이스 채널로, 아니면 KubeScope 의 기타 알림으로 간다.
-  const nss = [...new Set((p.evidence ?? []).map(e => clean(e.namespace, 63)).filter(n => /^[a-z0-9-]{1,63}$/.test(n)))];
+  const nss = allow ? [p.values[0].split('/')[0]] : [...new Set((p.evidence ?? []).map(e => clean(e.namespace, 63)).filter(n => /^[a-z0-9-]{1,63}$/.test(n)))];
   const kubescope = { kind: 'bot', title: `정책 제안 · ${TEMPLATE_KO[p.template]} · ${clean(p.title, 120)}`, thread: `policy-${id}`, severity: 'info',
     labels: { alertname: 'PolicyProposal', category: 'security', proposal: id, template: p.template, ...(nss.length === 1 ? { namespace: nss[0] } : {}) } };
   out.push({ json: { channel, thread_ts: null, text: head.replace(/[*:`]/g, ''), blocks, kubescope, audit: { flow: 'wf-06-policy', result: 'proposal:card', proposal: id, template: p.template } } });
@@ -1331,7 +1360,7 @@ const pid = String(v?.i ?? '');
 if (op !== 'unknown' && ev.role !== 'operator') { op = 'deny'; note = `정책 제안의 승인과 무시는 operator 만 할 수 있습니다 (<@${ev.user_id}> 는 ${ev.role}).`; }
 else if (op === 'unknown') note = '알 수 없는 버튼입니다.';
 else {
-  const bad = /^[a-f0-9]{12}$/.test(pid) ? invalid(v?.t, v?.v) : '제안 id 모양이 아닙니다';
+  const bad = !/^[a-f0-9]{12}$/.test(pid) ? '제안 id 모양이 아닙니다' : v?.t === 'exec-allow' ? invalidHead(v?.v) : invalid(v?.t, v?.v);
   if (bad) { op = 'deny'; note = `이 제안은 안전 검사에 걸려 처리하지 않습니다 (${clean(bad, 200)}).`; }
 }
 return [{ json: { ...ev, op, note, proposal: pid, template: v?.t ?? null, values: Array.isArray(v?.v) ? v.v : [] } }];
@@ -1339,7 +1368,19 @@ return [{ json: { ...ev, op, note, proposal: pid, template: v?.t ?? null, values
 
 POLICY_PLAN = POLICY_LIB + r"""
 // 승인된 제안 → 어느 저장소의 어느 파일을 어떻게 고칠지. 내용은 틀에서 만든다.
-const p = $json;
+// exec-allow 는 경로 목록을 MLflow 태그 values.<id> 에서 읽고(바로 앞 '값 읽기'), 버튼의 워크로드·라벨과 같은지, 모양이 맞는지 다시 본다.
+const p = { ...$('요청 정리').item.json };
+if (p.template === 'exec-allow') {
+  const tags = $json.statusCode === 200 ? ($json.body?.registered_model?.tags ?? []) : [];
+  const raw = tags.find(t => t?.key === `values.${p.proposal}`)?.value;
+  let got = null;
+  try { got = JSON.parse(String(raw ?? '')); } catch (e) { got = null; }
+  const vals = Array.isArray(got?.v) ? got.v : [];
+  const bad = !raw ? `학습 기록(MLflow 태그 values.${p.proposal})에서 이 제안의 경로 목록을 찾지 못했습니다 (MLflow 응답 ${$json.statusCode})`
+    : got?.t !== 'exec-allow' || vals[0] !== p.values[0] || vals[1] !== p.values[1] ? '학습 기록의 값이 버튼의 워크로드·라벨과 다릅니다' : invalid('exec-allow', vals);
+  if (bad) return [{ json: { ...p, ok: false, note: `이 제안은 처리하지 않습니다 (${clean(bad, 300)}).` } }];
+  p.values = vals;
+}
 const kst = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false });
 // 저장소(파일·커밋·PR)에는 승인한 곳만 적는다. 누가 눌렀는지(사용자 ID)는 감사 기록(WF-99 → Loki)과 승인 카드에 남는다.
 const via = String(p.user_id ?? '').startsWith('kubescope:') ? 'KubeScope' : 'Slack';
@@ -1357,6 +1398,22 @@ let plan;
 if (p.template === 'label-enforce') {
   const [ns, workload] = p.values[0].split('/');
   plan = { repo: WORKLOADS, path: `${ns}/${workload}/deployment.yaml`, mode: 'label', title: `${p.values[0]}: 런타임 보호 audit → enforce (제안 ${p.proposal})` };
+} else if (p.template === 'exec-allow') {
+  // 그 네임스페이스의 그 워크로드(워크로드 라벨 + 보호 라벨)만. 평소 목록 밖 실행을 Post(기록)만 한다. PID 1(컨테이너 시작)은 늘 허용
+  const [ns] = p.values[0].split('/');
+  const eq = p.values[1].indexOf('='), key = p.values[1].slice(0, eq), val = p.values[1].slice(eq + 1);
+  const name = `runtime-guard-learned-${p.proposal}-allow`;
+  const paths = p.values.slice(2);
+  const doc = `# 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}, ${via} 승인, ${kst}). 워크로드: ${p.values[0]}, 평소 실행 ${paths.length}개\n`
+            + `# 제안 번호는 틀과 값의 지문이다. 근거와 승인은 브랜치 policy/${p.proposal} 의 PR 본문에, 학습 기록은 ${card.mlflow}\n`
+            + `# 막지 않는다 (Post). 목록 밖 실행은 process_kprobe 로 Loki 에 남고 다음 학습과 알림이 읽는다.\n`
+            + `apiVersion: cilium.io/v1alpha1\nkind: TracingPolicyNamespaced\nmetadata:\n  name: ${name}\n  namespace: ${ns}\nspec:\n`
+            + `  podSelector:\n    matchLabels:\n      ${key}: ${val}\n    matchExpressions:\n      - { key: ${GUARD}, operator: In, values: [audit, enforce, strict] }\n`
+            + `  kprobes:\n    - call: security_bprm_creds_for_exec\n      syscall: false\n      args:\n        - { index: 0, type: linux_binprm }\n      selectors:\n`
+            + `        - matchPIDs:\n            - operator: NotIn\n              followForks: false\n              isNamespacePID: true\n              values: [1]\n`
+            + `          matchArgs:\n            - index: 0\n              operator: NotEqual\n              values:\n${paths.map(v => `                - ${v}\n`).join('')}`
+            + `          matchActions:\n            - action: Post\n`;
+  plan = { repo: POLICY, path: `@file:${p.proposal}`, mode: 'create', doc, name, title: `tetragon: 학습 제안 ${p.proposal} (${TEMPLATE_KO[p.template]}: ${p.values[0]}, ${paths.length}개)` };
 } else {
   const name = `runtime-guard-learned-${p.proposal}-block`;
   let kprobes;
@@ -1391,8 +1448,10 @@ plan.body = `정책 제안 학습(ml/policy-learn)이 낸 제안을 ${via} 에�
   + (card.plan ? `${card.plan}\n\n` : '')
   + `- 학습 기록 (근거 전체, proposals.json): ${card.mlflow}\n`
   + `- 머지 전에: 값이 평소 실행을 막지 않는지 한 번 더 보고, 차단 정책은 시험용 Job(라벨 enforce)으로 동작을 확인합니다.\n`
-  + (p.template === 'path-delete-deny' ? `- security_path_unlink 의 Override 는 이 커널에서 처음 쓰는 조합입니다. 머지 뒤 TetragonPolicyNotLoaded 알림을 확인합니다.\n` : '');
-return [{ json: { ...p, plan } }];
+  + (p.template === 'path-delete-deny' ? `- security_path_unlink 의 Override 는 이 커널에서 처음 쓰는 조합입니다. 머지 뒤 TetragonPolicyNotLoaded 알림을 확인합니다.\n` : '')
+  + (p.template === 'exec-allow' ? `- 기록만 합니다 (Post). linux_binprm 의 NotEqual 과 matchPIDs 는 이 클러스터에서 처음 쓰는 조합입니다. 머지 뒤 TetragonPolicyNotLoaded 알림과 이 워크로드의 기록을 확인합니다.\n`
+    + `- 평소 실행 목록 (${p.values.length - 2}개): ${p.values.slice(2).map(v => '\`' + v + '\`').join(' ')}\n` : '');
+return [{ json: { ...p, ok: true, plan } }];
 """
 
 POLICY_BRANCH = """
@@ -1433,12 +1492,12 @@ const committed = $('커밋').item.json.statusCode;
 if (![200, 201].includes(committed)) throw new Error(`GitHub 커밋 실패 ${committed}: ${JSON.stringify($('커밋').item.json.body).slice(0, 300)}`);
 if ($json.statusCode !== 201) return [{ json: { ...p, ok: false, note: `브랜치 \\`${p.plan.branch}\\` 에 커밋은 했지만 PR 을 만들지 못했습니다 (${$json.statusCode}: ${String($json.body?.message ?? '').replace(/[`<>*_~|]/g, ' ').slice(0, 200)}). 저장소에서 직접 PR 을 열어 주세요.` } }];
 const n = $json.body.number, url = $json.body.html_url;
-return [{ json: { ...p, ok: true, pr_number: n, pr_url: url, decision: `pr:${n}|${p.template}|${p.values.join(',')}`,
+return [{ json: { ...p, ok: true, pr_number: n, pr_url: url, decision: `pr:${n}|${p.template}|${p.template === 'exec-allow' ? p.values[0] : p.values.join(',')}`,
   note: `:large_green_circle: *PR 올림* · <@${p.user_id}> 승인으로 <${url}|${String($json.body.base?.repo?.name ?? 'PR').replace(/[`<>*_~|]/g, ' ')}#${n}> 을 올렸습니다.\n*할 일:* PR 을 리뷰하고 머지 (머지하면 CI → Argo CD 로 반영, 그 전에는 아무것도 바뀌지 않습니다)` } }];
 """
 POLICY_IGNORE = """
 const p = $json;
-return [{ json: { ...p, ok: true, decision: `ignored|${p.template}|${p.values.join(',')}`, note: `:white_circle: *무시함* · <@${p.user_id}> 가 제안 ${p.proposal} 을 무시했습니다. 같은 제안은 다시 내지 않습니다.` } }];
+return [{ json: { ...p, ok: true, decision: `ignored|${p.template}|${p.template === 'exec-allow' ? p.values[0] : p.values.join(',')}`, note: `:white_circle: *무시함* · <@${p.user_id}> 가 제안 ${p.proposal} 을 무시했습니다. 같은 제안은 다시 내지 않습니다.` } }];
 """
 POLICY_TAG_BODY = "={{ JSON.stringify({ name: 'tetragon-policy', key: 'decision.' + $json.proposal, value: $json.decision }) }}"
 POLICY_DONE = r"""
@@ -1473,7 +1532,9 @@ policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
     node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 400), {"inputSource": "passthrough"}),
     code(W, "요청 정리", (220, 400), POLICY_REQUEST),
     if_true(W, "승인?", (440, 400), "={{ $json.op === 'approve' }}"),
+    http(W, "값 읽기", (660, 150), "GET", f"{MLFLOW}/api/2.0/mlflow/registered-models/get?name=tetragon-policy", None, None),
     code(W, "계획", (660, 300), POLICY_PLAN),
+    if_true(W, "계획 됨?", (770, 300), "={{ $json.ok }}"),
     http(W, "main 읽기", (880, 300), "GET", "={{ '" + GITHUB_API + "/' + $json.plan.repo + '/github/git/ref/heads/@default' }}", None, "gateway"),
     code(W, "브랜치 준비", (1100, 300), POLICY_BRANCH),
     if_true(W, "저장소 읽힘?", (1320, 300), "={{ $json.ok }}"),
@@ -1500,8 +1561,8 @@ policy = workflow(W, "WF-06 policy (정책 제안 승인과 PR)", [
 ], links(
     ("정책 제안", "제안 카드"), ("제안 카드", "Slack 글 정리"),
     ("WF-01 에서 호출", "요청 정리"), ("요청 정리", "승인?"),
-    ("승인?", "계획", 0), ("승인?", "무시?", 1),
-    ("계획", "main 읽기"), ("main 읽기", "브랜치 준비"), ("브랜치 준비", "저장소 읽힘?"),
+    ("승인?", "값 읽기", 0), ("승인?", "무시?", 1),
+    ("값 읽기", "계획"), ("계획", "계획 됨?"), ("계획 됨?", "main 읽기", 0), ("계획 됨?", "못 한 것", 1), ("main 읽기", "브랜치 준비"), ("브랜치 준비", "저장소 읽힘?"),
     ("저장소 읽힘?", "브랜치 만들기", 0), ("저장소 읽힘?", "못 한 것", 1),
     ("브랜치 만들기", "파일 읽기"), ("파일 읽기", "파일 고치기"), ("파일 고치기", "고칠 수 있음?"),
     ("고칠 수 있음?", "커밋", 0), ("고칠 수 있음?", "못 한 것", 1),

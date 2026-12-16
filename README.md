@@ -105,7 +105,7 @@ Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이
 
 런타임 차단 정책(Tetragon TracingPolicy)은 이 저장소가 아니라 플랫폼 저장소에 있고, 네임스페이스가 아니라 파드 라벨 `kube-chatops.io/runtime-guard: enforce | audit` 로 대상을 고릅니다. 이 저장소가 맡는 부분은 세 가지입니다.
 
-- `ml/policy-learn`: Loki 의 Tetragon 기록(7일)과 MinIO 에 날짜별로 쌓아 둔 기록(28일)을 읽어, 정해진 틀 3개(`label-enforce`, `exec-deny`, `path-delete-deny`) 안에서만 정책을 제안합니다. 지난 기록에 걸어 평소 실행이 0건일 때만 냅니다.
+- `ml/policy-learn`: Loki 의 Tetragon 기록(7일)과 MinIO 에 날짜별로 쌓아 둔 기록(28일)을 읽어, 정해진 틀 4개 안에서만 정책을 제안합니다. 차단 틀 3개(`label-enforce`, `exec-deny`, `path-delete-deny`)는 지난 기록에 걸어 평소 실행이 0건일 때만 냅니다. `exec-allow` 는 워크로드마다 평소 실행 목록(실행 파일 전체 경로)을 만들어 그 밖의 실행을 기록만 하는 정책입니다. 마지막 7일을 시험 기간으로 떼어 두고, 그 앞 7일 이상으로 만든 목록이 시험 기간의 실행을 모두 덮을 때만 냅니다.
 - WF-06: 제안을 Slack 카드로 보여 주고, operator 가 승인하면 버튼 값을 다시 검사한 뒤 틀에서 YAML 을 만들어 PR 을 올립니다. 승인과 무시는 MLflow 등록 모델 `tetragon-policy` 의 태그에 남아 같은 제안이 다시 나오지 않습니다. 승인된 정책은 제안마다 파일 하나(`learned-<제안 id>.yaml`)가 되어, 되돌릴 때 그 파일만 지우면 됩니다.
 - `runtime-judge`(`python -m policylearn judge`): 1분마다 Tetragon 기록을 세션(밖에서 들어온 셸, 웹 서버가 띄운 셸)으로 묶어 한 일(정찰·권한 상승·역방향 셸·감싼 명령·시그널 등)로 위험도(0~1)를 매깁니다. 0.5 이상은 `RuntimeSessionAnomalous`, 0.8 이상은 `RuntimeSessionCritical` 알림이 되고, 에이전트는 판단 기록을 읽어 보안 권고 넷 가운데 하나를 고릅니다.
 
