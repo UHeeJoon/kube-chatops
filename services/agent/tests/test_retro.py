@@ -58,16 +58,16 @@ def test_prompt_has_the_facts_and_previous_attempts():
 
 def test_rework_button_only_with_a_next_handoff_and_reworks_left():
     plain = run()
-    assert progress.buttons_for(plain) == ("act_fix_revert", "act_fix_discard")
+    assert progress.buttons_for(plain) == ("act_fix_reverify", "act_fix_revert", "act_fix_discard")
     analysed = run(work={**plain["work"], "retro": build(RAW, run(), before="", after="")})
-    assert progress.buttons_for(analysed) == ("act_fix_rework", "act_fix_revert", "act_fix_discard")
+    assert progress.buttons_for(analysed) == ("act_fix_reverify", "act_fix_rework", "act_fix_revert", "act_fix_discard")
     used_up = {**analysed, "handoff": {**H, "previous": [{"id": "a"}, {"id": "b"}]}}
-    assert progress.buttons_for(used_up) == ("act_fix_revert", "act_fix_discard")
+    assert progress.buttons_for(used_up) == ("act_fix_reverify", "act_fix_revert", "act_fix_discard")
     v = progress.retro_view(analysed)
     assert v["cause_label"] == "원인 가설이 틀림" and v["recommend_label"].startswith("지금 변경을 물리고") and v["can_rework"] and v["rework_left"] == 2
     assert progress.retro_view(plain) is None
     ev = progress.event({**analysed, "place": {"channel": "C0CLECWG67R", "ts": "1.1"}})
-    assert [b["action_id"] for b in ev["buttons"]][0] == "act_fix_rework" and ev["retro"]["cause"] == "hypothesis_wrong"
+    assert [b["action_id"] for b in ev["buttons"]][:2] == ["act_fix_reverify", "act_fix_rework"] and ev["retro"]["cause"] == "hypothesis_wrong"
 
 
 def test_analysis_moves_and_overdue():

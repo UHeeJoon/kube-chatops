@@ -55,8 +55,9 @@ STATES: dict[str, State] = {
     # 나아지지 않으면 왜 그런지 분석한다 (읽기만 하므로 저절로). 분석이 실패하거나 늦어도 not_improved 로 가서 [되돌리기] 는 남는다
     "analyzing": _s("나아지지 않아 원인을 분석하는 중", "not_improved" + _END, limit=15),
     # [다시 고치기] 는 분석이 다음 안을 냈고 시도가 남았을 때만 보인다 (buttons_for)
-    "not_improved": _s("반영했지만 나아지지 않음", "reverting reworked discarded expired", limit=7 * 24 * 60,
-                       buttons=("act_fix_rework", "act_fix_revert", "act_fix_discard")),
+    # [다시 확인]: 판정 뒤 자료가 더 쌓였거나 판정이 반영 전 값을 봤을 때, 지금 자료로 다시 판정한다
+    "not_improved": _s("반영했지만 나아지지 않음", "reverting reworked discarded expired verifying", limit=7 * 24 * 60,
+                       buttons=("act_fix_reverify", "act_fix_rework", "act_fix_revert", "act_fix_discard")),
     "reverting": _s("되돌리기 PR 을 올림 · 병합을 기다리는 중", "reverted" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
     "verified": _s("반영 확인 · 나아짐"),
     "reverted": _s("되돌림"),
@@ -69,16 +70,18 @@ STATES: dict[str, State] = {
 }
 
 BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기",
-                 "act_fix_rework": "다시 고치기"}
+                 "act_fix_rework": "다시 고치기", "act_fix_reverify": "다시 확인"}
 # 누르기 전 확인 문구 (Slack 진행 글은 n8n 이 같은 문구를 쓴다. KubeScope 수정안 화면은 이것을 받는다)
 BUTTON_CONFIRM = {"act_fix_pr": "이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.",
                   "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
                   "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다.",
-                  "act_fix_rework": "원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다."}
+                  "act_fix_rework": "원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다.",
+                  "act_fix_reverify": "지금 자료로 반영 결과를 다시 봅니다. 기준을 지키면 ‘나아짐’ 으로 바뀝니다. 저장소는 바꾸지 않습니다."}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
 BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
-               "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"}), "act_fix_rework": frozenset({"not_improved"})}
-BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting", "act_fix_rework": "reworked"}
+               "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"}), "act_fix_rework": frozenset({"not_improved"}),
+               "act_fix_reverify": frozenset({"not_improved"})}
+BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting", "act_fix_rework": "reworked", "act_fix_reverify": "verifying"}
 MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
 MAX_REWORKS = 2  # 사건 하나에 다시 고치기 (처음 수정안까지 3번)
 # 새 진행 글을 먼저 올려야 하는 버튼: n8n 이 [수정안 만들기] 처럼 글을 올리고 /fixes/{id}/rework 로 보낸다 (press 로는 못 누름)

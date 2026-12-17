@@ -698,8 +698,11 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 run = await fixes.move(fix_id, "verifying", expect="rolling_out", note=line, work={**run["work"], "verify_from": time.time()})
             elif st == "verifying":
                 w, dw = run["work"], run["handoff"]["done_when"]
-                wait = float(w.get("verify_from") or 0) + aftermerge.window_minutes(dw["window"]) * 60 - time.time()
-                if wait > 0:  # 반영 뒤 창 하나가 다 찰 때까지 기다린다
+                # 반영 뒤 창 하나가 다 찰 때까지, 그리고 질의 안의 범위(rate(x[5m]) 등)만큼 더 기다린다.
+                # 범위만큼 더 기다리지 않으면 창의 첫 지점이 반영 전을 보고, 고치기 전의 재시작·오류로 "나아지지 않음" 이 된다
+                span = aftermerge.window_minutes(dw["window"]) + aftermerge.lookback_minutes(dw["query"])
+                wait = float(w.get("verify_from") or 0) + span * 60 - time.time()
+                if wait > 0:
                     raise Defer(wait + 5)
                 verdict, line = await _fix_verify(run)
                 if verdict == "none":
@@ -707,8 +710,11 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 run = await fixes.move(fix_id, "verified" if verdict == "ok" else "analyzing", expect="verifying", note=line,
                                        work={**w, "verify_result": line})
             elif st == "analyzing":
-                out, note_ = await _fix_retro(state, run)
                 w = run["work"]
+                if w.get("retro"):  # [다시 확인] 으로 다시 봤는데도 그대로: 지난 분석을 두고 LLM 을 다시 부르지 않는다
+                    run = await fixes.move(fix_id, "not_improved", expect="analyzing", note=f"다시 확인했지만 그대로: {w.get('verify_result') or ''}"[:300])
+                    continue
+                out, note_ = await _fix_retro(state, run)
                 cost = round(float(w.get("cost_usd") or 0) + float((out or {}).get("cost_usd") or 0), 4)
                 run = await fixes.move(fix_id, "not_improved", expect="analyzing", note=note_,
                                        work={**w, "cost_usd": cost, **({"retro": out} if out else {})})
@@ -972,7 +978,7 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
             if (out.get("work") or {}).get("repro_commit"):  # 코드 수정의 재현 브랜치 (검사 중에 버려도)
                 await fixwork.discard_branch(gw, out["connection"], f"{out['branch']}-repro")
     # 다시 만들기는 처음부터, PR·되돌리기 PR 은 병합을 기다리는 진행기로: 같은 수정안을 대기열에 다시 넣는다
-    if out["state"] == "queued" or (out["state"] == "pr_open" and out.get("pr_number")) or \
+    if out["state"] in ("queued", "verifying") or (out["state"] == "pr_open" and out.get("pr_number")) or \
             (out["state"] == "reverting" and (out.get("work") or {}).get("revert_pr")):
         await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}:{len(out['history'])}", priority=settings.fix_job_priority,
                                              request={"fix_run": out["id"]}, context={}, key=None, kind="fix")

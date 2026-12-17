@@ -2016,7 +2016,7 @@ W = WF["fix"]
 FIX_REQ = """
 const ev = $json;
 const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
-let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';
+let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify)$/.test(id) ? 'use' : 'unknown', note = '';
 if (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }
 else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
@@ -2078,7 +2078,8 @@ if (dl.length && showDiff) {
 if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
 const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
   act_fix_discard: '이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
-  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.', act_fix_rework: '원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다.' };
+  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.', act_fix_rework: '원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다.',
+  act_fix_reverify: '지금 자료로 반영 결과를 다시 봅니다. 기준을 지키면 ‘나아짐’ 으로 바뀝니다. 저장소는 바꾸지 않습니다.' };
 const btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({
   type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },
   ...(b.action_id === 'act_fix_pr' || b.action_id === 'act_fix_rework' ? { style: 'primary' } : {}),

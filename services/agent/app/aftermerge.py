@@ -54,6 +54,19 @@ def window_minutes(window: str) -> int:
     return max(1, min(n, MAX_WINDOW_MIN))
 
 
+_RANGE = re.compile(r"\[(\d{1,4})([smhd])(?::[^\]]*)?\]")
+_UNIT_MIN = {"s": 1 / 60, "m": 1, "h": 60, "d": 24 * 60}
+
+
+def lookback_minutes(query: str) -> int:
+    """기준 질의 안의 범위(rate(x[5m]), increase(x[10m]))가 거슬러 보는 길이 (분, 올림, 최대 MAX_WINDOW_MIN).
+    판정 창의 첫 지점도 이만큼 앞을 보므로, 반영 뒤 이만큼 더 기다려야 반영 전 값이 섞이지 않는다."""
+    worst = 0.0
+    for n, unit in _RANGE.findall(str(query or "")):
+        worst = max(worst, int(n) * _UNIT_MIN[unit])
+    return min(MAX_WINDOW_MIN, int(-(-worst // 1)))
+
+
 def verify_query(done_when: dict[str, Any]) -> str:
     """창 전체에서 기준을 지켰는지 보는 PromQL. "<"·"<=" 는 창 안의 최댓값, ">"·">=" 는 최솟값을 본다."""
     fn = "max_over_time" if done_when["op"] in ("<", "<=") else "min_over_time"
