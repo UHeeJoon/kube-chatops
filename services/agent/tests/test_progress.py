@@ -28,6 +28,13 @@ def test_every_running_state_can_stop_and_buttons_lead_somewhere_allowed():
             assert pg.can(s, pg.BUTTON_TO[action]), (s, action)
 
 
+def test_reverify_judges_again_from_not_improved_only():
+    assert pg.BUTTON_TO["act_fix_reverify"] == "verifying" and pg.BUTTON_FROM["act_fix_reverify"] == {"not_improved"}
+    assert pg.can("not_improved", "verifying") and not pg.can("verified", "verifying")
+    assert pg.buttons_for({"state": "not_improved", "work": {}, "handoff": {}})[0] == "act_fix_reverify"
+    assert len(pg.STATES["not_improved"].buttons) <= 4  # KubeScope 가 받는 수정안 버튼 수
+
+
 def test_moves_outside_the_table_are_refused():
     assert not pg.can("queued", "pr_open")  # 검사를 건너뛰고 PR 로 갈 수 없다
     assert not pg.can("verified", "queued")

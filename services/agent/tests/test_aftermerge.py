@@ -29,6 +29,15 @@ def test_verify_query_and_window():
     assert am.window_minutes("bad") == 15
 
 
+def test_lookback_counts_ranges_inside_the_query():
+    # 창의 첫 지점이 반영 전을 보지 않게, 질의 안의 범위만큼 더 기다린다
+    assert am.lookback_minutes("sum(increase(kube_pod_container_status_restarts_total[10m]))") == 10
+    assert am.lookback_minutes("rate(a[90s]) / rate(b[5m])") == 5
+    assert am.lookback_minutes("max_over_time(x[1h:1m])") == 60
+    assert am.lookback_minutes("up") == 0
+    assert am.lookback_minutes("increase(x[2d])") == am.MAX_WINDOW_MIN
+
+
 def test_judge():
     dw = {"query": "x", "op": "<", "threshold": 0.8, "window": "30m"}
     ok = json.dumps({"type": "vector", "series": [{"labels": {}, "value": 0.5}, {"labels": {}, "value": "0.7"}]})
