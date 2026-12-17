@@ -1,4 +1,4 @@
-from app.scope import AgentScope, check, promql_outside, usable
+from app.scope import AgentScope, check, note, promql_outside, usable
 
 DEMO = AgentScope(namespaces=["demo"], logs=["demo"], metrics=["demo"], limit="demo")
 NOLOGS = AgentScope(namespaces=["shop"], logs=[], metrics=[])
@@ -154,3 +154,9 @@ def test_bot_scope():
     assert not usable("k8s__get_events", bot_scope(""), bot=True)
     assert check("nope__tool", {}, s, bot=True)  # 모르는 도구는 막는다
     assert "/kube 연결" in note_bot(s) and "demo, mlops" in note_bot(s)
+
+
+def test_note_names_bound_namespaces():
+    bound = note(AgentScope(namespaces=["demo", "demo-2"], limit="demo,demo-2"))
+    assert "demo, demo-2 네임스페이스에 묶여" in bound and "넓힐지" in bound
+    assert "묶여" not in note(AgentScope(namespaces=["demo"]))
