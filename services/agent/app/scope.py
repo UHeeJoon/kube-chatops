@@ -21,7 +21,7 @@ class AgentScope(BaseModel):
     logs: list[str] = Field(default_factory=list)  # 로그(보안 이벤트 포함)를 볼 수 있는 곳
     metrics: list[str] = Field(default_factory=list)  # 지표를 볼 수 있는 곳
     cluster: bool = False
-    limit: str = ""  # 질문방이면 그 네임스페이스
+    limit: str = ""  # 질문방·네임스페이스에 묶인 채널이면 그 네임스페이스 (쉼표로 이은 여럿)
 
 
 class Delegation(BaseModel):
@@ -198,6 +198,11 @@ def note_bot(scope: AgentScope) -> str:
 
 def note(scope: AgentScope) -> str:
     """질문 앞에 붙여 모델이 범위를 알고 시작하게 한다 (강제는 check 가 한다)."""
-    where = f"질문방: {scope.limit} 네임스페이스만. " if scope.limit else ""
-    return (f"[조회 범위 — 묻는 사람의 권한. {where}리소스: {_list(scope.namespaces)} · 로그: {_list(scope.logs)} · 지표: {_list(scope.metrics)}. "
+    if scope.limit:
+        only = ", ".join(n.strip() for n in scope.limit.split(",") if n.strip())
+        return (f"[조회 범위 — 이 대화는 {only} 네임스페이스에 묶여 있다 (묻는 사람의 권한 가운데 그 안만). "
+                f"리소스: {_list(scope.namespaces)} · 로그: {_list(scope.logs)} · 지표: {_list(scope.metrics)}. "
+                "범위 밖은 조회하지 말고, 필요하면 이 대화에서는 볼 수 없다고 답한다. "
+                "KubeScope 채널에서 그 네임스페이스 이름을 넣어 다시 물으면 본인 권한으로 넓힐지 고를 수 있다고 안내한다.]")
+    return (f"[조회 범위 — 묻는 사람의 권한. 리소스: {_list(scope.namespaces)} · 로그: {_list(scope.logs)} · 지표: {_list(scope.metrics)}. "
             "범위 밖은 조회하지 말고, 필요하면 볼 권한이 없다고 답한다.]")
