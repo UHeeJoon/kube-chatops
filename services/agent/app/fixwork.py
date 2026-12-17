@@ -56,7 +56,9 @@ WRITE_SYSTEM = """너는 쿠버네티스 설정 파일 하나를 고치는 수�
 - title: PR 제목. 40자 안팎 한 줄, 앱 이름과 바뀌는 값 (예: "demo-app 메모리 한도 24Mi → 96Mi"). 접두어(fix: 등)·마침표 없이.
 - reason: 왜 이 값으로 바꾸는지 한두 문장 (한국어). 사람이 읽는 말로 쓰고, 이 검사의 규칙(허용 범위, 몇 배까지 등)은 쓰지 않는다.
 - not_fixable: 이 파일로는 원인을 고칠 수 없으면 그 이유 (edits 는 비움). 고칠 수 있으면 null.
-지난 시도의 실패 이유가 있으면 그것을 고친 새 수정안을 낸다 (원본 파일 기준)."""
+지난 시도의 실패 이유가 있으면 그것을 고친 새 수정안을 낸다 (원본 파일 기준).
+previous_attempts 가 있으면 이 사건에 이미 반영했지만 나아지지 않은 수정안들과 그 원인 분석이다. 파일에는 그 변경이 들어 있다.
+같은 가설·같은 값을 되풀이하지 않고, 분석이 undo 를 권했으면 지난 변경을 이 수정안에서 함께 물린다."""
 
 
 class EditError(ValueError):
@@ -121,6 +123,8 @@ def prompt(handoff: dict[str, Any], path: str, source_kind: str, app: str, text:
     kind = "쿠버네티스 매니페스트" if source_kind == "dir" else f"Argo CD 앱 {app} 의 Helm values"
     parts = [f"<handoff>\n{json.dumps(h, ensure_ascii=False)}\n</handoff>",
              f"<file path=\"{path}\" kind=\"{kind}\">\n{mask(text)}\n</file>"]
+    if handoff.get("previous"):
+        parts.append(f"<previous_attempts>\n{mask(json.dumps(handoff['previous'], ensure_ascii=False))[:4000]}\n</previous_attempts>")
     if feedback:
         parts.append(f"<last_attempt_failed>\n{mask(feedback)[:LOG_FEEDBACK + 1000]}\n</last_attempt_failed>")
     return "\n".join(parts)

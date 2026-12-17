@@ -2006,8 +2006,9 @@ quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
          ("격리 필요?", "격리", 0), ("격리 필요?", "결과", 1), ("격리", "결과")))
 
 # ---------------- WF-07 fix (수정안 루프) ----------------
-# 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기](act_fix_*, 값 = 수정안 id).
-#    operator 만. Slack 과 KubeScope 채널(channel.act 를 KubeScope 가 확인, 원래 Slack 글·스레드를 함께 받음)에서. 만들기는 스레드에 진행 글을 먼저 올리고 그 글을 수정안의 자리(place)로 agent 에 넘긴다.
+# 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기]·[다시 고치기](act_fix_*, 값 = 수정안 id).
+#    operator 만. Slack 과 KubeScope 채널(channel.act 를 KubeScope 가 확인, 원래 Slack 글·스레드를 함께 받음)에서. 만들기와 다시 고치기는 스레드에 진행 글을
+#    먼저 올리고 그 글을 새 수정안의 자리(place)로 agent 에 넘긴다 (다시 고치기의 옛 진행 글은 "다시 고침" 으로 끝나고 새 글이 이어 간다).
 # 2) agent 의 진행 이벤트(webhook fix-event): 자리의 진행 글을 그 상태로 고친다. 준비됨이면 줄 단위 diff 를 스레드에 단다.
 #    수정안 한 줄(e.kubescope: 상태·바뀌는 줄·기록·만든 사람)은 gateway 를 거쳐 KubeScope 수정안 화면으로 보낸다 (KubeScope 를 안 쓰면 gateway 가 버림).
 #    같은 이벤트를 두 번 받아도 같은 글이 된다 (diff 댓글만 한 번 더 달릴 수 있다).
@@ -2015,13 +2016,13 @@ W = WF["fix"]
 FIX_REQ = """
 const ev = $json;
 const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
-let op = id === 'fix_make' ? 'make' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';
+let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert)$/.test(id) ? 'use' : 'unknown', note = '';
 if (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }
 else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
 else if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }
-else if (op === 'use' && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
-return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' ? value : null } }];
+else if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
+return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? value : null } }];
 """
 FIX_RENDER = """
 // 진행 이벤트 → 진행 글 (머리 한 줄, 바꾼 내용 한 문장(머리말 없이), 바뀐 곳, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
@@ -2030,7 +2031,7 @@ const clip = (t, n) => { const x = String(t ?? '').replace(/[<>]/g, ' ').replace
 const code = t => '`' + String(t ?? '').replace(/`/g, "'").slice(0, 160) + '`';
 const ICON = { ready: ':large_blue_circle:', pr_open: ':large_blue_circle:', merged: ':large_green_circle:', verified: ':large_green_circle:',
   failed: ':red_circle:', not_target: ':white_circle:', discarded: ':white_circle:', stopped: ':white_circle:', expired: ':white_circle:',
-  file_changed: ':large_orange_circle:', not_improved: ':large_orange_circle:', reverted: ':white_circle:' };
+  file_changed: ':large_orange_circle:', not_improved: ':large_orange_circle:', reverted: ':white_circle:', reworked: ':arrows_counterclockwise:' };
 const d = e.detail ?? null;
 const head = `${ICON[e.state] ?? ':hourglass_flowing_sand:'} *수정안* · ${clip(e.label, 80)}` + (d?.path ? ` · ${code(d.path)}` : '');
 const blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];
@@ -2042,6 +2043,18 @@ const showDiff = !!d?.diff && ['checking', 'waiting_ci', 'ready', 'file_changed'
 if (!showDiff && d?.changes?.length) lines.push(d.changes.map(c => `• ${code(c)}`).join('\\n') + (d.more_changes ? `\\n• 외 ${d.more_changes}곳` : ''));
 if (d?.impact?.length) lines.push(`*영향* ${d.impact.slice(0, 3).map(x => clip(x, 120)).join(' · ')}`);
 if (e.error) lines.push(`*이유* ${clip(e.error, 400)}`);
+// 나아지지 않은 원인 분석 (agent 가 모은 사실로 LLM 한 번). 나아지지 않음·다시 고침에서만
+const r = e.retro ?? null;
+if (r && ['not_improved', 'reworked'].includes(e.state)) {
+  const ev2 = (r.evidence ?? []).slice(0, 3).map(x => `• ${clip(x.source, 30)}: ${clip(x.summary, 160)}`).join('\\n');
+  const metric = r.before || r.after ? `\\n수정 전 ${clip(r.before, 120)} → 반영 뒤 ${clip(r.after, 120)}` : '';
+  blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*원인 분석* · ${clip(r.cause_label, 40)}\\n${clip(r.summary, 400)}${metric}${ev2 ? '\\n' + ev2 : ''}`.slice(0, 2900) } });
+  if (e.state === 'not_improved') lines.push(r.can_rework
+    ? `*할 일:* 권하는 길은 *${clip(r.recommend_label, 40)}* 입니다. 다음 안: ${clip(r.next_hypothesis, 200)}\\n[다시 고치기] 는 새 수정안을 만들고 PR 전에 다시 묻습니다 (남은 횟수 ${Number(r.rework_left) || 0}). [되돌리기] 는 반영한 변경을 되돌리는 PR 을 올립니다.`
+    : '*할 일:* 다시 고칠 안이 없거나 횟수를 다 썼습니다. 되돌릴지 정하고, 더 고치려면 사람이 조사해 주세요.');
+} else if (e.state === 'not_improved') lines.push('*할 일:* 원인을 분석하지 못했습니다. 되돌릴지 정해 주세요.');
+if (e.state === 'reworked' && /^[0-9a-f]{12}$/.test(String(e.next ?? ''))) lines.push(`새 수정안 ${code(e.next)} 의 진행 글에서 이어 갑니다.`);
+if ((e.previous ?? []).length) lines.push(`이어진 시도 ${(e.previous ?? []).length + 1}번째 · 지난 수정안 ${(e.previous ?? []).filter(x => /^[0-9a-f]{12}$/.test(String(x))).map(code).join(', ')}`);
 if (e.state === 'ready') lines.push('*할 일:* PR 을 올릴지 정해 주세요. 올리면 그 파일이 그 사이 바뀌지 않았는지 다시 보고, 병합은 저장소에서 사람이 합니다.');
 // PR 링크: 저장소 이름과 번호가 형식에 맞을 때만 (모델이 쓴 글이 아니라 agent 가 저장한 값)
 const prUrl = n => /^[A-Za-z0-9_.-]+[/][A-Za-z0-9_.-]+$/.test(String(d?.repo ?? '')) && Number.isInteger(Number(n)) && Number(n) > 0
@@ -2065,10 +2078,10 @@ if (dl.length && showDiff) {
 if (lines.length) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\\n').slice(0, 2900) } });
 const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.',
   act_fix_discard: '이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.', act_fix_retry: '바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.',
-  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.' };
+  act_fix_revert: '반영한 변경을 되돌리는 PR 을 올립니다.', act_fix_rework: '원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다.' };
 const btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({
   type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },
-  ...(b.action_id === 'act_fix_pr' ? { style: 'primary' } : {}),
+  ...(b.action_id === 'act_fix_pr' || b.action_id === 'act_fix_rework' ? { style: 'primary' } : {}),
   confirm: { title: { type: 'plain_text', text: clip(b.text, 30) }, text: { type: 'mrkdwn', text: LABEL_CONFIRM[b.action_id] },
     confirm: { type: 'plain_text', text: '확인' }, deny: { type: 'plain_text', text: '취소' } } }));
 if (btns.length) blocks.push({ type: 'actions', elements: btns });
@@ -2089,12 +2102,14 @@ return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: he
 FIX_START_RESULT = """
 // 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.
 const req = $('버튼 정리').item.json, post = $('진행 글').item.json, res = $json;
-const why = { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',
-  503: '수정안 기능이 꺼져 있습니다.', 404: '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;
+const rework = req.op === 'rework';
+const why = rework && res.body?.error ? String(res.body.error).slice(0, 200)
+  : { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',
+  503: '수정안 기능이 꺼져 있습니다.', 404: rework ? '없는 수정안입니다.' : '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;
 const ok = res.statusCode === 201 || res.statusCode === 200;
 return [{ json: { ok, channel: req.channel_id, ts: post.body?.ts ?? null,
   text: ok ? '' : `:white_circle: *수정안* · 만들지 않음 · ${why}`,
-  audit: { flow: 'wf-07-fix', result: ok ? 'make:queued' : `make:${res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id,
+  audit: { flow: 'wf-07-fix', result: `${req.op}:${ok ? 'queued' : res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id, from_fix_run: rework ? req.fix_run : null,
     fix_run: res.body?.fix_run?.fix_run ?? res.body?.fix_run ?? null } } }];
 """
 FIX_USE_RESULT = """
@@ -2113,10 +2128,12 @@ return [{ json: { ...a, execution_id: $execution.id } }];
 fix = workflow(W, "WF-07 fix (수정안)", [
     node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 300), {"inputSource": "passthrough"}),
     code(W, "버튼 정리", (220, 300), FIX_REQ),
-    if_true(W, "만들기?", (440, 300), "={{ $json.op === 'make' }}"),
+    if_true(W, "만들기?", (440, 300), "={{ $json.op === 'make' || $json.op === 'rework' }}"),
     http(W, "진행 글", (660, 200), "POST", f"{GATEWAY}/slack/post",
-         "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: ':hourglass_flowing_sand: *수정안* · 만들려고 줄 섰습니다' }) }}", "gateway"),
-    http(W, "수정안 시작", (880, 200), "POST", f"{AGENT}/fixes",
+         "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.op === 'rework' "
+         "? ':hourglass_flowing_sand: *수정안* · 원인 분석을 바탕으로 다시 고치려고 줄 섰습니다' : ':hourglass_flowing_sand: *수정안* · 만들려고 줄 섰습니다' }) }}", "gateway"),
+    http(W, "수정안 시작", (880, 200), "POST",
+         "={{ $('버튼 정리').item.json.op === 'rework' ? '" + AGENT + "/fixes/' + $('버튼 정리').item.json.fix_run + '/rework' : '" + AGENT + "/fixes' }}",
          "={{ JSON.stringify({ incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, "
          "place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}", "agent", timeout_ms=15000),
     code(W, "시작 결과", (1100, 200), FIX_START_RESULT),

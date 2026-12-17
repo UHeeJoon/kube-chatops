@@ -29,6 +29,7 @@ from .telemetry import setup_tracing
 
 _provider = setup_tracing()  # graph/toolbox 가 tracer 를 잡기 전에 전역 프로바이더를 등록
 
+import anthropic  # noqa: E402
 import httpx2  # noqa: E402
 from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
@@ -41,7 +42,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
 from . import handoff as fixhandoff  # noqa: E402
-from . import aftermerge, codecheck, codefix, fixwork, progress  # noqa: E402
+from . import aftermerge, codecheck, codefix, fixwork, progress, retro  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
@@ -499,6 +500,45 @@ async def _fix_verify(run: dict[str, Any]) -> tuple[str, str]:
     return aftermerge.judge(text, dw)
 
 
+async def _fix_retro(state: Any, run: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """나아지지 않은 수정안의 원인 분석: 사실은 코드가 모으고(대상 네임스페이스 범위의 위임), 판단은 LLM 한 번 (도구 없음).
+    (work.retro 또는 None, 한 줄 메모). 예산이 없거나 실패하면 None 이고, 진행은 분석 없이 not_improved 로 간다."""
+    budget = settings.daily_budget_usd
+    if await state.ledger.spent_today() >= budget or await state.fixes.spent_today(settings.budget_timezone) >= budget * settings.fix_budget_share:
+        return None, "오늘 수정안에 쓸 LLM 예산을 다 써서 원인을 분석하지 않았습니다"
+    h, w = run["handoff"], run.get("work") or {}
+    dw = h["done_when"]
+    ns = sorted({t["namespace"] for t in h.get("targets") or [] if t.get("namespace")})[:2]
+    created = run.get("created_at")
+    ago = int((time.time() - created.timestamp()) / 60) if hasattr(created, "timestamp") else 60
+    since = max(5, min(int((time.time() - float(w.get("verify_from") or time.time() - 1800)) / 60) + 5, 360))
+    facts: list[str] = []
+    async with Toolbox(Delegation(scope=AgentScope(namespaces=ns, logs=ns, metrics=ns))) as tb:
+        text, err = await tb.call("prometheus__query_instant", {"query": retro.before_query(dw, ago)})
+        before = text[:300] if err else aftermerge.judge(text, dw)[1]
+        for n in ns:
+            for tool, args in (("k8s__get_pod_status", {"namespace": n}), ("k8s__get_events", {"namespace": n, "minutes": since}),
+                               ("loki__error_summary", {"namespace": n, "minutes": since})):
+                text, _ = await tb.call(tool, args)
+                facts.append(retro.fact(f"{tool} {n}", text))
+    after = w.get("verify_result") or ""
+    ctx = g.Ctx(toolbox=None, ledger=state.ledger, usage=Usage())  # type: ignore[arg-type]
+    try:
+        resp = await g._llm(ctx, "fix_retro", model=settings.fix_model, effort=settings.fix_effort, system=retro.SYSTEM,
+                            messages=[{"role": "user", "content": retro.prompt(run, before, after, facts, fixwork.mask)}],
+                            output_config={"format": {"type": "json_schema", "schema": retro.SCHEMA}})
+        if resp.stop_reason == "refusal":
+            return None, "모델이 원인 분석을 쓰지 않았습니다"
+        out = retro.build(json.loads(g._text(resp)), run, before=before, after=after)
+    except (json.JSONDecodeError, anthropic.APIError) as e:
+        log.warning("원인 분석 실패 fix=%s: %s", run["id"], e)
+        return None, "원인을 분석하지 못했습니다"
+    if out is None:
+        return None, "원인 분석의 모양이 틀려 버렸습니다"
+    out["cost_usd"] = round(ctx.usage.cost_usd, 4)
+    return out, f"원인: {progress.CAUSES.get(out['cause'], out['cause'])}"
+
+
 async def _app_has(gw: Gateway, conn: str, app: dict[str, Any] | None, commit: str) -> str | None:
     """Argo CD 앱이 맞춘 커밋 가운데 commit 을 포함하는 것 (승격 브랜치는 main 을 따라가므로 같거나 앞선다)."""
     for rev in aftermerge.app_revisions(app):
@@ -664,8 +704,14 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 verdict, line = await _fix_verify(run)
                 if verdict == "none":
                     raise Defer(progress.next_poll("verifying") or 120)
-                run = await fixes.move(fix_id, "verified" if verdict == "ok" else "not_improved", expect="verifying", note=line,
+                run = await fixes.move(fix_id, "verified" if verdict == "ok" else "analyzing", expect="verifying", note=line,
                                        work={**w, "verify_result": line})
+            elif st == "analyzing":
+                out, note_ = await _fix_retro(state, run)
+                w = run["work"]
+                cost = round(float(w.get("cost_usd") or 0) + float((out or {}).get("cost_usd") or 0), 4)
+                run = await fixes.move(fix_id, "not_improved", expect="analyzing", note=note_,
+                                       work={**w, "cost_usd": cost, **({"retro": out} if out else {})})
             else:
                 break
     except (ArgoUnavailable, GatewayUnavailable, ApiUnavailable) as e:
@@ -868,6 +914,27 @@ async def fixes_create(request: Request) -> JSONResponse:
                                          context={}, key=f"fix:{run['id']}", kind="fix")
     REQUESTS.labels("fixes", "201").inc()
     return JSONResponse({"fix_run": progress.event(run)}, status_code=201)
+
+
+@app.post("/fixes/{fix_id}/rework", status_code=201, dependencies=[Depends(require_token)])
+async def fixes_rework(fix_id: str, request: Request) -> JSONResponse:
+    """[다시 고치기]: n8n 이 새 진행 글을 먼저 올리고 그 글을 place 로 보낸다. 나아지지 않은 수정안은 끝나고(reworked),
+    분석의 다음 인계서와 지난 시도로 새 수정안이 줄 선다. 새 수정안도 [PR 올리기] 를 사람이 눌러야 PR 이 된다."""
+    if not settings.fix_enabled:
+        raise HTTPException(503, "수정안 기능이 꺼져 있습니다")
+    body = await request.json()
+    try:
+        code, out = await request.app.state.fixes.rework(fix_id, str(body.get("user_id") or "")[:64], body.get("place"))
+    except FixInvalid as e:
+        raise HTTPException(400, str(e)) from None
+    except Busy as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
+    REQUESTS.labels("fixes", str(code)).inc()
+    if code != 201:
+        return JSONResponse(out, status_code=code)
+    await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}", priority=settings.fix_job_priority, request={"fix_run": out["id"]},
+                                         context={}, key=f"fix:{out['id']}", kind="fix")
+    return JSONResponse({"fix_run": progress.event(out)}, status_code=201)
 
 
 @app.get("/fixes/{fix_id}", dependencies=[Depends(require_token)])

@@ -712,6 +712,30 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const ksNode = fx.nodes.find(n => n.name === 'KubeScope 수정안');
   assert(ksNode && /\/kubescope\/fixes$/.test(ksNode.parameters.url) && ksNode.parameters.options.response.response.neverError, 'KubeScope 수정안: gateway 로, 실패해도 흐름은 이어짐');
   assert(fx.connections['진행 글 고치기'].main[0][0].node === 'KubeScope 수정안' && fx.connections['KubeScope 수정안'].main[0][0].node === 'diff 있음?', 'KubeScope 수정안: 진행 글을 고친 뒤, diff 댓글 전');
+  // 나아지지 않음 → 원인 분석 → [다시 고치기] (12-17): 새 진행 글을 먼저 올리고 /rework 로
+  const rw = req({ id: 'act_fix_rework', value: '0123456789ab' });
+  assert(rw.op === 'rework' && rw.fix_run === '0123456789ab' && req({ id: 'act_fix_rework', value: 'x' }).op === 'deny', '다시 고치기: 수정안 id');
+  assert(run(codeOf(fx, '버튼 정리'), { platform: 'slack', role: 'viewer', action: { id: 'act_fix_rework', value: '0123456789ab' } })[0].json.op === 'deny', 'viewer 는 다시 고치기 못 누름');
+  const start = fx.nodes.find(n => n.name === '수정안 시작');
+  assert(/\/rework/.test(start.parameters.url) && /op === 'rework'/.test(start.parameters.url), '다시 고치기: /fixes/{id}/rework 로');
+  assert(/op === 'rework'/.test(fx.nodes.find(n => n.name === '만들기?').parameters.conditions.conditions[0].leftValue ?? JSON.stringify(fx.nodes.find(n => n.name === '만들기?').parameters)), '다시 고치기도 진행 글을 먼저');
+  const retro = { cause: 'hypothesis_wrong', cause_label: '원인 가설이 틀림', summary: '한도를 두 배로 올렸지만 비율이 0.95 그대로입니다.',
+    evidence: [{ source: 'metric', summary: '0.97 → 0.95' }], recommend: 'undo', recommend_label: '지금 변경을 물리고 다르게 고치기',
+    next_hypothesis: '누수가 있어 한도를 올려도 찬다', before: '최댓값 0.97', after: '최댓값 0.95', can_rework: true, rework_left: 2 };
+  const ni = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'not_improved', label: '반영했지만 나아지지 않음', retro,
+    buttons: ['act_fix_rework', 'act_fix_revert', 'act_fix_discard'].map(a => ({ action_id: a, text: a, value: '0123456789ab' })) } })[0].json;
+  const nt = flat(ni);
+  assert(/원인 분석/.test(nt) && /원인 가설이 틀림/.test(nt) && /0.97/.test(nt) && /누수가 있어/.test(nt) && /남은 횟수 2/.test(nt), '나아지지 않음: 분석·권하는 길·다음 안');
+  const acts = ni.blocks.find(b => b.type === 'actions').elements.map(x => x.action_id);
+  assert(acts.join() === 'act_fix_rework,act_fix_revert,act_fix_discard' && ni.blocks.find(b => b.type === 'actions').elements[0].confirm, '나아지지 않음: 다시 고치기·되돌리기·버리기, 확인 창');
+  const none = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'not_improved', label: '반영했지만 나아지지 않음', buttons: [] } })[0].json;
+  assert(/분석하지 못했습니다/.test(flat(none)), '분석이 없으면 그렇게 적음');
+  const done = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'reworked', label: '다시 고침 · 새 수정안으로 이어감', retro, next: 'ffeeddccbbaa', buttons: [] } })[0].json;
+  assert(/ffeeddccbbaa/.test(flat(done)) && !done.blocks.some(b => b.type === 'actions'), '다시 고침: 새 수정안으로 이어감, 버튼 없음');
+  const child = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, previous: ['0123456789ab'] } })[0].json;
+  assert(/이어진 시도 2번째/.test(flat(child)), '새 수정안: 몇 번째 시도인지');
+  const startRes = codeOf(fx, '시작 결과');
+  assert(/req.op === 'rework'/.test(startRes) && /res.body\?.error/.test(startRes), '다시 고치기 실패: agent 가 준 이유를 진행 글에');
 }
 
 // ── 위험 세션 격리 버튼 (sec_quarantine_pod): 카드에 붙는 조건, 누른 뒤 다시 확인, 상한, viewer, 두 번 누름 ──
