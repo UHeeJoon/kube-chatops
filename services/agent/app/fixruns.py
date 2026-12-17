@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import secrets
@@ -23,6 +24,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from . import progress as pg
+from . import retro
 
 log = logging.getLogger("agent.fixruns")
 
@@ -33,6 +35,7 @@ for _st in pg.STATES:
 
 RETENTION_DAYS = 30
 _TERMINAL_SQL = "(" + ", ".join(f"'{s}'" for s in sorted(pg.TERMINAL)) + ")"
+_TERMINAL_TAG = hashlib.sha256(_TERMINAL_SQL.encode()).hexdigest()[:8]
 _ID = re.compile(r"^[0-9a-f]{12}$")
 _CHANNEL = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TS = re.compile(r"^\d{1,12}\.\d{1,9}$")
@@ -67,9 +70,13 @@ SCHEMA = (
       updated_at timestamptz not null default now()
     )
     """,
-    f"create unique index if not exists fix_runs_one_per_incident on fix_runs (incident_id) where incident_id is not null and state not in {_TERMINAL_SQL}",
-    f"create unique index if not exists fix_runs_one_per_file on fix_runs (repo, path) where repo is not null and state not in {_TERMINAL_SQL}",
-    f"create index if not exists fix_runs_open on fix_runs (state_at) where state not in {_TERMINAL_SQL}",
+    # 끝 상태가 늘면(12-17 reworked) 색인의 조건도 바뀌어야 한다: if not exists 는 옛 조건을 그대로 두므로 이름에 끝 상태 목록의 판을 붙인다
+    "do $$ declare r record; begin for r in select indexname from pg_indexes where tablename = 'fix_runs' "
+    "and indexname ~ '^fix_runs_(one_per_incident|one_per_file|open)' and indexname !~ '" + _TERMINAL_TAG + "$' "
+    "loop execute format('drop index if exists %I', r.indexname); end loop; end $$",
+    f"create unique index if not exists fix_runs_one_per_incident_{_TERMINAL_TAG} on fix_runs (incident_id) where incident_id is not null and state not in {_TERMINAL_SQL}",
+    f"create unique index if not exists fix_runs_one_per_file_{_TERMINAL_TAG} on fix_runs (repo, path) where repo is not null and state not in {_TERMINAL_SQL}",
+    f"create index if not exists fix_runs_open_{_TERMINAL_TAG} on fix_runs (state_at) where state not in {_TERMINAL_SQL}",
     "create index if not exists fix_runs_unnotified on fix_runs (id) where notified_state is distinct from state",
     # 수정안 만들기의 진행 정보 (앱·소스, 기준·수정 커밋, 이유, 바뀌는 칸, 영향, 비용)
     "alter table fix_runs add column if not exists work jsonb not null default '{}'",
@@ -206,6 +213,8 @@ class FixRuns:
         """버튼 하나를 한 번 쓴다. (200, 새 행) 또는 (404 모름 · 409 지금 상태에서 안 됨, {error, state})."""
         if action_id not in pg.BUTTON_TO:
             raise Invalid("모르는 버튼입니다")
+        if action_id == pg.REWORK:  # 새 진행 글을 먼저 올려야 한다
+            raise Invalid("다시 고치기는 /fixes/{id}/rework 로 누릅니다")
         row = await self.move(fix_id, pg.BUTTON_TO[action_id], expect=pg.BUTTON_FROM[action_id], by=user, note=pg.BUTTON_LABELS[action_id])
         if row:
             return 200, row
@@ -213,6 +222,35 @@ class FixRuns:
         if cur is None:
             return 404, {"error": "없는 수정안입니다"}
         return 409, {"error": f"지금은 누를 수 없습니다 ({pg.STATES[cur['state']].label})", "state": cur["state"]}
+
+    async def rework(self, fix_id: Any, user: str, place: Any) -> tuple[int, dict[str, Any]]:
+        """[다시 고치기]: 나아지지 않은 수정안을 reworked(끝) 로 옮기고, 분석의 다음 인계서로 새 수정안을 만든다 (한 트랜잭션).
+        (201, 새 수정안) 또는 (404 · 409, {error, state}). 같은 파일의 다른 수정안이 진행 중이면 Busy."""
+        fid, place = check_id(fix_id), check_place(place)
+        try:
+            async with self.pool.connection() as conn, conn.transaction():
+                cur = await (await conn.execute(f"select {COLUMNS} from fix_runs where id = %s for update", (fid,))).fetchone()
+                if cur is None:
+                    return 404, {"error": "없는 수정안입니다"}
+                handoff = retro.child_handoff(cur) if cur["state"] == "not_improved" and pg.can_rework(cur) else None
+                if handoff is None:
+                    why = pg.STATES[cur["state"]].label if cur["state"] != "not_improved" else "다시 고칠 안이 없거나 다시 고치기를 다 썼습니다"
+                    return 409, {"error": f"지금은 다시 고칠 수 없습니다 ({why})", "state": cur["state"]}
+                child = secrets.token_hex(6)
+                entry = Jsonb([{"to": "reworked", "by": user[:64], "note": f"다시 고치기 → 수정안 {child}"}])
+                await conn.execute(
+                    "update fix_runs set state = 'reworked', state_at = now(), updated_at = now(), error = null, work = work || %s, "
+                    "history = history || jsonb_build_array(jsonb_build_object('at', now(), 'from', state) || (%s::jsonb -> 0)) where id = %s",
+                    (Jsonb({"next": child}), entry, fid))
+                hist = [{"to": "queued", "by": user[:64], "note": f"수정안 {fid} 을 다시 고침"}]
+                row = await (await conn.execute(
+                    f"insert into fix_runs (id, incident_id, kind, state, handoff, place, created_by, history) values (%s, %s, %s, 'queued', %s, %s, %s, %s) returning {COLUMNS}",
+                    (child, cur["incident_id"], cur["kind"], Jsonb(handoff), Jsonb(place), user[:64], Jsonb(hist)))).fetchone()
+        except errors.UniqueViolation:
+            raise Busy("이 사건이나 파일에 진행 중인 다른 수정안이 있습니다", None) from None
+        MOVES.labels("reworked").inc()
+        MOVES.labels("queued").inc()
+        return 201, row
 
     async def overdue(self) -> list[dict[str, Any]]:
         """제한 시간을 넘긴 진행 중 수정안을 다음 상태(만료·실패)로 옮기고 옮긴 것을 돌려준다."""

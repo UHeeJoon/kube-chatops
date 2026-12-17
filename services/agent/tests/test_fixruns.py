@@ -122,3 +122,36 @@ async def test_work_is_kept_updated_and_priced(f, pool):
     # 보여 주는 diff 는 머리 줄 대신 주석 한 줄 (저장한 patch 는 그대로)
     assert d["app"] == "loki" and d["commit"] == "c2" and d["diff"].splitlines()[1:] == ["-x", "+y"] and d["diff"].startswith("# ")
     assert row["patch"].startswith("--- a")
+
+
+@with_fixes
+async def test_rework_ends_the_old_fix_and_queues_a_child_in_one_step(f, pool):
+    """나아지지 않은 수정안의 [다시 고치기]: 옛 것은 reworked(끝), 새 것은 분석의 다음 인계서와 지난 시도로 줄 선다 (12-17)."""
+    nxt = {**H, "hypothesis": "CPU 한도가 원인", "done_when": {"query": "q", "op": "<", "threshold": 1, "window": "15m", "language": "promql"}}
+    a = await f.create(incident_id=9, kind="config", handoff=H, place=PLACE, user="U1")
+    for src, dst in (("queued", "locating"), ("locating", "writing")):
+        await f.move(a["id"], dst, expect=src)
+    await f.move(a["id"], "checking", expect="writing", repo="o/deploy", path="demo/app.yaml")
+    for src, dst in (("checking", "ready"), ("ready", "pr_open"), ("pr_open", "merged"), ("merged", "deploying"),
+                     ("deploying", "rolling_out"), ("rolling_out", "verifying"), ("verifying", "analyzing")):
+        await f.move(a["id"], dst, expect=src)
+    # 분석 전(다음 안 없음)에는 못 누른다
+    await f.move(a["id"], "not_improved", expect="analyzing", work={"verify_result": "최댓값 0.95"})
+    place2 = {**PLACE, "ts": "1797099600.000001"}
+    code, out = await f.rework(a["id"], "U2", place2)
+    assert code == 409
+    await sql(pool, "update fix_runs set work = work || %s::jsonb where id = %s",
+              '{"retro": {"cause": "hypothesis_wrong", "summary": "메모리는 그대로", "recommend": "undo", "next": ' +
+              __import__("json").dumps(nxt) + '}}', a["id"])
+    code, child = await f.rework(a["id"], "U2", place2)
+    assert code == 201 and child["state"] == "queued" and child["incident_id"] == 9 and child["place"]["ts"] == place2["ts"]
+    assert child["handoff"]["hypothesis"] == "CPU 한도가 원인"
+    assert [p["id"] for p in child["handoff"]["previous"]] == [a["id"]] and child["handoff"]["previous"][0]["cause"] == "hypothesis_wrong"
+    old = await f.get(a["id"])
+    assert old["state"] == "reworked" and old["work"]["next"] == child["id"] and old["history"][-1]["by"] == "U2"
+    # 두 번 누르면 409 (옛 것은 끝)
+    assert (await f.rework(a["id"], "U2", place2))[0] == 409
+    # press 로는 다시 고치기를 누를 수 없다 (새 진행 글이 필요)
+    from app.fixruns import Invalid
+    with pytest.raises(Invalid):
+        await f.press(child["id"], "act_fix_rework", "U2")

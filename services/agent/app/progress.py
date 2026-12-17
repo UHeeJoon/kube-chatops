@@ -30,7 +30,7 @@ def _s(label: str, nxt: str = "", limit: float | None = None, poll: float | None
 
 
 # 끝 상태 (더 가지 않음). 실패·만료·버림·PR 닫힘으로 끝나면 fix/ 브랜치를 지운다 (정리는 진행기가).
-TERMINAL = frozenset({"verified", "reverted", "failed", "discarded", "not_target", "stopped", "expired"})
+TERMINAL = frozenset({"verified", "reverted", "reworked", "failed", "discarded", "not_target", "stopped", "expired"})
 _END = " failed stopped"  # 어느 진행 상태에서든 갈 수 있는 곳: 검사 수단 장애가 길어짐, 전역 끄기·연결 꺼짐
 
 STATES: dict[str, State] = {
@@ -51,11 +51,16 @@ STATES: dict[str, State] = {
     "building": _s("이미지를 만드는 중", "deploying" + _END, limit=30, poll=120),  # 코드 수정만
     "deploying": _s("배포 저장소와 Argo CD 반영을 기다리는 중", "rolling_out" + _END, limit=30, poll=60),
     "rolling_out": _s("파드를 바꿔 띄우는 중", "verifying" + _END, limit=15, poll=30),
-    "verifying": _s("반영 뒤 나아졌는지 보는 중", "verified not_improved" + _END, limit=120, poll=120),
-    "not_improved": _s("반영했지만 나아지지 않음", "reverting discarded expired", limit=7 * 24 * 60, buttons=("act_fix_revert",)),
+    "verifying": _s("반영 뒤 나아졌는지 보는 중", "verified analyzing" + _END, limit=120, poll=120),
+    # 나아지지 않으면 왜 그런지 분석한다 (읽기만 하므로 저절로). 분석이 실패하거나 늦어도 not_improved 로 가서 [되돌리기] 는 남는다
+    "analyzing": _s("나아지지 않아 원인을 분석하는 중", "not_improved" + _END, limit=15),
+    # [다시 고치기] 는 분석이 다음 안을 냈고 시도가 남았을 때만 보인다 (buttons_for)
+    "not_improved": _s("반영했지만 나아지지 않음", "reverting reworked discarded expired", limit=7 * 24 * 60,
+                       buttons=("act_fix_rework", "act_fix_revert", "act_fix_discard")),
     "reverting": _s("되돌리기 PR 을 올림 · 병합을 기다리는 중", "reverted" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
     "verified": _s("반영 확인 · 나아짐"),
     "reverted": _s("되돌림"),
+    "reworked": _s("다시 고침 · 새 수정안으로 이어감"),
     "failed": _s("수정안을 만들지 못함"),
     "discarded": _s("버림"),
     "not_target": _s("고칠 대상이 아님"),
@@ -63,16 +68,31 @@ STATES: dict[str, State] = {
     "expired": _s("시간이 지나 끝냄"),
 }
 
-BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기"}
+BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기",
+                 "act_fix_rework": "다시 고치기"}
 # 누르기 전 확인 문구 (Slack 진행 글은 n8n 이 같은 문구를 쓴다. KubeScope 수정안 화면은 이것을 받는다)
 BUTTON_CONFIRM = {"act_fix_pr": "이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.",
                   "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
-                  "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다."}
+                  "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다.",
+                  "act_fix_rework": "원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다."}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
 BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
-               "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"})}
-BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting"}
+               "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"}), "act_fix_rework": frozenset({"not_improved"})}
+BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting", "act_fix_rework": "reworked"}
 MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
+MAX_REWORKS = 2  # 사건 하나에 다시 고치기 (처음 수정안까지 3번)
+# 새 진행 글을 먼저 올려야 하는 버튼: n8n 이 [수정안 만들기] 처럼 글을 올리고 /fixes/{id}/rework 로 보낸다 (press 로는 못 누름)
+REWORK = "act_fix_rework"
+
+
+def can_rework(run: dict[str, Any]) -> bool:
+    """[다시 고치기] 를 붙일지: 분석이 다음 인계서를 냈고, 다시 고치기가 남았을 때."""
+    retro = (run.get("work") or {}).get("retro") or {}
+    return bool(retro.get("next")) and len((run.get("handoff") or {}).get("previous") or []) < MAX_REWORKS
+
+
+def buttons_for(run: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(b for b in STATES[run["state"]].buttons if b != REWORK or can_rework(run))
 
 assert all(n in STATES for s in STATES.values() for n in s.next), "모르는 상태로 가는 길"
 assert BUTTON_CONFIRM.keys() == BUTTON_LABELS.keys(), "확인 문구 없는 버튼"
@@ -102,6 +122,8 @@ def on_overdue(state: str) -> str | None:
     s = STATES[state]
     if s.notify_once or state in TERMINAL:
         return None
+    if state == "analyzing":  # 분석이 늦어도 바뀐 것은 이미 반영돼 있다: 되돌리기를 고를 수 있게
+        return "not_improved"
     # 사람의 결정을 기다리는 상태 = [버리기] 말고 다른 버튼이 있는 상태 (검사 중의 [버리기] 는 기다림이 아니다)
     return "expired" if state == "queued" or any(b != "act_fix_discard" for b in s.buttons) else "failed"
 
@@ -128,7 +150,11 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         "pr_number": run.get("pr_number"),
         # 바꾼 내용 (쓴 직후부터 Slack 본문에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
-        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in st.buttons],
+        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in buttons_for(run)],
+        # 나아지지 않은 원인 분석과 이어진 시도 (n8n 이 진행 글에, KubeScope 가 수정안 화면에)
+        "retro": retro_view(run),
+        "previous": [p.get("id") for p in (run.get("handoff") or {}).get("previous") or []],
+        "next": (run.get("work") or {}).get("next"),
         # KubeScope 수정안 화면에 보낼 것 (n8n 이 gateway 를 거쳐 /hooks/fixes 로). 진행 글이 없으면 None
         "kubescope": kubescope(run),
     }
@@ -193,9 +219,38 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "thread": str(place.get("thread_ts") or ""),
         "slack": str(place.get("channel") or "") if _SLACK.match(str(place.get("channel") or "")) else "",
         "actions": [{"id": b, "value": run["id"], "label": BUTTON_LABELS[b], "style": "primary" if b == "act_fix_pr" else "",
-                     "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b in STATES[run["state"]].buttons],
+                     "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b in buttons_for(run)],
+        "retro": retro_view(run),
+        "previous": [p.get("id") for p in h.get("previous") or [] if p.get("id")],
+        "next": w.get("next") or "",
         "created_by": by if _BY.match(by) else "",
         "created_at": created,
+    }
+
+
+CAUSES = {"hypothesis_wrong": "원인 가설이 틀림", "change_too_small": "방향은 맞지만 모자람", "not_effective": "바꾼 것이 먹지 않음",
+          "measure_wrong": "판정 질의·기준이 문제", "other": "설정·코드 밖의 원인"}
+RECOMMEND = {"build_on": "지금 변경 위에 더 고치기", "undo": "지금 변경을 물리고 다르게 고치기", "revert": "되돌리기"}
+
+
+def retro_view(run: dict[str, Any]) -> dict[str, Any] | None:
+    """나아지지 않은 원인 분석 (사람이 읽을 모양). 분석이 없으면 None."""
+    r = (run.get("work") or {}).get("retro")
+    if not isinstance(r, dict) or not r.get("cause"):
+        return None
+    nxt = r.get("next") or {}
+    return {
+        "cause": r["cause"],
+        "cause_label": CAUSES.get(r["cause"], r["cause"]),
+        "summary": r.get("summary") or "",
+        "evidence": [{"source": e.get("source", ""), "summary": e.get("summary", "")} for e in (r.get("evidence") or [])[:5]],
+        "recommend": r.get("recommend") or "",
+        "recommend_label": RECOMMEND.get(r.get("recommend") or "", ""),
+        "next_hypothesis": nxt.get("hypothesis") or "",
+        "before": r.get("before") or "",
+        "after": r.get("after") or "",
+        "can_rework": can_rework(run),
+        "rework_left": max(0, MAX_REWORKS - len((run.get("handoff") or {}).get("previous") or [])),
     }
 
 
