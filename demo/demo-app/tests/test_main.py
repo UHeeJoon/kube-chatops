@@ -30,6 +30,13 @@ def test_order():
     assert body["order_id"] == 7 and body["status"] == "shipped" and 10 <= body["amount"] <= 500
 
 
+def test_order_with_id_ending_in_zero_does_not_divide_by_zero():
+    r = client.get("/api/orders/10")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["per_bundle"] == body["amount"]
+
+
 def test_order_id_must_be_int():
     assert client.get("/api/orders/abc").status_code == 422
 

@@ -96,7 +96,7 @@ def get_order(order_id: int):
             raise HTTPException(status_code=503, detail="upstream unavailable")
     amount = round(random.uniform(10, 500), 2)
     # 묶음 배송: 주문 번호 끝자리만큼 묶음으로 나눠 보낸다 (묶음당 금액)
-    bundles = order_id % 10
+    bundles = order_id % 10 or 1
     return {"order_id": order_id, "status": "shipped", "amount": amount, "per_bundle": round(amount / bundles, 2)}
 
 
