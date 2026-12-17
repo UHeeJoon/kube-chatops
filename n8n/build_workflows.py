@@ -563,7 +563,8 @@ const llm = (u0.llm_calls ?? 0) + (req.route_cost ? 1 : 0);
 const STOP = { max_steps: '도구 호출 한도', max_tokens: '토큰 한도', budget: '예산 한도', timeout: '시간 한도', max_cost: '비용 한도' };
 const stopped = res.body?.stopped_by && !['done', 'repeat'].includes(res.body.stopped_by) ? `${STOP[res.body.stopped_by] ?? '한도'}에 걸려 조사를 중간에 멈췄습니다` : '';
 const usage = `도구 ${res.body?.tool_calls ?? 0}회 · LLM ${llm}회 · $${cost.toFixed(3)} · ${secs}초`;
-const incident = res.body?.incident ? `사건 #${res.body.incident.incident_id} 의 ${res.body.incident.report_no}번째 보고 (\`@봇 사건 ${res.body.incident.incident_id}\` 로 전체 보기)` : '';
+const inc = res.body?.incident;
+const incident = inc ? `사건 #${inc.incident_id}${inc.report_no ? ` 의 ${inc.report_no}번째 보고` : ''} (\`@봇 사건 ${inc.incident_id}\` 로 전체 보기)` : '';
 const sect = t => ({ type: 'section', text: { type: 'mrkdwn', text: clip(t, 2900) } });
 // 본문에 남기는 경고 (사람이 꼭 알아야 하는 것). 비용·도구 횟수는 스레드 댓글로
 const warns = [];
