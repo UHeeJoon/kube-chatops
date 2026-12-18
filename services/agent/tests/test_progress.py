@@ -94,3 +94,30 @@ def test_kubescope_snapshot_names_ids_and_place():
     assert [(a["id"], a["value"], a["label"], a["style"]) for a in ready["actions"]] == [
         ("act_fix_pr", "0123456789ab", "PR 올리기", "primary"), ("act_fix_discard", "0123456789ab", "버리기", "")]
     assert ready["actions"][1]["confirm"] == {"title": "버리기", "text": "이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.", "ok": "확인"}
+
+
+def test_kubescope_report_carries_evidence_checks_and_verify_criterion():
+    base = {"id": "0123456789ab", "kind": "config", "attempts": 1, "place": {"channel": "C1", "ts": "1.1"}, "created_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+            "handoff": {"category": "config", "targets": [{"kind": "Deployment", "namespace": "demo", "name": "app"}], "hypothesis": "한도가 작다",
+                        "evidence": [{"source": "k8s__get_events", "summary": "OOMKilled 6번", "at": "10:02"}, {"source": "x", "summary": ""}],
+                        "frames": [], "done_when": {"language": "promql", "query": "sum(increase(r{namespace=\"demo\"}[10m]))", "op": "<", "threshold": 1, "window": "15m"}},
+            "work": {"title": "demo-app 메모리 한도 올리기", "checks": ["lint", "kubeconform"], "verify_from": 1765872000.0,
+                     "verify_before": "15분 동안 최댓값 6 (기준 < 1)", "verify_result": "15분 동안 최댓값 0 (기준 < 1)"},
+            "history": [{"to": "checking"}, {"to": "waiting_ci"}, {"to": "ready"}, {"to": "pr_open"}]}
+    ks = pg.kubescope({**base, "state": "verified"})
+    assert ks["title"] == "demo-app 메모리 한도 올리기"
+    r = ks["report"]
+    assert r["subject"] == "Deployment demo/app" and r["category"] == "config"
+    assert r["evidence"] == [{"source": "k8s__get_events", "summary": "OOMKilled 6번", "at": "10:02"}]  # 빈 근거는 뺀다
+    assert [(c["name"], c["result"]) for c in r["checks"]] == [("렌더 · 서버 dry-run", "pass"), ("저장소 CI", "pass")]
+    assert "lint, kubeconform" in r["checks"][1]["detail"]
+    v = r["verify"]
+    assert v["waitMinutes"] == 25 and v["before"].endswith("6 (기준 < 1)") and v["after"].endswith("0 (기준 < 1)")
+    assert v["from"] == "2025-12-16T08:00:00+00:00"
+    json.dumps(ks)
+    # 검사 중이면 첫 검사가 도는 중, 코드 수정안은 재현 테스트부터
+    running = pg.kubescope({**base, "state": "checking", "history": [{"to": "checking"}]})["report"]["checks"]
+    assert [c["result"] for c in running] == ["running", "wait"]
+    code = pg.kubescope({**base, "kind": "code", "state": "waiting_ci", "history": [{"to": "waiting_ci"}],
+                         "work": {**base["work"], "tests": ["test_zero"], "phase": "fix", "repro": "실패 (재현됨)"}})["report"]["checks"]
+    assert [(c["name"], c["result"]) for c in code] == [("재현 테스트", "pass"), ("고친 코드의 CI", "running")] and "test_zero" in code[0]["detail"]

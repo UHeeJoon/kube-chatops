@@ -500,6 +500,25 @@ async def _fix_verify(run: dict[str, Any]) -> tuple[str, str]:
     return aftermerge.judge(text, dw)
 
 
+async def _fix_before(run: dict[str, Any]) -> str:
+    """수정안을 만들 때 같은 판정 질의의 값 (화면에 수정 전 → 반영 뒤로 보인다). 읽지 못하면 빈 글."""
+    h = run["handoff"]
+    dw = h["done_when"]
+    ns = sorted({t["namespace"] for t in h.get("targets") or [] if t.get("namespace")})
+    created = run.get("created_at")
+    ago = int((time.time() - created.timestamp()) / 60) if hasattr(created, "timestamp") else 60
+    try:
+        async with Toolbox(Delegation(scope=AgentScope(namespaces=ns, logs=ns, metrics=ns))) as tb:
+            text, err = await tb.call("prometheus__query_instant", {"query": retro.before_query(dw, ago)})
+    except Exception:  # noqa: BLE001 — 수정 전 값은 보여 주기용이라 판정을 막지 않는다
+        log.warning("수정 전 값을 읽지 못함", exc_info=True)
+        return ""
+    if err:
+        return ""
+    verdict, line = aftermerge.judge(text, dw)
+    return "" if verdict == "none" else line
+
+
 async def _fix_retro(state: Any, run: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """나아지지 않은 수정안의 원인 분석: 사실은 코드가 모으고(대상 네임스페이스 범위의 위임), 판단은 LLM 한 번 (도구 없음).
     (work.retro 또는 None, 한 줄 메모). 예산이 없거나 실패하면 None 이고, 진행은 분석 없이 not_improved 로 간다."""
@@ -707,8 +726,9 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 verdict, line = await _fix_verify(run)
                 if verdict == "none":
                     raise Defer(progress.next_poll("verifying") or 120)
+                before = w.get("verify_before") or await _fix_before(run)
                 run = await fixes.move(fix_id, "verified" if verdict == "ok" else "analyzing", expect="verifying", note=line,
-                                       work={**w, "verify_result": line})
+                                       work={**w, "verify_result": line, "verify_before": before})
             elif st == "analyzing":
                 w = run["work"]
                 if w.get("retro"):  # [다시 확인] 으로 다시 봤는데도 그대로: 지난 분석을 두고 LLM 을 다시 부르지 않는다
