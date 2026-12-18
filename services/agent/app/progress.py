@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from . import aftermerge
 
 
 @dataclass(frozen=True)
@@ -204,7 +206,7 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "terminal": run["state"] in TERMINAL,
         "kind": run.get("kind") or "config",
         "incident": run.get("incident_id"),
-        "title": f"{what} {_KIND.get(run.get('kind') or '', '')} 수정안".strip() if what else "수정안",
+        "title": " ".join(str(w.get("title") or "").split())[:80] or (f"{what} {_KIND.get(run.get('kind') or '', '')} 수정안".strip() if what else "수정안"),
         "reason": w.get("reason") or "",
         "hypothesis": h.get("hypothesis") or "",
         "repo": run.get("repo") or "",
@@ -224,11 +226,61 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "actions": [{"id": b, "value": run["id"], "label": BUTTON_LABELS[b], "style": "primary" if b == "act_fix_pr" else "",
                      "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b in buttons_for(run)],
         "retro": retro_view(run),
+        "report": report(run),
         "previous": [p.get("id") for p in h.get("previous") or [] if p.get("id")],
         "next": w.get("next") or "",
         "created_by": by if _BY.match(by) else "",
         "created_at": created,
     }
+
+
+def _check(name: str, detail: str, done: bool, running: bool) -> dict[str, str]:
+    return {"name": name, "detail": detail, "result": "pass" if done else "running" if running else "wait"}
+
+
+def report(run: dict[str, Any]) -> dict[str, Any]:
+    """수정안 화면이 문제·검사·반영 확인을 한 줄기로 보일 자료: 조사의 근거, 챗봇이 돌린 검사, 반영 확인 기준과 값.
+    모델 글은 인계서를 만들 때 이미 가리고 자른 것만 쓴다."""
+    h, w = run.get("handoff") or {}, run.get("work") or {}
+    st = run["state"]
+    reached = {x.get("to") for x in run.get("history") or []}
+    after_ci = bool(reached & {"ready", "pr_open", "merged"})
+    if (run.get("kind") or "config") == "config":
+        names = ", ".join(str(c) for c in (w.get("checks") or [])[:6])
+        checks = [
+            _check("렌더 · 서버 dry-run", "Argo CD 로 매니페스트를 그려 클러스터에 넣지 않고 검사", bool(reached & {"waiting_ci"}) or after_ci, st == "checking"),
+            _check("저장소 CI", names or "저장소의 필수 검사", after_ci, st == "waiting_ci"),
+        ]
+    else:
+        tests = ", ".join(str(t) for t in (w.get("tests") or [])[:4])
+        phase = w.get("phase") or "repro"
+        checks = [
+            _check("재현 테스트", f"{tests or '새 테스트'} 가 고치기 전 코드에서 실패해야 함", bool(w.get("repro")) or after_ci, st == "waiting_ci" and phase == "repro"),
+            _check("고친 코드의 CI", "재현 테스트를 포함해 모두 통과해야 함", after_ci, st == "waiting_ci" and phase == "fix"),
+        ]
+    dw = h.get("done_when") or {}
+    verify = None
+    if dw.get("query"):
+        verify = {"query": str(dw["query"])[:500], "op": dw.get("op"), "threshold": dw.get("threshold"), "window": dw.get("window"),
+                  "waitMinutes": aftermerge.window_minutes(dw.get("window") or "15m") + aftermerge.lookback_minutes(dw["query"]),
+                  "from": _iso(datetime.fromtimestamp(float(w["verify_from"]), tz=timezone.utc)) if w.get("verify_from") else None,
+                  "before": str(w.get("verify_before") or "")[:200], "after": str(w.get("verify_result") or "")[:200]}
+    return {
+        "subject": _subject(h, w),
+        "category": h.get("category") or "",
+        "evidence": [{"source": str(e.get("source") or "")[:40], "summary": str(e.get("summary") or "")[:300], "at": str(e.get("at") or "")[:20]}
+                     for e in (h.get("evidence") or [])[:8] if e.get("summary")],
+        "frames": [f"{f.get('file')}:{f.get('line')}" + (f" {f['function']}" if f.get("function") else "") for f in (h.get("frames") or [])[:5]],
+        "checks": checks,
+        "verify": verify,
+    }
+
+
+def _subject(h: dict[str, Any], w: dict[str, Any]) -> str:
+    t = (h.get("targets") or [None])[0]
+    if not t:
+        return str(w.get("app") or "")
+    return f"{t.get('kind', '')} {t['namespace'] + '/' if t.get('namespace') else ''}{t.get('name', '')}".strip()
 
 
 CAUSES = {"hypothesis_wrong": "원인 가설이 틀림", "change_too_small": "방향은 맞지만 모자람", "not_effective": "바꾼 것이 먹지 않음",
