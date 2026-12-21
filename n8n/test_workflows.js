@@ -713,6 +713,11 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(ksNode && /\/kubescope\/fixes$/.test(ksNode.parameters.url) && ksNode.parameters.options.response.response.neverError, 'KubeScope 수정안: gateway 로, 실패해도 흐름은 이어짐');
   assert(fx.connections['진행 글 고치기'].main[0][0].node === 'KubeScope 수정안' && fx.connections['KubeScope 수정안'].main[0][0].node === 'diff 있음?', 'KubeScope 수정안: 진행 글을 고친 뒤, diff 댓글 전');
   // 나아지지 않음 → 원인 분석 → [다시 고치기] (12-17): 새 진행 글을 먼저 올리고 /rework 로
+  const rvv = JSON.stringify({ fix: '0123456789ab', comments: [{ id: 3, text: '한도를 3Gi 로' }] });
+  const rv = (platform, value, role = 'operator') => run(codeOf(fx, '버튼 정리'), { platform, role, action: { id: 'act_fix_revise', value } })[0].json;
+  assert(rv('kubescope', rvv).op === 'use' && rv('kubescope', rvv).fix_run === '0123456789ab' && rv('kubescope', rvv).comments[0].id === 3, '댓글로 다시 쓰기: 수정안 id 와 댓글');
+  assert(rv('slack', rvv).op === 'deny' && rv('kubescope', rvv, 'viewer').op === 'deny', '댓글로 다시 쓰기는 KubeScope 의 operator 만');
+  assert(['0123456789ab', '{', '{"fix":"../x","comments":[{"id":1}]}', '{"fix":"0123456789ab","comments":[]}'].every(v => rv('kubescope', v).op === 'deny'), '댓글로 다시 쓰기: 틀린 값');
   const rw = req({ id: 'act_fix_rework', value: '0123456789ab' });
   assert(rw.op === 'rework' && rw.fix_run === '0123456789ab' && req({ id: 'act_fix_rework', value: 'x' }).op === 'deny', '다시 고치기: 수정안 id');
   assert(run(codeOf(fx, '버튼 정리'), { platform: 'slack', role: 'viewer', action: { id: 'act_fix_rework', value: '0123456789ab' } })[0].json.op === 'deny', 'viewer 는 다시 고치기 못 누름');

@@ -26,7 +26,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const ev = $json;\nconst id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');\nlet op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify)$/.test(id) ? 'use' : 'unknown', note = '';\nif (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }\nelse if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }\nelse if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }\nelse if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }\nreturn [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? value : null } }];"
+        "jsCode": "const ev = $json;\nconst id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');\nlet op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';\n// 댓글로 다시 쓰기: 값이 수정안 id 와 고른 댓글이다 (초안 댓글은 KubeScope 에만 있다). 댓글의 모양은 agent 가 다시 확인한다\nlet run = value, comments = null;\nif (id === 'act_fix_revise') {\n  let v = null;\n  try { v = JSON.parse(value); } catch (e) { v = null; }\n  run = String(v?.fix ?? '');\n  comments = Array.isArray(v?.comments) ? v.comments.slice(0, 20) : [];\n}\nif (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }\nelse if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }\nelse if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }\nelse if (comments && ev.platform !== 'kubescope') { op = 'deny'; note = '댓글로 다시 쓰기는 KubeScope 수정안 화면에서 합니다.'; }\nelse if (comments && !comments.length) { op = 'deny'; note = '고른 댓글이 없습니다.'; }\nelse if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(run)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }\nreturn [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments } }];"
       }
     },
     {
@@ -262,7 +262,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id }) }}",
+        "jsonBody": "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id, ...($json.comments ? { comments: $json.comments } : {}) }) }}",
         "options": {
           "timeout": 30000,
           "response": {

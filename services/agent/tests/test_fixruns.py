@@ -155,3 +155,25 @@ async def test_rework_ends_the_old_fix_and_queues_a_child_in_one_step(f, pool):
     from app.fixruns import Invalid
     with pytest.raises(Invalid):
         await f.press(child["id"], "act_fix_rework", "U2")
+
+
+@with_fixes
+async def test_revise_keeps_the_draft_and_comes_back_when_it_takes_too_long(f, pool):
+    c = [{"id": 3, "text": "3Gi 로"}]
+    a = await f.create(incident_id=21, kind="config", handoff=H, place=PLACE, user="U1")
+    for dst, src in (("locating", "queued"), ("writing", "locating"), ("checking", "writing")):
+        await f.move(a["id"], dst, expect=src)
+    await f.move(a["id"], "ready", expect="checking", branch=f"fix/{a['id']}", patch="+old", attempts=1, work={"commit": "c0", "app": "x"})
+    await sql(pool, "update fix_runs set notified_state = state where id = %s", a["id"])
+    with pytest.raises(ValueError):
+        await f.press(a["id"], "act_fix_revise", "U2")
+    with pytest.raises(ValueError):
+        await f.revise(a["id"], "U2", [])
+    code, row = await f.revise(a["id"], "kubescope:x", c)
+    assert code == 200 and row["state"] == "writing" and row["branch"].endswith("-r1") and row["history"][-1]["by"] == "kubescope:x"
+    assert (await f.revise(a["id"], "U2", c))[0] == 409  # 두 번째는 통하지 않는다
+    await sql(pool, "update fix_runs set state_at = now() - interval '1 hour' where id = %s", a["id"])
+    assert [m["state"] for m in await f.overdue()] == ["ready"]
+    row = await f.get(a["id"])
+    assert row["branch"] == f"fix/{a['id']}" and row["patch"] == "+old" and row["work"] == {"commit": "c0", "app": "x", "revisions": 1}
+    assert "앞 초안" in row["error"] and row["notified_state"] is None  # 알린 적 있는 준비됨이어도 다시 알린다

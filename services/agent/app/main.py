@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
 from . import handoff as fixhandoff  # noqa: E402
-from . import aftermerge, codecheck, codefix, fixwork, progress, retro  # noqa: E402
+from . import aftermerge, codecheck, codefix, fixwork, progress, retro, revise  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
@@ -281,13 +281,31 @@ def _source(w: dict[str, Any]) -> Source:
 
 
 async def _fix_fail(state: Any, run: dict[str, Any], error: str, **fields: Any) -> None:
-    """끝내고 fix/ 브랜치를 지운다 (만들었으면)."""
+    """끝내고 fix/ 브랜치를 지운다 (만들었으면). 댓글로 다시 쓰던 중이면 끝내지 않고 앞 초안으로 돌아간다."""
+    if revise.active(run):
+        w = fields.get("work") or run["work"]
+        moved = await state.fixes.move(run["id"], "ready", expect=run["state"], note="앞 초안으로 돌아감", **revise.restore(run, error, w))
+        if moved and state.fix_tools:
+            for b in revise.branches(run, old=False):
+                await fixwork.discard_branch(state.fix_tools[1], run["connection"], b)
+        return
     await state.fixes.move(run["id"], "failed", expect=run["state"], error=error[:1000], **fields)
     w = fields.get("work") or run.get("work") or {}
     if w.get("commit") and state.fix_tools:
         await fixwork.discard_branch(state.fix_tools[1], run["connection"], run["branch"])
         if w.get("repro_commit"):
             await fixwork.discard_branch(state.fix_tools[1], run["connection"], f"{run['branch']}-repro")
+
+
+async def _fix_ready(state: Any, run: dict[str, Any], note: str) -> dict[str, Any] | None:
+    """검사를 모두 통과했다 → ready. 댓글로 다시 쓴 것이면 앞 초안의 브랜치를 지운다."""
+    if not revise.active(run):
+        return await state.fixes.move(run["id"], "ready", expect="waiting_ci", note=note)
+    moved = await state.fixes.move(run["id"], "ready", expect="waiting_ci", note=f"댓글로 다시 씀 · {note}", **revise.finish(run))
+    if moved:
+        for b in revise.branches(run, new=False):
+            await fixwork.discard_branch(state.fix_tools[1], run["connection"], b)
+    return moved
 
 
 async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
@@ -310,10 +328,10 @@ async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
     try:
         while attempts < settings.fix_max_attempts:
             attempts += 1
-            resp = await g._llm(ctx, "fix_write", model=settings.fix_model, effort=settings.fix_effort, system=fixwork.WRITE_SYSTEM,
-                                messages=[{"role": "user", "content": fixwork.prompt(run["handoff"], run["path"], w["source"]["kind"],
-                                                                                      w.get("app", ""), text, feedback)}],
-                                output_config={"format": {"type": "json_schema", "schema": fixwork.WRITE_SCHEMA}})
+            resp = await g._llm(ctx, "fix_write", model=settings.fix_model, effort=settings.fix_effort, system=revise.system(fixwork.WRITE_SYSTEM, run),
+                                messages=[{"role": "user", "content": revise.prompt(fixwork.prompt(run["handoff"], run["path"], w["source"]["kind"],
+                                                                                                   w.get("app", ""), text, feedback), run, fixwork.mask)}],
+                                output_config={"format": {"type": "json_schema", "schema": revise.schema(fixwork.WRITE_SCHEMA, run)}})
             if resp.stop_reason == "refusal":
                 feedback = "모델이 이 수정안을 쓰지 않았습니다"
                 break
@@ -333,6 +351,7 @@ async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
             reason = " ".join(str(out.get("reason") or "").split())[:200]
             base_commit, commit = await fixwork.commit(gw, run["connection"], w["base_branch"], run["branch"], run["path"], proposed,
                                                        f"{' '.join(str(out.get('title') or '').split())[:80] or reason} (kube-chatops 수정안 {run['id']})")
+            w.update(revise.replies(out, run, fixwork.mask))
             w.update(reason=reason, title=" ".join(str(out.get("title") or "").split())[:80], changes=[c.text() for c in r.changes], impact=r.impact, base_commit=base_commit, commit=commit,
                      cost_usd=round(float(w.get("cost_usd") or 0) + ctx.usage.cost_usd, 6))
             return await fixes.move(run["id"], "checking", expect="writing", note=f"시도 {attempts}", attempts=attempts, base_sha=sha,
@@ -376,9 +395,9 @@ async def _fix_write_code(state: Any, run: dict[str, Any]) -> dict[str, Any] | N
     try:
         while attempts < settings.fix_max_attempts:
             attempts += 1
-            resp = await g._llm(ctx, "fix_write", model=settings.fix_model, effort=settings.fix_effort, system=codefix.WRITE_SYSTEM,
-                                messages=[{"role": "user", "content": codefix.prompt(run["handoff"], run["path"], listing, contents, feedback)}],
-                                output_config={"format": {"type": "json_schema", "schema": codefix.WRITE_SCHEMA}})
+            resp = await g._llm(ctx, "fix_write", model=settings.fix_model, effort=settings.fix_effort, system=revise.system(codefix.WRITE_SYSTEM, run),
+                                messages=[{"role": "user", "content": revise.prompt(codefix.prompt(run["handoff"], run["path"], listing, contents, feedback), run, fixwork.mask)}],
+                                output_config={"format": {"type": "json_schema", "schema": revise.schema(codefix.WRITE_SCHEMA, run)}})
             if resp.stop_reason == "refusal":
                 feedback = "모델이 이 수정안을 쓰지 않았습니다"
                 break
@@ -411,6 +430,7 @@ async def _fix_write_code(state: Any, run: dict[str, Any]) -> dict[str, Any] | N
             for path, (_, new) in sorted(changed.items()):
                 b0, commit = await fixwork.commit(gw, conn, w["base_branch"], run["branch"], path, new, msg)
                 base_commit = base_commit or b0
+            w.update(revise.replies(out, run, fixwork.mask))
             w.update(reason=reason, title=" ".join(str(out.get("title") or "").split())[:80], changes=sorted(changed), tests=names, repro_commit=repro_commit, commit=commit, base_commit=base_commit,
                      phase="repro", file_shas={p: shas.get(p) for p, (old, _) in changed.items()},
                      impact=[f"반영: 이미지 빌드 → 배포 저장소 digest 갱신 → {w.get('app')} 롤아웃"],
@@ -581,6 +601,9 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
     if run is None or run["state"] in progress.TERMINAL:
         return 200, {"fix_run": fix_id, "skipped": True}
     if not settings.fix_enabled or state.fix_blocked or state.fix_tools is None:
+        if revise.active(run):  # 통과한 앞 초안까지 버리지 않는다
+            await _fix_fail(state, run, state.fix_blocked or "수정 기능이 꺼져 있습니다")
+            return 200, {"fix_run": fix_id, "state": "ready"}
         await fixes.move(fix_id, "stopped", expect=run["state"], note=state.fix_blocked or "수정 기능이 꺼짐")
         return 200, {"fix_run": fix_id, "state": "stopped"}
     argo, gw, dry = state.fix_tools
@@ -599,7 +622,7 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                     break
                 o = cf.owner
                 work = {"app": o.app, "base_branch": cf.branch, "prefix": cf.prefix, "image": cf.image, "checks": list(cf.checks),
-                        "owner": {"kind": o.kind, "namespace": o.namespace, "name": o.name}}
+                        "owner": {"kind": o.kind, "namespace": o.namespace, "name": o.name}, **revise.carry(run)}
                 try:
                     run = await fixes.move(fix_id, "writing", expect="locating", note=f"{o.app} → {cf.repo}/{cf.prefix}",
                                            connection=cf.connection, repo=cf.repo, path=cf.prefix,
@@ -615,7 +638,7 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                     break
                 s = found.source
                 work = {"app": found.owner.app, "base_branch": found.branch,
-                        "source": {"kind": s.kind, "repo": s.repo, "path": s.path, "revision": s.revision, "position": s.position}}
+                        "source": {"kind": s.kind, "repo": s.repo, "path": s.path, "revision": s.revision, "position": s.position}, **revise.carry(run)}
                 try:
                     run = await fixes.move(fix_id, "writing", expect="locating", note=f"{found.owner.app} → {found.repo}/{found.path}",
                                            connection=found.connection, repo=found.repo, path=found.path, base_sha=found.base_sha,
@@ -652,7 +675,7 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 if result == "failure":
                     run = await _fix_retry(state, run, why)
                     continue
-                run = await fixes.move(fix_id, "ready", expect="waiting_ci", note="재현 테스트: 고치기 전 실패 → 고친 뒤 통과")
+                run = await _fix_ready(state, run, "재현 테스트: 고치기 전 실패 → 고친 뒤 통과")
             elif st == "waiting_ci":
                 checks = ((await gw.connections()).get(run["connection"]) or {}).get("checks") or []
                 result, why = await fixwork.ci_result(gw, run["connection"], run["work"]["commit"], checks)
@@ -661,7 +684,7 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 if result == "failure":
                     run = await _fix_retry(state, run, why)
                     continue
-                run = await fixes.move(fix_id, "ready", expect="waiting_ci", note="판정 검사 통과")
+                run = await _fix_ready(state, run, "판정 검사 통과")
             elif st in ("pr_open", "reverting"):
                 n = run.get("pr_number") if st == "pr_open" else (run.get("work") or {}).get("revert_pr")
                 if not n:
@@ -678,9 +701,11 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                     break
                 if outcome == "closed":
                     await fixes.move(fix_id, "discarded", expect="pr_open", note=f"PR #{n} 이 병합 없이 닫힘")
-                    await fixwork.discard_branch(gw, run["connection"], run["branch"])
+                    for b in (run["branch"], *revise.leftovers(run)):
+                        await fixwork.discard_branch(gw, run["connection"], b)
                     break
-                await fixwork.discard_branch(gw, run["connection"], run["branch"])
+                for b in (run["branch"], *revise.leftovers(run)):
+                    await fixwork.discard_branch(gw, run["connection"], b)
                 run = await fixes.move(fix_id, "merged", expect="pr_open", note=f"PR #{n} 병합", work={**run["work"], "merge_commit": merge})
             elif st == "merged":
                 # 설정 수정은 이미지를 만들지 않는다. 코드는 main 의 빌드(시험 → 이미지 → 배포 저장소 digest)를 기다린다
@@ -978,7 +1003,8 @@ async def fixes_get(fix_id: str, request: Request) -> dict:
 async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
     body = await request.json()
     try:
-        code, out = await request.app.state.fixes.press(fix_id, str(body.get("action_id") or ""), str(body.get("user_id") or ""))
+        fixes, action, user = request.app.state.fixes, str(body.get("action_id") or ""), str(body.get("user_id") or "")
+        code, out = await (fixes.revise(fix_id, user, body.get("comments")) if action == progress.REVISE else fixes.press(fix_id, action, user))
     except FixInvalid as e:
         raise HTTPException(400, str(e)) from None
     except Busy as e:
@@ -995,10 +1021,12 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
             out = await _fix_open_revert(request.app.state, gw, out, str(body.get("user_id") or ""))
         elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다
             await fixwork.discard_branch(gw, out["connection"], out["branch"])
+            for b in revise.leftovers(out):  # 다시 쓴 적이 있으면 앞 초안의 브랜치도
+                await fixwork.discard_branch(gw, out["connection"], b)
             if (out.get("work") or {}).get("repro_commit"):  # 코드 수정의 재현 브랜치 (검사 중에 버려도)
                 await fixwork.discard_branch(gw, out["connection"], f"{out['branch']}-repro")
     # 다시 만들기는 처음부터, PR·되돌리기 PR 은 병합을 기다리는 진행기로: 같은 수정안을 대기열에 다시 넣는다
-    if out["state"] in ("queued", "verifying") or (out["state"] == "pr_open" and out.get("pr_number")) or \
+    if out["state"] in ("queued", "writing", "verifying") or (out["state"] == "pr_open" and out.get("pr_number")) or \
             (out["state"] == "reverting" and (out.get("work") or {}).get("revert_pr")):
         await request.app.state.jobs.enqueue(thread_id=f"fix:{out['id']}:{len(out['history'])}", priority=settings.fix_job_priority,
                                              request={"fix_run": out["id"]}, context={}, key=None, kind="fix")

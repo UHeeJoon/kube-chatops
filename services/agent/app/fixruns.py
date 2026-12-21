@@ -24,7 +24,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from . import progress as pg
-from . import retro
+from . import retro, revise
 
 log = logging.getLogger("agent.fixruns")
 
@@ -194,7 +194,8 @@ class FixRuns:
         if bad:
             raise ValueError(f"바꿀 수 없는 칸: {sorted(bad)}")
         fields = {k: Jsonb(v) if isinstance(v, dict | list) else v for k, v in fields.items()}
-        sets = "".join(f", {k} = %({k})s" for k in fields)
+        # 들렀다 돌아온 상태(준비됨 → 다시 쓰기 → 준비됨)도 새로 알린다: 그 사이를 알리기 전에 돌아올 수 있다
+        sets = ", notified_state = nullif(notified_state, %(dst)s)" + "".join(f", {k} = %({k})s" for k in fields)
         entry = {"to": dst, **({"note": note[:300]} if note else {}), **({"by": by[:64]} if by else {})}
         params = {"id": check_id(fix_id), "dst": dst, "srcs": sorted(srcs), "entry": Jsonb([entry]), **fields}
         try:
@@ -215,6 +216,8 @@ class FixRuns:
             raise Invalid("모르는 버튼입니다")
         if action_id == pg.REWORK:  # 새 진행 글을 먼저 올려야 한다
             raise Invalid("다시 고치기는 /fixes/{id}/rework 로 누릅니다")
+        if action_id == pg.REVISE:  # 댓글이 함께 와야 한다
+            raise Invalid("댓글로 다시 쓰기에는 고른 댓글이 있어야 합니다")
         row = await self.move(fix_id, pg.BUTTON_TO[action_id], expect=pg.BUTTON_FROM[action_id], by=user, note=pg.BUTTON_LABELS[action_id])
         if row:
             return 200, row
@@ -222,6 +225,23 @@ class FixRuns:
         if cur is None:
             return 404, {"error": "없는 수정안입니다"}
         return 409, {"error": f"지금은 누를 수 없습니다 ({pg.STATES[cur['state']].label})", "state": cur["state"]}
+
+    async def revise(self, fix_id: Any, user: str, comments: Any) -> tuple[int, dict[str, Any]]:
+        """[댓글로 다시 쓰기]: 지금 초안을 두고(work.kept) 새 브랜치에 다시 쓴다. press 와 같은 모양으로 답한다."""
+        picked = revise.comments(comments)
+        if picked is None:
+            raise Invalid("고른 댓글의 모양이 틀렸습니다")
+        cur = await self.get(fix_id)
+        if cur is None:
+            return 404, {"error": "없는 수정안입니다"}
+        if not revise.can(cur):
+            why = f"다시 쓰기는 {revise.MAX_REVISIONS}번까지입니다" if cur["state"] == "ready" else pg.STATES[cur["state"]].label
+            return 409, {"error": f"지금은 다시 쓸 수 없습니다 ({why})", "state": cur["state"]}
+        n = len(picked)
+        row = await self.move(fix_id, "writing", expect="ready", by=user, note=f"댓글 {n}개로 다시 쓰기", **revise.start(cur, picked))
+        if row:  # 두 번 눌러도 한 번만: 둘째는 ready 가 아니라 옮기지 못한다
+            return 200, row
+        return 409, {"error": "그 사이 상태가 바뀌었습니다"}
 
     async def rework(self, fix_id: Any, user: str, place: Any) -> tuple[int, dict[str, Any]]:
         """[다시 고치기]: 나아지지 않은 수정안을 reworked(끝) 로 옮기고, 분석의 다음 인계서로 새 수정안을 만든다 (한 트랜잭션).
@@ -266,8 +286,11 @@ class FixRuns:
                     await conn.execute("update fix_runs set error = %s, notified_state = null, updated_at = now() where id = %s and state = %s and error is null",
                                        (f"{pg.STATES[r['state']].label} · 오래 그대로입니다", r["id"], r["state"]))
                 continue
-            moved = await self.move(r["id"], dst, expect=r["state"], note=f"{pg.STATES[r['state']].label} 에서 제한 시간을 넘김",
-                                    error=f"{pg.STATES[r['state']].label} 에서 제한 시간을 넘겼습니다")
+            why, fields = f"{pg.STATES[r['state']].label} 에서 제한 시간을 넘겼습니다", {}
+            cur = await self.get(r["id"]) if r["state"] in revise.WRITING else None
+            if cur and cur["state"] == r["state"] and revise.active(cur):  # 다시 쓰기가 늦으면 앞 초안으로
+                dst, fields = "ready", revise.restore(cur, why)
+            moved = await self.move(r["id"], dst, expect=r["state"], note=f"{pg.STATES[r['state']].label} 에서 제한 시간을 넘김", **{"error": why, **fields})
             if moved:
                 out.append(moved)
         return out
