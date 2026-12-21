@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import aftermerge
+from . import aftermerge, revise
 
 
 @dataclass(frozen=True)
@@ -38,13 +38,13 @@ _END = " failed stopped"  # 어느 진행 상태에서든 갈 수 있는 곳: �
 STATES: dict[str, State] = {
     "queued": _s("수정안을 만들려고 줄 섬", "locating expired" + _END, limit=60),
     "locating": _s("고칠 파일을 찾는 중", "writing not_target" + _END, limit=10),
-    "writing": _s("수정안을 쓰는 중", "checking failed" + _END, limit=15),
+    "writing": _s("수정안을 쓰는 중", "checking ready" + _END, limit=15),
     # 쓴 직후부터 글에 바뀌는 줄을 보여 주고 [버리기] 를 붙인다 (사람은 검사를 기다리지 않고 이 안으로 갈지 정한다)
     "checking": _s("수정안을 검사하는 중", "writing waiting_ci ready discarded" + _END, limit=15, buttons=("act_fix_discard",)),
     # CI: 설정은 fix/<id> 한 번, 코드는 재현(fix/<id>-repro, 실패해야 함) → 수정(fix/<id>, 통과해야 함)
     "waiting_ci": _s("저장소 CI 결과를 기다리는 중", "waiting_ci writing ready discarded" + _END, limit=45, poll=60, buttons=("act_fix_discard",)),
-    "ready": _s("준비됨 · PR 을 올릴지 정해 주세요", "pr_open discarded file_changed expired" + _END, limit=24 * 60,
-                buttons=("act_fix_pr", "act_fix_discard")),
+    "ready": _s("준비됨 · PR 을 올릴지 정해 주세요", "pr_open discarded file_changed expired writing" + _END, limit=24 * 60,
+                buttons=("act_fix_pr", "act_fix_discard", "act_fix_revise")),
     "file_changed": _s("그 사이 파일이 바뀌어 PR 을 올리지 않음", "queued discarded expired", limit=24 * 60, buttons=("act_fix_retry", "act_fix_discard")),
     # PR 을 올린 뒤에도 [버리기]: fix 브랜치를 지우면 GitHub 이 열린 PR 을 닫는다
     "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed" + _END, limit=7 * 24 * 60, poll=600, notify_once=True,
@@ -72,22 +72,25 @@ STATES: dict[str, State] = {
 }
 
 BUTTON_LABELS = {"act_fix_pr": "PR 올리기", "act_fix_discard": "버리기", "act_fix_retry": "다시 만들기", "act_fix_revert": "되돌리기",
-                 "act_fix_rework": "다시 고치기", "act_fix_reverify": "다시 확인"}
+                 "act_fix_rework": "다시 고치기", "act_fix_reverify": "다시 확인", "act_fix_revise": "댓글로 다시 쓰기"}
 # 누르기 전 확인 문구 (Slack 진행 글은 n8n 이 같은 문구를 쓴다. KubeScope 수정안 화면은 이것을 받는다)
 BUTTON_CONFIRM = {"act_fix_pr": "이 수정안을 PR 로 올립니다. 병합 전에는 아무것도 바뀌지 않습니다.",
                   "act_fix_discard": "이 수정안과 fix 브랜치를 버립니다. 올린 PR 이 있으면 함께 닫힙니다.", "act_fix_retry": "바뀐 파일을 기준으로 수정안을 처음부터 다시 만듭니다.",
                   "act_fix_revert": "반영한 변경을 되돌리는 PR 을 올립니다.",
                   "act_fix_rework": "원인 분석을 바탕으로 새 수정안을 만듭니다. 만든 뒤 PR 을 올릴지 다시 정합니다.",
-                  "act_fix_reverify": "지금 자료로 반영 결과를 다시 봅니다. 기준을 지키면 ‘나아짐’ 으로 바뀝니다. 저장소는 바꾸지 않습니다."}
+                  "act_fix_reverify": "지금 자료로 반영 결과를 다시 봅니다. 기준을 지키면 ‘나아짐’ 으로 바뀝니다. 저장소는 바꾸지 않습니다.",
+                  "act_fix_revise": "고른 댓글로 초안을 다시 쓰고 검사합니다. 통과하지 못하면 지금 초안을 그대로 둡니다. PR 은 올리지 않습니다."}
 # 버튼을 누를 수 있는 상태 (누른 순간 다시 확인한다. 글이 늦게 고쳐졌거나 두 곳에서 눌러도 한 번만 통한다)
 BUTTON_FROM = {"act_fix_pr": frozenset({"ready"}), "act_fix_discard": frozenset({"checking", "waiting_ci", "ready", "file_changed", "pr_open", "not_improved"}),
                "act_fix_retry": frozenset({"file_changed"}), "act_fix_revert": frozenset({"not_improved"}), "act_fix_rework": frozenset({"not_improved"}),
-               "act_fix_reverify": frozenset({"not_improved"})}
-BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting", "act_fix_rework": "reworked", "act_fix_reverify": "verifying"}
+               "act_fix_reverify": frozenset({"not_improved"}), "act_fix_revise": frozenset({"ready"})}
+BUTTON_TO = {"act_fix_pr": "pr_open", "act_fix_discard": "discarded", "act_fix_retry": "queued", "act_fix_revert": "reverting", "act_fix_rework": "reworked", "act_fix_reverify": "verifying", "act_fix_revise": "writing"}
 MAX_ATTEMPTS = 3  # 쓰기 시도 (CI 실패 포함)
 MAX_REWORKS = 2  # 사건 하나에 다시 고치기 (처음 수정안까지 3번)
 # 새 진행 글을 먼저 올려야 하는 버튼: n8n 이 [수정안 만들기] 처럼 글을 올리고 /fixes/{id}/rework 로 보낸다 (press 로는 못 누름)
 REWORK = "act_fix_rework"
+# 고른 댓글이 함께 와야 하는 버튼: KubeScope 수정안 화면에만 보낸다 (Slack 에는 초안 댓글이 없다)
+REVISE = "act_fix_revise"
 
 
 def can_rework(run: dict[str, Any]) -> bool:
@@ -97,7 +100,7 @@ def can_rework(run: dict[str, Any]) -> bool:
 
 
 def buttons_for(run: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(b for b in STATES[run["state"]].buttons if b != REWORK or can_rework(run))
+    return tuple(b for b in STATES[run["state"]].buttons if (b != REWORK or can_rework(run)) and (b != REVISE or revise.can(run)))
 
 assert all(n in STATES for s in STATES.values() for n in s.next), "모르는 상태로 가는 길"
 assert BUTTON_CONFIRM.keys() == BUTTON_LABELS.keys(), "확인 문구 없는 버튼"
@@ -155,7 +158,7 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         "pr_number": run.get("pr_number"),
         # 바꾼 내용 (쓴 직후부터 Slack 본문에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
-        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in buttons_for(run)],
+        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in buttons_for(run) if b != REVISE],
         # 나아지지 않은 원인 분석과 이어진 시도 (n8n 이 진행 글에, KubeScope 가 수정안 화면에)
         "retro": retro_view(run),
         "previous": [p.get("id") for p in (run.get("handoff") or {}).get("previous") or []],
@@ -199,6 +202,7 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         if step["at"]:
             history.append(step)
     by = str(run.get("created_by") or "")
+    review = w.get("review") or {}
     return {
         "id": run["id"],
         "state": run["state"],
@@ -229,6 +233,8 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "report": report(run),
         "previous": [p.get("id") for p in h.get("previous") or [] if p.get("id")],
         "next": w.get("next") or "",
+        # 댓글로 다시 쓴 수정안에만: 옛 KubeScope 는 모르는 칸을 거절한다
+        **({"review": {"round": review["round"], "replies": review["replies"]}} if review.get("replies") else {}),
         "created_by": by if _BY.match(by) else "",
         "created_at": created,
     }
@@ -243,7 +249,10 @@ def report(run: dict[str, Any]) -> dict[str, Any]:
     모델 글은 인계서를 만들 때 이미 가리고 자른 것만 쓴다."""
     h, w = run.get("handoff") or {}, run.get("work") or {}
     st = run["state"]
-    reached = {x.get("to") for x in run.get("history") or []}
+    steps = [x.get("to") for x in run.get("history") or []]
+    if revise.active(run) and "ready" in steps:  # 댓글로 다시 쓰는 중: 앞 초안의 검사 결과는 세지 않는다
+        steps = steps[len(steps) - steps[::-1].index("ready"):]
+    reached = set(steps)
     after_ci = bool(reached & {"ready", "pr_open", "merged"})
     if (run.get("kind") or "config") == "config":
         names = ", ".join(str(c) for c in (w.get("checks") or [])[:6])

@@ -2016,13 +2016,23 @@ W = WF["fix"]
 FIX_REQ = """
 const ev = $json;
 const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
-let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify)$/.test(id) ? 'use' : 'unknown', note = '';
+let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';
+// 댓글로 다시 쓰기: 값이 수정안 id 와 고른 댓글이다 (초안 댓글은 KubeScope 에만 있다). 댓글의 모양은 agent 가 다시 확인한다
+let run = value, comments = null;
+if (id === 'act_fix_revise') {
+  let v = null;
+  try { v = JSON.parse(value); } catch (e) { v = null; }
+  run = String(v?.fix ?? '');
+  comments = Array.isArray(v?.comments) ? v.comments.slice(0, 20) : [];
+}
 if (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }
 else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
 else if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }
-else if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(value)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
-return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? value : null } }];
+else if (comments && ev.platform !== 'kubescope') { op = 'deny'; note = '댓글로 다시 쓰기는 KubeScope 수정안 화면에서 합니다.'; }
+else if (comments && !comments.length) { op = 'deny'; note = '고른 댓글이 없습니다.'; }
+else if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(run)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
+return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments } }];
 """
 FIX_RENDER = """
 // 진행 이벤트 → 진행 글 (머리 한 줄, 바꾼 내용 한 문장(머리말 없이), 바뀐 곳, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
@@ -2143,7 +2153,7 @@ fix = workflow(W, "WF-07 fix (수정안)", [
          "={{ JSON.stringify({ channel: $json.channel, ts: $json.ts, text: $json.text }) }}", "gateway"),
     if_true(W, "고르기?", (660, 450), "={{ $json.op === 'use' }}"),
     http(W, "버튼 전달", (880, 450), "POST", "={{ '" + AGENT + "/fixes/' + $json.fix_run + '/use' }}",
-         "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id }) }}", "agent", timeout_ms=30000),
+         "={{ JSON.stringify({ action_id: $json.action.id, user_id: $json.user_id, ...($json.comments ? { comments: $json.comments } : {}) }) }}", "agent", timeout_ms=30000),
     code(W, "고르기 결과", (1100, 450), FIX_USE_RESULT),
     if_true(W, "고름?", (1320, 450), "={{ $json.ok }}"),
     http(W, "고르기 실패 답장", (1540, 550), "POST", f"{GATEWAY}/slack/post",
