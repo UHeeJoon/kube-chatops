@@ -51,6 +51,8 @@ FREE = {"runbook__search_runbooks"}
 # 지난 사건 기록. 다른 네임스페이스의 사건이 섞이지 않게 Toolbox 가 인자 namespaces 를 묻는 사람의 범위로 덮어쓴다 (모델이 무엇을 넣든).
 # 12-04 까지는 통째로 막았는데, 프롬프트는 "지난 일은 사건 기록으로 답하라" 고 해서 KubeScope 질문에서 "사건 기록 도구가 없다" 는 답이 나왔다.
 INCIDENT = {"runbook__similar_incidents", "runbook__recent_incidents", "runbook__incident_lookup", "runbook__get_document"}
+# 알림 목록과 알림 규칙. 봇 권한이면 mcp-observe 가 거른 그대로, 위임이면 namespace 를 묻는 사람의 범위 안으로.
+ALERT_TOOLS = {"prometheus__list_firing_alerts", "prometheus__get_alert_rule"}
 # Hubble 지표는 namespace 라벨이 Hubble 파드의 것이다. 흐름의 네임스페이스는 이 라벨들에 있다 (프롬프트가 안내하는 조회도 이 모양).
 NS_LABELS = ("namespace", "source_namespace", "destination_namespace")
 
@@ -66,7 +68,7 @@ def usable(name: str, scope: AgentScope, bot: bool = False) -> bool:
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
         return True
-    if bot and (name in INCIDENT or name == "prometheus__list_firing_alerts"):
+    if bot and (name in INCIDENT or name in ALERT_TOOLS):
         return True
     if name in INCIDENT:
         return bool(scope.namespaces)
@@ -77,7 +79,7 @@ def usable(name: str, scope: AgentScope, bot: bool = False) -> bool:
         return bool(getattr(scope, BY_ARG[name]))
     if name in ("prometheus__query_instant", "prometheus__query_range"):
         return bool(scope.metrics)
-    if name == "prometheus__list_firing_alerts":
+    if name in ALERT_TOOLS:
         return bool(scope.namespaces)
     return False
 
@@ -88,7 +90,7 @@ def check(name: str, args: dict[str, Any], scope: AgentScope, bot: bool = False)
     server = name.partition("__")[0]
     if server == "kubescope" or name in FREE:
         return None
-    if bot and (name in INCIDENT or name == "prometheus__list_firing_alerts"):  # 알림이 뜨는 곳은 mcp-observe 가 정한다 (ALERT_NAMESPACES)
+    if bot and (name in INCIDENT or name in ALERT_TOOLS):  # 알림이 뜨는 곳은 mcp-observe 가 정한다 (ALERT_NAMESPACES)
         return None
     if name in INCIDENT:
         return None if scope.namespaces else "묻는 사람은 사건 기록을 볼 수 있는 네임스페이스가 없습니다."
@@ -101,7 +103,7 @@ def check(name: str, args: dict[str, Any], scope: AgentScope, bot: bool = False)
         return None if ns in getattr(scope, kind) else _deny(ns, kind)
     if name in ("prometheus__query_instant", "prometheus__query_range"):
         return promql_outside(str(args.get("query") or ""), scope.metrics)
-    if name == "prometheus__list_firing_alerts":
+    if name in ALERT_TOOLS:
         ns = args.get("namespace")
         if not ns:
             return "묻는 사람의 권한으로는 namespace 를 지정해야 합니다. 볼 수 있는 곳: " + _list(scope.namespaces)

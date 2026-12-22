@@ -1,4 +1,4 @@
-//! Prometheus 도구: query_instant, query_range, list_firing_alerts (`/prometheus/mcp`).
+//! Prometheus 도구: query_instant, query_range, list_firing_alerts, get_alert_rule (`/prometheus/mcp`).
 //!
 //! 응답은 한 덩어리로 받아 필요한 것만 빌려 읽는다. 라벨은 `RawValue` 그대로 결과에 쓴다 (파싱·복사 없음).
 //! 시계열 개수는 `Vec<&RawValue>` 로 세고, 보여 줄 20개만 파싱한다.
@@ -19,7 +19,7 @@ use crate::common::{
 };
 use crate::promql::check_query;
 
-pub const TOOLS: [&str; 3] = ["query_instant", "query_range", "list_firing_alerts"];
+pub const TOOLS: [&str; 4] = ["query_instant", "query_range", "list_firing_alerts", "get_alert_rule"];
 const MAX_ALERTS: usize = 50;
 
 pub struct PromConfig {
@@ -66,6 +66,15 @@ pub struct RangeArgs {
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct AlertsArgs {
     /// 이 네임스페이스의 알림만 (생략하면 볼 수 있는 곳 전부)
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct RuleArgs {
+    /// 알림 이름 (alertname). 예: AnomalyBaselineDrift
+    pub name: String,
+    /// 이 네임스페이스의 규칙만 (생략하면 볼 수 있는 곳 전부)
     #[serde(default)]
     pub namespace: Option<String>,
 }
@@ -280,6 +289,98 @@ fn alerts_json(body: &[u8], visible: &[String], only: Option<&str>) -> ToolResul
     to_json(&serde_json::json!({ "count": count, "alerts": out }))
 }
 
+const MAX_RULE_ALERTS: usize = 10;
+const MAX_ANNOTATION: usize = 600;
+
+/// 규칙이 가리키는 네임스페이스: 규칙 라벨, 울린 알림의 라벨, 식 안의 `namespace="x"`.
+fn rule_namespaces(rule: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: Option<&str>| {
+        if let Some(n) = n.filter(|n| !n.is_empty())
+            && !out.iter().any(|o| o == n)
+        {
+            out.push(n.to_string());
+        }
+    };
+    add(rule.pointer("/labels/namespace").and_then(serde_json::Value::as_str));
+    for a in rule.get("alerts").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        add(a.pointer("/labels/namespace").and_then(serde_json::Value::as_str));
+    }
+    let query = rule.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
+    if let Some(re) = NS_IN_EXPR.as_ref() {
+        for cap in re.captures_iter(query) {
+            add(cap.get(1).map(|m| m.as_str()));
+        }
+    }
+    out
+}
+
+static NS_IN_EXPR: std::sync::LazyLock<Option<regex::Regex>> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:^|[{,\s])namespace\s*=\s*"([^"]+)""#).ok());
+
+fn clip_str(v: Option<&serde_json::Value>, n: usize) -> Option<String> {
+    v.and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(|s| s.chars().take(n).collect())
+}
+
+/// `/api/v1/rules` → 이름이 같은 알림 규칙. 볼 수 있는 네임스페이스와 겹치는 규칙만, 울린 알림도 볼 수 있는 것만.
+fn rules_json(body: &[u8], name: &str, visible: &[String], only: Option<&str>) -> ToolResult {
+    let d: serde_json::Value = parse_str(data(body)?.get(), "Prometheus")?;
+    let mut found = 0usize;
+    let mut out = Vec::new();
+    for g in d.get("groups").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        for r in g.get("rules").and_then(serde_json::Value::as_array).into_iter().flatten() {
+            if r.get("type").and_then(serde_json::Value::as_str) != Some("alerting")
+                || r.get("name").and_then(serde_json::Value::as_str) != Some(name)
+            {
+                continue;
+            }
+            found += 1;
+            let ns = rule_namespaces(r);
+            let seen = |n: &String| visible.iter().any(|v| v == n) && only.is_none_or(|o| o == n);
+            if !ns.iter().any(seen) {
+                continue;
+            }
+            let alerts: Vec<serde_json::Value> = r
+                .get("alerts")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|a| a.pointer("/labels/namespace").and_then(serde_json::Value::as_str).is_some_and(|n| seen(&n.to_string())))
+                .map(|a| {
+                    serde_json::json!({
+                        "state": a.get("state"), "active_at": a.get("activeAt"), "value": a.get("value"), "labels": a.get("labels"),
+                    })
+                })
+                .collect();
+            let ann = r.get("annotations");
+            let pick = |k: &str| clip_str(ann.and_then(|a| a.get(k)), MAX_ANNOTATION);
+            out.push(serde_json::json!({
+                "group": g.get("name"), "file": g.get("file"), "name": name,
+                "expr": r.get("query"),
+                "for_seconds": r.get("duration"), "keep_firing_for_seconds": r.get("keepFiringFor"),
+                "labels": r.get("labels"),
+                "title": pick("title"), "summary": pick("summary"), "description": pick("description"),
+                "impact": pick("impact"), "action": pick("action"),
+                "state": r.get("state"), "health": r.get("health"), "last_error": clip_str(r.get("lastError"), 300),
+                "last_evaluation": r.get("lastEvaluation"),
+                "active_count": alerts.len(), "active": alerts.into_iter().take(MAX_RULE_ALERTS).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    if out.is_empty() {
+        return Err(ToolError::input(if found == 0 {
+            format!("알림 규칙 '{name}' 이 없습니다. 이름(alertname)을 확인하세요")
+        } else {
+            format!("알림 규칙 '{name}' 은 조회할 수 있는 네임스페이스의 것이 아닙니다. 허용: {}", visible.join(", "))
+        }));
+    }
+    to_json(&serde_json::json!({ "count": out.len(), "rules": out }))
+}
+
+fn valid_rule_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 100 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+
 #[tool_router]
 impl Prom {
     pub fn new(http: reqwest::Client, config: PromConfig, scope: Scope, metrics: Arc<Metrics>) -> Self {
@@ -321,13 +422,19 @@ impl Prom {
         range_json(&body, step, a.minutes, self.inner.config.max_series)
     }
 
-    async fn alerts(&self, a: &AlertsArgs) -> ToolResult {
+    /// 알림을 볼 수 있는 네임스페이스: 허용 범위 + ALERT_NAMESPACES (이 프로젝트의 것)
+    fn visible(&self) -> Vec<String> {
         let mut visible: Vec<String> = self.inner.scope.list().to_vec();
         for n in &self.inner.config.alert_namespaces {
             if !visible.contains(n) {
                 visible.push(n.clone());
             }
         }
+        visible
+    }
+
+    async fn alerts(&self, a: &AlertsArgs) -> ToolResult {
+        let mut visible = self.visible();
         visible.sort();
         if let Some(ns) = a.namespace.as_deref()
             && !visible.iter().any(|v| v == ns)
@@ -336,6 +443,20 @@ impl Prom {
         }
         let body = self.api("alerts", &[]).await?;
         alerts_json(&body, &visible, a.namespace.as_deref())
+    }
+
+    async fn rule(&self, a: &RuleArgs) -> ToolResult {
+        if !valid_rule_name(&a.name) {
+            return Err(ToolError::input("name 은 알림 이름(영문·숫자·_·:, 100자까지)이어야 합니다"));
+        }
+        let visible = self.visible();
+        if let Some(ns) = a.namespace.as_deref()
+            && !visible.iter().any(|v| v == ns)
+        {
+            return Err(ToolError::input(format!("namespace '{ns}' 의 알림 규칙은 조회할 수 없습니다. 허용: {}", visible.join(", "))));
+        }
+        let body = self.api("rules", &[("type", "alert"), ("rule_name[]", &a.name)]).await?;
+        rules_json(&body, &a.name, &visible, a.namespace.as_deref())
     }
 
     #[tool(
@@ -357,6 +478,13 @@ impl Prom {
     )]
     async fn list_firing_alerts(&self, Parameters(a): Parameters<AlertsArgs>) -> String {
         instrumented(&self.inner.metrics, "list_firing_alerts", &a, self.alerts(&a)).await
+    }
+
+    #[tool(
+        description = "알림 규칙 하나의 정의와 지금 상태. 알림이 왜 울렸는지, 왜 아직 안 꺼졌는지 답할 때 쓴다.\n\n돌려주는 것: 조건 식(expr), 조건이 이어져야 하는 시간(for_seconds), 조건이 풀린 뒤에도 켜 두는 시간(keep_firing_for_seconds), 라벨, 제목·설명, 규칙 상태(inactive/pending/firing), 지금 울리는 알림(시작 시각·값). 조회가 허용된 네임스페이스의 규칙만."
+    )]
+    async fn get_alert_rule(&self, Parameters(a): Parameters<RuleArgs>) -> String {
+        instrumented(&self.inner.metrics, "get_alert_rule", &a, self.rule(&a)).await
     }
 }
 
@@ -395,7 +523,7 @@ mod tests {
             ("query_instant", "네임스페이스 인자 대신 PromQL 을 받는다. promql::check_query 가 선택마다 검사한다"),
             ("query_range", "query_instant 와 같다"),
         ];
-        let scoped = ["list_firing_alerts"];
+        let scoped = ["list_firing_alerts", "get_alert_rule"];
         for t in Prom::tool_router().list_all() {
             let has_ns = t.input_schema.get("properties").and_then(|p| p.get("namespace")).is_some();
             let name = t.name.as_ref();
@@ -407,7 +535,52 @@ mod tests {
         }
         let mut names: Vec<String> = Prom::tool_router().list_all().into_iter().map(|t| t.name.into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["list_firing_alerts", "query_instant", "query_range"]);
+        assert_eq!(names, ["get_alert_rule", "list_firing_alerts", "query_instant", "query_range"]);
+    }
+
+    #[tokio::test]
+    async fn alert_rule_rejects_outside_namespaces_and_bad_names() {
+        let s = server();
+        for ns in OUTSIDE {
+            let out = s.get_alert_rule(Parameters(RuleArgs { name: "X".into(), namespace: Some(ns.into()) })).await;
+            assert_scope_rejected("get_alert_rule", ns, &out);
+        }
+        for bad in ["", "a b", "x\"}", &"a".repeat(101)] {
+            let out = s.get_alert_rule(Parameters(RuleArgs { name: bad.into(), namespace: None })).await;
+            assert!(out.contains("알림 이름"), "{bad}: {out}");
+        }
+    }
+
+    const RULES: &str = r#"{"status":"success","data":{"groups":[
+      {"name":"anomaly","file":"/etc/rules/a.yaml","rules":[
+        {"type":"alerting","name":"AnomalyBaselineDrift","query":"anomaly_baseline_shift{namespace=\"demo\"} > 3","duration":21600,"keepFiringFor":0,
+         "labels":{"severity":"warning"},"annotations":{"title":"기준 이동","description":"설명"},"state":"firing","health":"ok",
+         "alerts":[{"labels":{"alertname":"AnomalyBaselineDrift","namespace":"demo","feature":"error_ratio"},"state":"firing","activeAt":"2026-12-22T09:27:00Z","value":"4.2"},
+                   {"labels":{"alertname":"AnomalyBaselineDrift","namespace":"sapari"},"state":"firing","activeAt":"2026-12-22T09:00:00Z","value":"9"}]},
+        {"type":"recording","name":"AnomalyBaselineDrift","query":"x"}]},
+      {"name":"other","file":"b.yaml","rules":[
+        {"type":"alerting","name":"AnomalyBaselineDrift","query":"up{namespace=\"sapari\"} == 0","duration":60,"labels":{},"annotations":{},"state":"inactive","alerts":[]}]}]}}"#;
+
+    #[test]
+    fn alert_rule_shows_only_visible_rules_and_alerts() {
+        let visible = vec!["demo".to_string(), "mlops".to_string()];
+        let out: serde_json::Value =
+            serde_json::from_str(&rules_json(RULES.as_bytes(), "AnomalyBaselineDrift", &visible, None).unwrap()).unwrap();
+        assert_eq!(out["count"], 1, "{out}");
+        let r = &out["rules"][0];
+        assert_eq!(r["for_seconds"], 21600);
+        assert_eq!(r["expr"], "anomaly_baseline_shift{namespace=\"demo\"} > 3");
+        assert_eq!(r["title"], "기준 이동");
+        assert_eq!(r["active_count"], 1, "다른 네임스페이스의 울림은 빼야 한다: {r}");
+        assert_eq!(r["active"][0]["labels"]["feature"], "error_ratio");
+        // 볼 수 없는 곳의 규칙만 있으면 거절, 없는 이름은 없다고
+        let only_sapari = rules_json(RULES.as_bytes(), "AnomalyBaselineDrift", &visible, Some("mlops")).unwrap_err();
+        let only_sapari = match only_sapari {
+            ToolError::Input(m) | ToolError::Backend(m) => m,
+        };
+        assert!(only_sapari.contains("조회할 수 있는 네임스페이스"), "{only_sapari}");
+        let (ToolError::Input(missing) | ToolError::Backend(missing)) = rules_json(RULES.as_bytes(), "Nope", &visible, None).unwrap_err();
+        assert!(missing.contains("없습니다"), "{missing}");
     }
 
     #[tokio::test]

@@ -30,6 +30,10 @@ def test_fixed_and_unknown_tools():
     assert check("newserver__anything", {}, DEMO) is not None
     assert check("prometheus__list_firing_alerts", {}, DEMO) is not None
     assert check("prometheus__list_firing_alerts", {"namespace": "demo"}, DEMO) is None
+    # 알림 규칙도 같은 규칙: 위임이면 namespace 필수, 범위 안만
+    assert check("prometheus__get_alert_rule", {"name": "X"}, DEMO) is not None
+    assert check("prometheus__get_alert_rule", {"name": "X", "namespace": "demo"}, DEMO) is None
+    assert check("prometheus__get_alert_rule", {"name": "X", "namespace": "sapari"}, DEMO) is not None
 
 
 def test_usable_hides_tools():
@@ -149,6 +153,7 @@ def test_bot_scope():
     assert check("runbook__recent_incidents", {}, s, bot=True) is None
     assert check("prometheus__list_firing_alerts", {"namespace": "mlops"}, s, bot=True) is None
     assert check("prometheus__list_firing_alerts", {}, s, bot=True) is None
+    assert check("prometheus__get_alert_rule", {"name": "X"}, s, bot=True) is None
     assert check("prometheus__list_firing_alerts", {}, s) is not None  # 위임이면 namespace 필수 (그대로)
     assert usable("runbook__similar_incidents", bot_scope(""), bot=True)
     assert not usable("k8s__get_events", bot_scope(""), bot=True)

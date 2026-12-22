@@ -70,7 +70,7 @@ def test_checks_are_capped():
 
 
 def test_every_runbook_checks_block_is_well_formed():
-    known = {"prometheus__query_instant", "prometheus__query_range", "prometheus__list_firing_alerts", "k8s__get_pod_status", "k8s__get_events",
+    known = {"prometheus__query_instant", "prometheus__query_range", "prometheus__list_firing_alerts", "prometheus__get_alert_rule", "k8s__get_pod_status", "k8s__get_events",
              "k8s__describe_deployment", "k8s__rollout_history", "loki__search_logs", "loki__error_summary", "loki__security_events", "loki__waf_blocks",
              "anomaly__detect_anomalies"}
     runbooks = Path(__file__).resolve().parents[2] / "mcp-runbook" / "runbooks"
