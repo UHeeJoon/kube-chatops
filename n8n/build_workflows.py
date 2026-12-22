@@ -2092,7 +2092,8 @@ const LABEL_CONFIRM = { act_fix_pr: '이 수정안을 PR 로 올립니다. 병�
   act_fix_reverify: '지금 자료로 반영 결과를 다시 봅니다. 기준을 지키면 ‘나아짐’ 으로 바뀝니다. 저장소는 바꾸지 않습니다.' };
 const btns = (e.buttons ?? []).filter(b => LABEL_CONFIRM[b.action_id] && /^[0-9a-f]{12}$/.test(String(b.value))).map(b => ({
   type: 'button', action_id: b.action_id, value: String(b.value), text: { type: 'plain_text', text: clip(b.text, 30) },
-  ...(b.action_id === 'act_fix_pr' || b.action_id === 'act_fix_rework' ? { style: 'primary' } : {}),
+  // 강조는 에이전트가 정한 권하는 버튼 하나 (style 이 없는 옛 에이전트면 PR 올리기만)
+  ...(('style' in b ? b.style === 'primary' : b.action_id === 'act_fix_pr') ? { style: 'primary' } : {}),
   confirm: { title: { type: 'plain_text', text: clip(b.text, 30) }, text: { type: 'mrkdwn', text: LABEL_CONFIRM[b.action_id] },
     confirm: { type: 'plain_text', text: '확인' }, deny: { type: 'plain_text', text: '취소' } } }));
 if (btns.length) blocks.push({ type: 'actions', elements: btns });

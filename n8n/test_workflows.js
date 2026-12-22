@@ -733,6 +733,13 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(/원인 분석/.test(nt) && /원인 가설이 틀림/.test(nt) && /0.97/.test(nt) && /누수가 있어/.test(nt) && /남은 횟수 2/.test(nt), '나아지지 않음: 분석·권하는 길·다음 안');
   const acts = ni.blocks.find(b => b.type === 'actions').elements.map(x => x.action_id);
   assert(acts.join() === 'act_fix_rework,act_fix_revert,act_fix_discard' && ni.blocks.find(b => b.type === 'actions').elements[0].confirm, '나아지지 않음: 다시 고치기·되돌리기·버리기, 확인 창');
+  // 강조: 에이전트가 정한 style 을 따른다 (권하는 길이 되돌리기면 되돌리기만), style 이 없는 옛 에이전트면 PR 올리기만
+  const styleOf = body => Object.fromEntries(run(codeOf(fx, '진행 글 그리기'), { body })[0].json.blocks.find(b => b.type === 'actions').elements.map(x => [x.action_id, x.style ?? '']));
+  const revertFirst = styleOf({ ...ev, state: 'not_improved', label: '반영했지만 나아지지 않음', retro: { ...retro, recommend: 'revert' },
+    buttons: [['act_fix_revert', 'primary'], ['act_fix_rework', ''], ['act_fix_discard', '']].map(([a, style]) => ({ action_id: a, text: a, value: '0123456789ab', style })) });
+  assert(revertFirst.act_fix_revert === "primary" && revertFirst.act_fix_rework === "" && revertFirst.act_fix_discard === "", '권하는 버튼만 강조 (에이전트의 style)');
+  const old = styleOf({ ...ev, state: 'ready', label: '준비됨', buttons: ['act_fix_pr', 'act_fix_discard'].map(a => ({ action_id: a, text: a, value: '0123456789ab' })) });
+  assert(old.act_fix_pr === 'primary' && old.act_fix_discard === '', 'style 이 없는 옛 에이전트: PR 올리기만 강조');
   const none = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'not_improved', label: '반영했지만 나아지지 않음', buttons: [] } })[0].json;
   assert(/분석하지 못했습니다/.test(flat(none)), '분석이 없으면 그렇게 적음');
   const done = run(codeOf(fx, '진행 글 그리기'), { body: { ...ev, state: 'reworked', label: '다시 고침 · 새 수정안으로 이어감', retro, next: 'ffeeddccbbaa', buttons: [] } })[0].json;

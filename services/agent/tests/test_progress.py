@@ -121,3 +121,25 @@ def test_kubescope_report_carries_evidence_checks_and_verify_criterion():
     code = pg.kubescope({**base, "kind": "code", "state": "waiting_ci", "history": [{"to": "waiting_ci"}],
                          "work": {**base["work"], "tests": ["test_zero"], "phase": "fix", "repro": "실패 (재현됨)"}})["report"]["checks"]
     assert [(c["name"], c["result"]) for c in code] == [("재현 테스트", "pass"), ("고친 코드의 CI", "running")] and "test_zero" in code[0]["detail"]
+
+
+def test_only_the_recommended_button_is_primary():
+    """강조는 권하는 길 하나: 준비됨은 PR, 파일이 바뀌면 다시 만들기, 나아지지 않으면 분석의 권고."""
+    def styles(state, retro=None):
+        run = {"id": "0123456789ab", "state": state, "work": {"retro": retro} if retro else {}, "handoff": {}}
+        return {b: s for b, s in pg.styled(run) if s}
+
+    assert styles("ready") == {"act_fix_pr": "primary"}
+    assert styles("file_changed") == {"act_fix_retry": "primary"}
+    nxt = {"hypothesis": "색인 이름이 틀렸다"}
+    assert styles("not_improved", {"cause": "hypothesis_wrong", "recommend": "undo", "next": nxt}) == {"act_fix_rework": "primary"}
+    assert styles("not_improved", {"cause": "change_too_small", "recommend": "build_on", "next": nxt}) == {"act_fix_rework": "primary"}
+    assert styles("not_improved", {"cause": "other", "recommend": "revert"}) == {"act_fix_revert": "primary"}
+    # 다시 고치기를 권해도 다음 안이 없어 버튼이 없으면 아무것도 강조하지 않는다
+    assert styles("not_improved", {"cause": "hypothesis_wrong", "recommend": "undo"}) == {}
+    # 분석이 없거나 실패했으면 강조하지 않는다 (사람이 고른다)
+    assert styles("not_improved") == {}
+    assert styles("checking") == {}
+    # Slack 과 KubeScope 에 같은 모양이 간다
+    run = {"id": "0123456789ab", "state": "not_improved", "work": {"retro": {"cause": "other", "recommend": "revert"}}, "handoff": {}, "place": {}}
+    assert {b["action_id"]: b["style"] for b in pg.event(run)["buttons"]}["act_fix_revert"] == "primary"
