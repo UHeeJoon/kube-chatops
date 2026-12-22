@@ -377,7 +377,7 @@ const evidence = [...valueFields(plain(a.annotations?.value)), ['시작', kst(a.
 const runbook = /^https?:\/\//.test(String(a.annotations?.runbook_url ?? '')) ? String(a.annotations.runbook_url) : null;
 const buttons = [runbook ? urlBtn('alert_runbook', '대응 문서', runbook) : null,
   urlBtn('alert_kubescope', 'KubeScope 에서 보기', `__KS__/${security ? 'security' : 'incidents'}`), offerBtn].filter(Boolean);
-const tail = `\`${name}\`${ns ? ` · ${ns}` : ''} · 30~60초 뒤 이 스레드에 조사 결과가 달립니다`;
+const tail = `\`${name}\`${ns ? ` · ${ns}` : ''} · 30~60초 뒤 이 스레드에 답이 달립니다 (같은 일을 이미 조사했으면 그 결론)`;
 const blocks = [sec(headLine(icon, label, whatHead)), body ? sec(body) : null, more ? sec(more) : null,
   fields(evidence), { type: 'actions', elements: buttons }, ctx(tail)].filter(Boolean);
 // 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
