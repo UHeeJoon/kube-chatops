@@ -102,6 +102,23 @@ def can_rework(run: dict[str, Any]) -> bool:
 def buttons_for(run: dict[str, Any]) -> tuple[str, ...]:
     return tuple(b for b in STATES[run["state"]].buttons if (b != REWORK or can_rework(run)) and (b != REVISE or revise.can(run)))
 
+
+def recommended(run: dict[str, Any]) -> str | None:
+    """강조할 버튼 하나: 지금 권하는 길. 나아지지 않았으면 원인 분석의 권고를 따르고, 분석이 없으면 강조하지 않는다."""
+    shown = buttons_for(run)
+    if run["state"] == "not_improved":
+        rec = ((run.get("work") or {}).get("retro") or {}).get("recommend")
+        pick = REWORK if rec in ("build_on", "undo") else "act_fix_revert" if rec == "revert" else None
+    else:
+        pick = {"ready": "act_fix_pr", "file_changed": "act_fix_retry"}.get(run["state"])
+    return pick if pick in shown else None
+
+
+def styled(run: dict[str, Any]) -> list[tuple[str, str]]:
+    """(버튼, 모양). 권하는 버튼만 primary, 나머지는 빈 모양 (버리기 같은 것의 색은 그리는 쪽이 정한다)."""
+    pick = recommended(run)
+    return [(b, "primary" if b == pick else "") for b in buttons_for(run)]
+
 assert all(n in STATES for s in STATES.values() for n in s.next), "모르는 상태로 가는 길"
 assert BUTTON_CONFIRM.keys() == BUTTON_LABELS.keys(), "확인 문구 없는 버튼"
 assert TERMINAL == {k for k, v in STATES.items() if not v.next}, "끝 상태 표가 맞지 않음"
@@ -158,7 +175,7 @@ def event(run: dict[str, Any]) -> dict[str, Any]:
         "pr_number": run.get("pr_number"),
         # 바꾼 내용 (쓴 직후부터 Slack 본문에): 리소스·칸 단위 5줄, 영향, 줄 단위 diff (n8n 이 60줄에서 자른다)
         "detail": _detail(run),
-        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"]} for b in buttons_for(run) if b != REVISE],
+        "buttons": [{"action_id": b, "text": BUTTON_LABELS[b], "value": run["id"], "style": s} for b, s in styled(run) if b != REVISE],
         # 나아지지 않은 원인 분석과 이어진 시도 (n8n 이 진행 글에, KubeScope 가 수정안 화면에)
         "retro": retro_view(run),
         "previous": [p.get("id") for p in (run.get("handoff") or {}).get("previous") or []],
@@ -227,8 +244,8 @@ def kubescope(run: dict[str, Any]) -> dict[str, Any] | None:
         "place": key,
         "thread": str(place.get("thread_ts") or ""),
         "slack": str(place.get("channel") or "") if _SLACK.match(str(place.get("channel") or "")) else "",
-        "actions": [{"id": b, "value": run["id"], "label": BUTTON_LABELS[b], "style": "primary" if b == "act_fix_pr" else "",
-                     "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b in buttons_for(run)],
+        "actions": [{"id": b, "value": run["id"], "label": BUTTON_LABELS[b], "style": s,
+                     "confirm": {"title": BUTTON_LABELS[b], "text": BUTTON_CONFIRM[b], "ok": "확인"}} for b, s in styled(run)],
         "retro": retro_view(run),
         "report": report(run),
         "previous": [p.get("id") for p in h.get("previous") or [] if p.get("id")],
