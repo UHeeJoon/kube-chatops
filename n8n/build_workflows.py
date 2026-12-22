@@ -297,7 +297,7 @@ intake = workflow(W, "WF-01 intake (Slack 이벤트)", [
     if_true(W, "MLOps?", (1100, 550), "={{ $json.mode === 'mlops' || $json.next === 'mlops' }}"),
     node(W, "MLOps (WF-04)", "n8n-nodes-base.executeWorkflow", 1.2, (1320, 650),
          {"workflowId": {"__rl": True, "value": WF["mlops"], "mode": "id"}, "options": {"waitForSubWorkflow": False}}),
-    http(W, "의도 분류", (660, 200), "POST", f"{AGENT}/route", "={{ JSON.stringify({ text: $json.text, thread_id: `slack-${$('준비').item.json.channel_id}-${$('준비').item.json.thread_id}` }) }}", "agent"),
+    http(W, "의도 분류", (660, 200), "POST", f"{AGENT}/route", "={{ JSON.stringify({ text: $json.text, thread_id: `slack-${$('준비').item.json.channel_id}-${$('준비').item.json.thread_id}`, history: typeof $('준비').item.json.thread_history === 'string' ? $('준비').item.json.thread_history.slice(0, 9000) : undefined }) }}", "agent"),
     code(W, "다음 단계", (880, 200), DECIDE),
     if_true(W, "조사?", (1100, 200), "={{ $json.next === 'investigate' }}"),
     node(W, "조사 시작 (WF-02)", "n8n-nodes-base.executeWorkflow", 1.2, (1320, 100),
@@ -522,6 +522,8 @@ return [{ json: { channel_id: it.channel_id, thread_id: it.thread_id, question: 
   mode: it.mode === 'answer' ? 'answer' : 'investigate', route_cost: it.route_cost ?? 0,
   user_id: it.user_id, role: it.role, source: it.source ?? 'chat', started_at: it.started_at ?? Date.now(),
   quarantine: it.quarantine ?? null,
+  // 스레드의 앞 글 (chat-gateway 가 읽은 것). 에이전트가 처음 맡는 스레드에서 "그거", "그 파드" 를 찾는 데 쓴다
+  history: typeof it.thread_history === 'string' && it.thread_history.trim() ? it.thread_history.slice(0, 9000) : null,
   // KubeScope 질문: 묻는 사람의 토큰·범위. platform=kubescope 인데 없으면 빈 범위 (아무것도 조회하지 않음)
   // Slack 질문: KubeScope 에 계정을 연결한 사람이면 chat-gateway 가 붙인 위임, 아니면 null (봇 권한, BOT_NAMESPACES)
   delegation: it.platform === 'kubescope' ? (it.delegation ?? { token: null, scope: {} })
@@ -713,8 +715,9 @@ return [{ json: { channel: req.channel_id, ts: $json.ts, thread_ts: req.thread_i
 # 결과는 에이전트가 '조사 결과' webhook 으로 보낸다. 어느 Slack 글을 고칠지는 context 에 맡겼다가 그대로 돌려받는다.
 ENQUEUE = ("={{ JSON.stringify({ thread_id: $('조사 요청').item.json.agent_thread, question: $('조사 요청').item.json.question, "
            "alert: $('조사 요청').item.json.alert, mode: $('조사 요청').item.json.mode, delegation: $('조사 요청').item.json.delegation ?? undefined, "
+           "history: $('조사 요청').item.json.history ?? undefined, "
            "key: `${$('조사 요청').item.json.agent_thread}-${$execution.id}`, "
-           "context: { req: { ...$('조사 요청').item.json, delegation: undefined }, ts: $json.body?.ts ?? null } }) }}")
+           "context: { req: { ...$('조사 요청').item.json, delegation: undefined, history: undefined }, ts: $json.body?.ts ?? null } }) }}")
 ENQUEUE_FAILED = """
 // 대기열에 넣지 못했다 (예산 소진 429, 에이전트 응답 없음). 결과가 올 일이 없으므로 여기서 바로 알린다.
 return [{ json: { req: $('조사 요청').item.json, ts: $('조사 중 표시').item.json.body?.ts ?? null, statusCode: $json.statusCode, body: $json.body } }];

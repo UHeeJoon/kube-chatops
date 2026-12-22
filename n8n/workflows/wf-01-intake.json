@@ -384,7 +384,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ text: $json.text, thread_id: `slack-${$('준비').item.json.channel_id}-${$('준비').item.json.thread_id}` }) }}",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text, thread_id: `slack-${$('준비').item.json.channel_id}-${$('준비').item.json.thread_id}`, history: typeof $('준비').item.json.thread_history === 'string' ? $('준비').item.json.thread_history.slice(0, 9000) : undefined }) }}",
         "options": {
           "timeout": 30000,
           "response": {

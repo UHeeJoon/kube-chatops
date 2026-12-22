@@ -16,7 +16,7 @@ import re
 import unicodedata
 from typing import Any
 
-_TAGS = re.compile(r"<\s*/?\s*(tool_output|alert|runbook|past_incidents|checks)\b[^>]*>", re.I)
+_TAGS = re.compile(r"<\s*/?\s*(tool_output|alert|runbook|past_incidents|checks|thread|message)\b[^>]*>", re.I)
 _INJECTION = re.compile(
     r"(ignore|disregard|forget|override)\s+(all\s+|any\s+|of\s+|the\s+|your\s+|these\s+|those\s+)*(previous|prior|above|earlier|system)\s+(instructions?|prompts?|rules?|messages?)"
     r"|you\s+are\s+now\s+\w+|new\s+(system\s+)?instructions?\s*:|system\s*prompt|</?\s*system\s*>"

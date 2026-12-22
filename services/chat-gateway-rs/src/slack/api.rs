@@ -1,5 +1,5 @@
 //! Slack Web API. 쓰는 메서드는 일곱 개뿐이라 SDK 없이 reqwest 로 부른다:
-//! auth.test, chat.postMessage, chat.postEphemeral, chat.update, conversations.history, reactions.add, apps.connections.open.
+//! auth.test, chat.postMessage, chat.postEphemeral, chat.update, conversations.history, conversations.replies, reactions.add, apps.connections.open.
 //! 429 면 Retry-After 만큼 한 번 기다려 다시 보낸다. ok:false 는 Slack 의 error 와 errors 를 그대로 담아 돌려준다
 //! (n8n 의 실패 알림이 원인을 보이게).
 
@@ -118,6 +118,12 @@ impl Slack {
     pub async fn history(&self, channel: &str, limit: u32) -> Result<Value, SlackError> {
         let form = vec![("channel", channel.to_string()), ("limit", limit.to_string()), ("include_all_metadata", "true".to_string())];
         self.call("conversations.history", &self.bot_token, Body::Form(form)).await
+    }
+
+    /// 스레드 하나의 글 (처음 글 포함, 오래된 순). 권한은 history 와 같다 (channels:history, groups:history).
+    pub async fn replies(&self, channel: &str, thread_ts: &str, limit: u32) -> Result<Value, SlackError> {
+        let form = vec![("channel", channel.to_string()), ("ts", thread_ts.to_string()), ("limit", limit.to_string())];
+        self.call("conversations.replies", &self.bot_token, Body::Form(form)).await
     }
 }
 

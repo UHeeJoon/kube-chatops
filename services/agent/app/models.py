@@ -58,6 +58,16 @@ def thread_context(values: dict | None, limit: int = 500) -> str | None:
     return f"앞의 요청: {clip(values.get('question'))}\n앞의 응답 ({kind}): {clip(last)}"
 
 
+def thread_block(saved: str | None, history: str | None) -> str | None:
+    """분류기의 <thread> 안: 에이전트가 기억하는 앞 대화 + Slack 스레드의 앞 글. 둘 다 없으면 None."""
+    parts = []
+    if saved:
+        parts.append(saved)
+    if history and history.strip():
+        parts.append("스레드의 앞 글 (오래된 순):\n" + history.strip())
+    return "\n\n".join(parts) or None
+
+
 def job_priority(alert: dict | None) -> int:
     """대기열 우선순위 (작을수록 먼저). 보안 알림 0, 그 밖의 알림 1, 사람이 Slack 에서 한 요청 2.
 

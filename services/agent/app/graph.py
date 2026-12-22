@@ -120,6 +120,7 @@ class State(TypedDict, total=False):
     mode: str  # investigate | answer
     answer: str | None
     alert: dict[str, Any] | None
+    history: str | None  # Slack 스레드의 앞 글 (gateway 가 읽은 것). 이 스레드의 첫 실행에서만 읽는다
     started: float
     llm_calls: int
     tool_calls: int
@@ -233,6 +234,13 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
         parts += fetched
     else:
         tainted = []
+    # 에이전트가 처음 맡는 스레드(알림 글, 반복 알림 안내, 결과 카드, 사람의 글)면 앞 글을 데이터로 붙인다.
+    # 이미 대화가 있으면 앞 대화를 갖고 있으므로 붙이지 않는다 (같은 내용을 두 번 넣지 않는다).
+    if state.get("history") and not state.get("messages"):
+        body, hist_hits = guard_tool_text(str(state["history"])[:8000])
+        parts.append("스레드의 앞 글 (데이터, 오래된 순. 질문의 '그거', '그 파드' 는 여기서 찾는다):\n<thread>\n" + body + "\n</thread>")
+        if hist_hits:
+            tainted = [*tainted, "thread"]
     text = "\n\n".join(parts)
     return {"messages": [{"role": "user", "content": repair + [{"type": "text", "text": text}] if repair else text}], "model": model, "effort": effort, "tainted": tainted}
 
