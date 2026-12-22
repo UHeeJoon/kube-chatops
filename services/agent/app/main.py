@@ -57,9 +57,9 @@ from .gateway import Unavailable as GatewayUnavailable  # noqa: E402
 from .jobs import Defer, Jobs  # noqa: E402
 from .locate import NotTarget, locate  # noqa: E402
 from .incidents import Incidents, busy_answer, repeat_answer, search_document, snapshot, to_markdown, tool_trace  # noqa: E402
-from .models import alert_name, job_priority, thread_context  # noqa: E402
+from .models import alert_name, job_priority, thread_block, thread_context  # noqa: E402
 from .proposals import Invalid, Proposals  # noqa: E402
-from .safety import clean_text  # noqa: E402
+from .safety import clean_text, guard_tool_text  # noqa: E402
 from .scope import AgentScope, Delegation, note, note_bot  # noqa: E402
 from .toolbox import Toolbox  # noqa: E402
 
@@ -84,6 +84,7 @@ class InvestigateIn(BaseModel):
     alert: dict[str, Any] | None = None
     mode: Literal["investigate", "answer"] = Field("investigate", description="answer: 단순 조회. 짧은 답, 보고서 없음")
     delegation: Delegation | None = Field(default=None, description="KubeScope 질문: 묻는 사람의 토큰과 조회 범위. 있으면 그 권한 밖은 조회하지 않는다")
+    history: str | None = Field(default=None, max_length=9000, description="Slack 스레드의 앞 글 (gateway 가 읽은 것). 이 스레드의 첫 실행에서만 쓴다")
 
 
 class JobIn(InvestigateIn):
@@ -94,6 +95,7 @@ class JobIn(InvestigateIn):
 class RouteIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     thread_id: str | None = Field(default=None, max_length=200, description="있으면 그 스레드의 바로 앞 질문과 답을 함께 보고 분류한다")
+    history: str | None = Field(default=None, max_length=9000, description="Slack 스레드의 앞 글. 있으면 함께 보고 분류한다")
 
 
 @asynccontextmanager
@@ -186,14 +188,15 @@ async def healthz() -> dict:
 async def route(body: RouteIn, request: Request) -> dict:
     usage = Usage()
     with DURATION.labels("route").time():
-        thread = None
+        saved = None
         if body.thread_id:
             try:  # 앞 대화를 읽지 못하면 메시지만으로 분류한다
                 snap = await request.app.state.graph.aget_state({"configurable": {"thread_id": body.thread_id}})
-                thread = thread_context(snap.values)
+                saved = thread_context(snap.values)
             except Exception:  # noqa: BLE001
                 log.exception("스레드 기록 읽기 실패 thread=%s", body.thread_id)
-        result = await g.route(body.text, request.app.state.ledger, usage, thread)
+        history = guard_tool_text(body.history)[0] if body.history else None
+        result = await g.route(body.text, request.app.state.ledger, usage, thread_block(saved, history))
     REQUESTS.labels("route", "200").inc()
     return {**result, "usage": _usage(usage)}
 
@@ -205,7 +208,7 @@ async def investigate(body: InvestigateIn, request: Request) -> dict:
 
 @app.post("/jobs", status_code=202, dependencies=[Depends(require_token), Depends(check_budget)])
 async def jobs_enqueue(body: JobIn, request: Request) -> dict:
-    req = body.model_dump(include={"thread_id", "question", "alert", "mode"})
+    req = body.model_dump(include={"thread_id", "question", "alert", "mode", "history"})
     if body.delegation is not None:  # 토큰은 작업 표에 평문으로 남는다: 15분짜리이고 작업은 그 안에 끝난다 (만료 뒤엔 쓸모없다)
         req["delegation"] = {"token": body.delegation.token.get_secret_value() if body.delegation.token else None, "scope": body.delegation.scope.model_dump()}
     out = await request.app.state.jobs.enqueue(thread_id=body.thread_id, priority=job_priority(body.alert), request=req, context=body.context, key=body.key)
@@ -854,7 +857,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                 # 범위 안내: 위임이면 묻는 사람의 권한, Slack 질문이면 봇 권한 (알림 조사는 묻는 사람이 없으므로 붙이지 않는다)
                 scope_note = note(body.delegation.scope) if body.delegation is not None else (None if body.alert else note_bot(toolbox.scope))
                 question = f"{scope_note}\n{body.question}" if scope_note else body.question
-                inp = {"question": question, "mode": body.mode, "answer": None, "alert": body.alert, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
+                inp = {"question": question, "mode": body.mode, "answer": None, "alert": body.alert, "history": body.history, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
                 out = await state.graph.ainvoke(inp, config={"configurable": {"thread_id": body.thread_id}, "recursion_limit": 60}, context=ctx)
                 stopped = out.get("stopped_by") or "done"
                 # 이번 요청만이 아니라 이 스레드가 지금까지 읽은 것 전부 (대화에 남아 있으므로)

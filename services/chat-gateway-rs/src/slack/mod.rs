@@ -4,3 +4,4 @@ pub mod api;
 pub mod check;
 pub mod layout;
 pub mod socket;
+pub mod thread;

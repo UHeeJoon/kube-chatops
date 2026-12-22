@@ -212,8 +212,19 @@ assert(enq.retryOnFail === true && enq.maxTries === 3 && /key:/.test(enq.paramet
   const linked = run(codeOf(inv, '조사 요청'), { platform: 'slack', channel_id: 'C', thread_id: 'T', question: 'q', delegation: { token: 'kst_s', scope: { namespaces: ['monitoring'] } } })[0].json;
   assert(linked.delegation.token === 'kst_s' && linked.delegation.scope.namespaces[0] === 'monitoring', 'Slack 질문: 연결된 사람이면 위임 그대로');
   assert(run(codeOf(inv, '조사 요청'), { platform: 'slack', channel_id: 'C', thread_id: 'T', question: 'q', delegation: 'x' })[0].json.delegation === null, 'Slack 질문: 모양이 틀린 위임은 버림 (봇 권한)');
-  assert(/delegation: \$\('조사 요청'\)/.test(enq.parameters.jsonBody) && /req: \{ \.\.\.\$\('조사 요청'\)\.item\.json, delegation: undefined \}/.test(enq.parameters.jsonBody),
+  assert(/delegation: \$\('조사 요청'\)/.test(enq.parameters.jsonBody) && /req: \{ \.\.\.\$\('조사 요청'\)\.item\.json, delegation: undefined, history: undefined \}/.test(enq.parameters.jsonBody),
     '조사 접수: 위임 값은 요청에만, 되돌려 받는 context 에는 토큰을 넣지 않는다');
+}
+// 스레드의 앞 글: chat-gateway 가 읽어 붙인 것을 분류와 조사에 넘긴다 (되돌려 받는 context 에는 넣지 않는다)
+{
+  const h = run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q', thread_history: '봇: 경고 · demo-app 재시작\n사람: OOM 같은데' })[0].json;
+  assert(h.history.startsWith('봇: 경고') && h.history.includes('OOM'), '조사 요청: 스레드의 앞 글을 history 로');
+  assert(run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q' })[0].json.history === null, '스레드 첫 글이면 history 없음');
+  assert(run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q', thread_history: { x: 1 } })[0].json.history === null, '모양이 틀린 앞 글은 버림');
+  assert(run(codeOf(inv, '조사 요청'), { channel_id: 'C', thread_id: 'T', question: 'q', thread_history: '가'.repeat(20000) })[0].json.history.length === 9000, '앞 글은 9천 자까지');
+  assert(/history: \$\('조사 요청'\)\.item\.json\.history/.test(enq.parameters.jsonBody), '조사 접수: history 를 에이전트에 넘김');
+  const route = load('wf-01-intake.json').nodes.find(n => n.name === '의도 분류');
+  assert(/history: typeof \$\('준비'\)\.item\.json\.thread_history === 'string'/.test(route.parameters.jsonBody), '의도 분류: history 를 함께 보냄');
 }
 
 // 승인 버튼의 대상: 보고서가 쓴 네임스페이스/이름이 그대로 버튼 값이 된다 (허용 여부는 WF-03 이 누른 시점에 확인)

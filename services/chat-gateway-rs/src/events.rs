@@ -69,6 +69,8 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
     }
     // 묻는 사람의 KubeScope 권한 (계정을 연결한 사람만). 없으면 n8n·agent 가 봇 권한으로 조회한다.
     let delegation = app.chat_delegation(team, user, &text).await.unwrap_or(Value::Null);
+    // 스레드 안에서 부르면 앞 글을 함께 넘긴다 (에이전트가 기억하지 못하는 알림·결과 카드·사람의 글).
+    let history = if thread_ts != ts { thread_history(app, channel, thread_ts, ts).await } else { None };
     let payload = json!({
         "platform": "slack",
         "type": "message",
@@ -79,6 +81,7 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
         "message_ts": ts,
         "text": text,
         "delegation": delegation,
+        "thread_history": history,
     });
     // 받았다는 표시. 권한(reactions:write)이 없어도 흐름은 계속
     let _ = app.slack.reactions_add(channel, ts, "eyes").await;
@@ -87,6 +90,23 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
     {
         log::warn("busy reply failed", json!({"error": e.to_string()}));
     }
+}
+
+/// 스레드의 앞 글. 읽지 못하면(권한, Slack 오류, 5초 넘음) None 으로 두고 질문은 그대로 넘긴다.
+async fn thread_history(app: &App, channel: &str, thread_ts: &str, current_ts: &str) -> Option<String> {
+    let resp = match tokio::time::timeout(Duration::from_secs(5), app.slack.replies(channel, thread_ts, 30)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            log::warn("thread history failed", json!({"error": e.to_string()}));
+            return None;
+        }
+        Err(_) => {
+            log::warn("thread history failed", json!({"error": "timeout"}));
+            return None;
+        }
+    };
+    let msgs = resp.get("messages").and_then(Value::as_array)?;
+    crate::slack::thread::history_text(msgs, current_ts)
 }
 
 const LINK: &str = "계정 연결";
@@ -284,6 +304,8 @@ async fn ask(app: &App, q: &Value) {
         // 챗봇은 묻는 사람의 권한을 넘지 않는다: KubeScope 가 준 질문 하나짜리 토큰과 조회 범위를 그대로 넘긴다.
         // KubeScope 가 범위를 주지 않으면 빈 범위 (에이전트는 KubeScope 질문에 범위가 없으면 아무것도 조회하지 않는다)
         "delegation": {"token": token, "scope": scope},
+        // KubeScope 가 스레드의 앞 글을 주면 그대로 (Slack 과 같은 길이 상한)
+        "thread_history": q.get("history").and_then(Value::as_str).map(|h| py::take(h, crate::slack::thread::MAX_CHARS)),
     });
     if forward(app, &payload).await {
         Metrics::inc(&app.metrics.questions, &["forwarded"]);
