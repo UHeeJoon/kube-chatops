@@ -26,7 +26,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const ev = $json;\nconst id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');\nlet op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';\n// 댓글로 다시 쓰기: 값이 수정안 id 와 고른 댓글이다 (초안 댓글은 KubeScope 에만 있다). 댓글의 모양은 agent 가 다시 확인한다\nlet run = value, comments = null;\nif (id === 'act_fix_revise') {\n  let v = null;\n  try { v = JSON.parse(value); } catch (e) { v = null; }\n  run = String(v?.fix ?? '');\n  comments = Array.isArray(v?.comments) ? v.comments.slice(0, 20) : [];\n}\nif (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }\nelse if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }\nelse if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }\nelse if (comments && ev.platform !== 'kubescope') { op = 'deny'; note = '댓글로 다시 쓰기는 KubeScope 수정안 화면에서 합니다.'; }\nelse if (comments && !comments.length) { op = 'deny'; note = '고른 댓글이 없습니다.'; }\nelse if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(run)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }\nreturn [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments } }];"
+        "jsCode": "const ev = $json;\nconst id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');\nlet op = id === 'fix_make' ? 'make' : id === 'fix_request' ? 'request' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';\n// 화면의 수정안 요청: 값이 인계서다 (8KB 까지). 모양은 agent 가 handoff 검사로 다시 본다\nlet handoff = null;\nif (op === 'request') {\n  try { handoff = value.length <= 8192 ? JSON.parse(value) : null; } catch (e) { handoff = null; }\n}\n// 댓글로 다시 쓰기: 값이 수정안 id 와 고른 댓글이다 (초안 댓글은 KubeScope 에만 있다). 댓글의 모양은 agent 가 다시 확인한다\nlet run = value, comments = null;\nif (id === 'act_fix_revise') {\n  let v = null;\n  try { v = JSON.parse(value); } catch (e) { v = null; }\n  run = String(v?.fix ?? '');\n  comments = Array.isArray(v?.comments) ? v.comments.slice(0, 20) : [];\n}\nif (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note = '수정안은 Slack 이나 KubeScope 채널에서 만들고 고를 수 있습니다.'; }\nelse if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }\nelse if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }\nelse if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }\nelse if (op === 'request' && ev.platform !== 'kubescope') { op = 'deny'; note = '화면의 수정안 요청은 KubeScope 에서만 옵니다.'; }\nelse if (op === 'request' && (!handoff || typeof handoff !== 'object' || Array.isArray(handoff))) { op = 'deny'; note = '수정안 요청의 인계서가 올바르지 않습니다.'; }\nelse if (comments && ev.platform !== 'kubescope') { op = 'deny'; note = '댓글로 다시 쓰기는 KubeScope 수정안 화면에서 합니다.'; }\nelse if (comments && !comments.length) { op = 'deny'; note = '고른 댓글이 없습니다.'; }\nelse if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(run)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }\nreturn [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments, handoff } }];"
       }
     },
     {
@@ -50,6 +50,40 @@
             {
               "id": "e04a731e-6cdc-59aa-8c3d-2b8c295e5e9b",
               "leftValue": "={{ $json.op === 'make' || $json.op === 'rework' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "37655669-f90c-5717-951a-687f37643f89",
+      "name": "화면 요청?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        330
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a653a7ea-1a5c-5175-8193-35670cf70453",
+              "leftValue": "={{ $json.op === 'request' }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -113,7 +147,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}",
+        "jsonBody": "={{ JSON.stringify($('버튼 정리').item.json.op === 'request' ? { handoff: $('버튼 정리').item.json.handoff, user_id: $('버튼 정리').item.json.user_id, place: { kubescope: 'page' } } : { incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}",
         "options": {
           "timeout": 15000,
           "response": {
@@ -141,7 +175,7 @@
         200
       ],
       "parameters": {
-        "jsCode": "// 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.\nconst req = $('버튼 정리').item.json, post = $('진행 글').item.json, res = $json;\nconst rework = req.op === 'rework';\nconst why = rework && res.body?.error ? String(res.body.error).slice(0, 200)\n  : { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',\n  503: '수정안 기능이 꺼져 있습니다.', 404: rework ? '없는 수정안입니다.' : '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;\nconst ok = res.statusCode === 201 || res.statusCode === 200;\nreturn [{ json: { ok, channel: req.channel_id, ts: post.body?.ts ?? null,\n  text: ok ? '' : `:white_circle: *수정안* · 만들지 않음 · ${why}`,\n  audit: { flow: 'wf-07-fix', result: `${req.op}:${ok ? 'queued' : res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id, from_fix_run: rework ? req.fix_run : null,\n    fix_run: res.body?.fix_run?.fix_run ?? res.body?.fix_run ?? null } } }];"
+        "jsCode": "// 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.\n// 화면의 수정안 요청은 진행 글을 올리지 않는다 (Slack 글이 없다)\nconst req = $('버튼 정리').item.json, post = $('진행 글').isExecuted ? $('진행 글').item.json : {}, res = $json;\nconst rework = req.op === 'rework';\nconst why = rework && res.body?.error ? String(res.body.error).slice(0, 200)\n  : { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',\n  503: '수정안 기능이 꺼져 있습니다.', 404: rework ? '없는 수정안입니다.' : '사건 기록이 없습니다.' }[res.statusCode] ?? `agent ${res.statusCode ?? '연결 실패'}`;\nconst ok = res.statusCode === 201 || res.statusCode === 200;\nreturn [{ json: { ok, channel: req.channel_id, ts: post.body?.ts ?? null,\n  text: ok ? '' : `:white_circle: *수정안* · 만들지 않음 · ${why}`,\n  audit: { flow: 'wf-07-fix', result: `${req.op}:${ok ? 'queued' : res.statusCode ?? 'error'}`, user_id: req.user_id, incident_id: req.incident_id, from_fix_run: rework ? req.fix_run : null,\n    fix_run: res.body?.fix_run?.fix_run ?? res.body?.fix_run ?? null } } }];"
       }
     },
     {
@@ -641,6 +675,24 @@
         [
           {
             "node": "진행 글",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "화면 요청?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "화면 요청?": {
+      "main": [
+        [
+          {
+            "node": "수정안 시작",
             "type": "main",
             "index": 0
           }

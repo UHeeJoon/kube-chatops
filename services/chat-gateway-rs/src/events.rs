@@ -322,21 +322,24 @@ async fn ask(app: &App, q: &Value) {
     }
 }
 
-/// KubeScope 채널에서 누른 버튼을 Slack 에서 누른 것처럼 n8n 에 넘긴다.
-/// 누른 사람의 권한(channel.act)은 KubeScope 가 확인했으므로 operator 로 보낸다. 제안 확인·허용 대상·승인 정책은 n8n·agent 가 그대로 한다.
-async fn act(app: &App, a: &Value) {
+/// KubeScope 화면에서 시작한 수정안 요청(비용·네트워크 정책). Slack 글이 없고, 값은 KubeScope 가 만든 인계서다.
+pub const FIX_REQUEST: &str = "fix_request";
+
+/// KubeScope 에서 누른 버튼을 n8n 에 넘길 모양으로. 채널 글의 버튼은 그 글의 Slack 자리(채널·ts)가 있어야 하고,
+/// 화면에서 시작한 수정안 요청은 Slack 자리 없이 넘긴다 (진행은 KubeScope 수정안 화면에서 본다).
+/// 누른 사람의 권한은 KubeScope 가 확인했으므로 operator 로 보낸다. 제안 확인·허용 대상·승인 정책은 n8n·agent 가 그대로 한다.
+pub fn act_payload(a: &Value) -> Option<Value> {
     let o = a.get("origin").filter(|o| o.is_object()).cloned().unwrap_or(json!({}));
     let user = py::take(&a.get("user").map(py::pystr).unwrap_or_default(), 64);
-    if !py::truthy(o.get("channel")) || !py::truthy(o.get("ts")) || user.is_empty() {
-        Metrics::inc(&app.metrics.actions, &["invalid"]);
-        return;
+    let action = a.get("action").map(py::pystr).unwrap_or_default();
+    let page = action == FIX_REQUEST;
+    if user.is_empty() || (!page && (!py::truthy(o.get("channel")) || !py::truthy(o.get("ts")))) {
+        return None;
     }
-    let name = a.get("userName").filter(|n| py::is_true(n)).map(py::pystr).unwrap_or_else(|| "KubeScope 사용자".into());
-    app.remember_name(&user, &py::take(&name, 60));
-    let channel = o.get("channel").cloned().unwrap_or(Value::Null);
-    let ts = o.get("ts").cloned().unwrap_or(Value::Null);
-    let thread = o.get("thread").filter(|t| py::is_true(t)).cloned().unwrap_or_else(|| ts.clone());
-    let payload = json!({
+    let channel = if page { Value::Null } else { o.get("channel").cloned().unwrap_or(Value::Null) };
+    let ts = if page { Value::Null } else { o.get("ts").cloned().unwrap_or(Value::Null) };
+    let thread = o.get("thread").filter(|t| !page && py::is_true(t)).cloned().unwrap_or_else(|| ts.clone());
+    Some(json!({
         "platform": "kubescope",
         "type": "button_click",
         "user_id": format!("kubescope:{user}"),
@@ -345,14 +348,29 @@ async fn act(app: &App, a: &Value) {
         "thread_id": thread,
         "message_ts": ts,
         "message": {"text": o.get("text").cloned().unwrap_or(Value::Null), "blocks": o.get("blocks").cloned().unwrap_or(Value::Null)},
-        "action": {"id": a.get("action").map(py::pystr).unwrap_or_default(), "value": a.get("value").map(py::pystr).unwrap_or_default()},
-    });
+        "action": {"id": action, "value": a.get("value").map(py::pystr).unwrap_or_default()},
+    }))
+}
+
+async fn act(app: &App, a: &Value) {
+    let Some(payload) = act_payload(a) else {
+        Metrics::inc(&app.metrics.actions, &["invalid"]);
+        return;
+    };
+    let user = py::take(&a.get("user").map(py::pystr).unwrap_or_default(), 64);
+    let name = a.get("userName").filter(|n| py::is_true(n)).map(py::pystr).unwrap_or_else(|| "KubeScope 사용자".into());
+    app.remember_name(&user, &py::take(&name, 60));
     if forward(app, &payload).await {
         Metrics::inc(&app.metrics.actions, &["forwarded"]);
         return;
     }
     Metrics::inc(&app.metrics.actions, &["forward_failed"]);
+    let channel = payload.get("channel_id").cloned().unwrap_or(Value::Null);
+    if channel.is_null() {
+        return; // 화면에서 시작한 요청: 알릴 Slack 글이 없다. KubeScope 는 수정안이 생기지 않은 것으로 안다
+    }
     let text = format!("KubeScope 에서 {} 님이 누른 버튼을 처리하지 못했습니다. 잠시 후 다시 눌러 주세요.", app.name_of(&user));
+    let thread = payload.get("thread_id").cloned().unwrap_or(Value::Null);
     let _ = app.slack.post_message(json!({"channel": channel, "thread_ts": thread, "text": text})).await;
 }
 
@@ -401,6 +419,32 @@ pub async fn poll_questions(app: Arc<App>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn act_payload_needs_a_slack_place_except_page_fix_requests() {
+        let btn = json!({"user": "u1", "action": "act_restart", "value": "x", "origin": {"channel": "C1", "ts": "1.2", "thread": "1.0"}});
+        let p = act_payload(&btn).unwrap_or_default();
+        assert_eq!(
+            (
+                p.get("channel_id").cloned().unwrap_or_default(),
+                p.get("thread_id").cloned().unwrap_or_default(),
+                p.get("kubescope_role").cloned().unwrap_or_default()
+            ),
+            (json!("C1"), json!("1.0"), json!("operator"))
+        );
+        assert!(act_payload(&json!({"user": "u1", "action": "act_restart", "origin": {}})).is_none());
+        // 화면에서 시작한 수정안: Slack 자리 없이 넘긴다 (자리를 보내도 쓰지 않는다)
+        let page = act_payload(&json!({"user": "u1", "action": "fix_request", "value": "{}", "origin": {"channel": "C9", "ts": "9.9"}}))
+            .unwrap_or_default();
+        assert!(
+            page.is_object()
+                && page.get("channel_id").cloned().unwrap_or_default().is_null()
+                && page.get("message_ts").cloned().unwrap_or_default().is_null()
+                && page.get("thread_id").cloned().unwrap_or_default().is_null()
+        );
+        assert_eq!(page.get("action").cloned().unwrap_or_default(), json!({"id": "fix_request", "value": "{}"}));
+        assert!(act_payload(&json!({"action": "fix_request", "origin": {}})).is_none()); // 누른 사람이 없으면 버린다
+    }
+
     use super::*;
 
     #[test]

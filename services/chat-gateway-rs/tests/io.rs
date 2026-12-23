@@ -184,6 +184,9 @@ async fn api_checks_token_body_and_blocks() {
     let (s, body) =
         call(&router, "POST", "/slack/post", Some(&token), r#"{"channel": "kubescope", "thread_ts": "1.2", "text": "t"}"#).await;
     assert_eq!((s, body), (StatusCode::BAD_REQUEST, json!({"detail": "kubescope: thread_ts 는 질문 ID"})));
+    // 고칠 글이 없는 진행 글 고치기 (KubeScope 화면에서 시작한 수정안): Slack 을 부르지 않고 422 (n8n 은 그대로 다음 노드로)
+    let (s, body) = call(&router, "POST", "/slack/update", Some(&token), r#"{"channel": null, "ts": null, "text": "t"}"#).await;
+    assert_eq!((s, body), (StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": "channel 과 ts 가 필요합니다"})));
     assert_eq!(call(&router, "POST", "/audit", Some(&token), r#"{"flow": "wf-01", "result": "ok"}"#).await.0, StatusCode::OK);
     // 수정안을 KubeScope 로: 객체만 받고, KubeScope 를 쓰지 않으면 보내지 않고 200 (n8n 흐름을 멈추지 않는다)
     assert_eq!(call(&router, "POST", "/kubescope/fixes", None, "{}").await.0, StatusCode::UNAUTHORIZED);

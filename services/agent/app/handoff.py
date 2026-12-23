@@ -101,3 +101,10 @@ def build(raw: Any, *, security: bool) -> dict[str, Any] | None:
     if done_when is None:  # 반영 확인 기준이 없으면 끝을 판정할 수 없다
         return None
     return {"category": raw["category"], "targets": targets, "hypothesis": hypothesis, "evidence": evidence, "frames": frames, "done_when": done_when}
+
+
+def from_page(raw: Any) -> dict[str, Any] | None:
+    """KubeScope 화면(비용·네트워크 정책)이 만든 인계서. 조사의 인계서와 같은 검사를 지나고 설정 수정이어야 한다."""
+    h = build(raw, security=False)
+    return h if h and h["category"] == "config" else None
+

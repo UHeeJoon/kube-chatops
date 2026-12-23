@@ -6,7 +6,7 @@ POST /jobs         {thread_id, question, alert?, context?, key?} → 202 {job_id
 GET  /jobs/{id}                                         → 작업 상태와 결과
 GET  /incidents    ?limit=                              → 최근 사건 목록 (조사 보고서를 사건 단위로 묶은 기록)
 GET  /incidents/{id}                                    → 사건 하나 (보고 전부 + 마크다운)
-POST /fixes        {incident_id, place, user_id}        → 201 {fix_run}  (수정안 만들기. 꺼져 있으면 503, 인계서가 없으면 422, 진행 중이면 409)
+POST /fixes        {incident_id | handoff, place, user_id} → 201 {fix_run}  (수정안 만들기. 꺼져 있으면 503, 인계서가 없거나 틀리면 422, 진행 중이면 409. handoff 는 KubeScope 화면에서 시작한 것)
 GET  /fixes/{id}                                        → 수정안 상태와 진행 기록
 POST /fixes/{id}/use {action_id, user_id}               → 버튼 한 번 (PR 올리기·버리기·다시 만들기·되돌리기)
 GET  /healthz      인증 없음
@@ -945,17 +945,26 @@ async def fixes_create(request: Request) -> JSONResponse:
     if not settings.fix_enabled:
         raise HTTPException(503, "수정안 기능이 꺼져 있습니다")
     body = await request.json()
-    try:
-        incident_id = int(body.get("incident_id"))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "incident_id 가 필요합니다") from None
-    inc = await request.app.state.incidents.get(incident_id)
-    if inc is None:
-        raise HTTPException(404, f"사건 #{incident_id} 이 없습니다")
-    # 가장 최근 보고의 인계서. 인계서가 없으면(보안 사건, 원인 모름, 끈 채로 조사함) 만들 수 없다
-    handoff = next((r["report"]["handoff"] for r in reversed(inc.get("reports") or []) if isinstance(r.get("report"), dict) and r["report"].get("handoff")), None)
-    if not handoff:
-        raise HTTPException(422, "이 사건의 보고서에 수정 인계서가 없습니다")
+    incident_id: int | None
+    if body.get("incident_id") is None and body.get("handoff") is not None:
+        # KubeScope 화면에서 시작 (비용의 요청 낮추기, 네트워크 정책 바꾸기): 사건 없이 KubeScope 가 만든 인계서.
+        # 보고서의 인계서와 같은 검사를 지나고, 설정 수정만 받는다
+        incident_id = None
+        handoff = fixhandoff.from_page(body.get("handoff"))
+        if handoff is None:
+            raise HTTPException(422, "화면에서 보낸 인계서가 올바르지 않습니다")
+    else:
+        try:
+            incident_id = int(body.get("incident_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "incident_id 가 필요합니다") from None
+        inc = await request.app.state.incidents.get(incident_id)
+        if inc is None:
+            raise HTTPException(404, f"사건 #{incident_id} 이 없습니다")
+        # 가장 최근 보고의 인계서. 인계서가 없으면(보안 사건, 원인 모름, 끈 채로 조사함) 만들 수 없다
+        handoff = next((r["report"]["handoff"] for r in reversed(inc.get("reports") or []) if isinstance(r.get("report"), dict) and r["report"].get("handoff")), None)
+        if not handoff:
+            raise HTTPException(422, "이 사건의 보고서에 수정 인계서가 없습니다")
     user = str(body.get("user_id") or "")[:64]
     try:
         run = await request.app.state.fixes.create(incident_id=incident_id, kind="config" if handoff["category"] == "config" else "code",
