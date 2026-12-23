@@ -207,8 +207,8 @@ if (role === 'none') {{
   mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)
 }} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {{
   mode = 'policy';  // 정책 제안 승인·무시 버튼 → WF-06 (역할 확인은 WF-06 이 한다)
-}} else if (ev.type === 'button_click' && /^(fix_make$|act_fix_)/.test(String(ev.action?.id ?? ''))) {{
-  mode = 'fix';  // 수정안 만들기·진행 글 버튼 → WF-07 (역할 확인은 WF-07 이 한다)
+}} else if (ev.type === 'button_click' && /^(fix_make$|fix_request$|act_fix_)/.test(String(ev.action?.id ?? ''))) {{
+  mode = 'fix';  // 수정안 만들기·KubeScope 화면의 수정안 요청·진행 글 버튼 → WF-07 (역할 확인은 WF-07 이 한다)
 }} else if (ev.type === 'button_click' && /^(sec|act)_/.test(String(ev.action?.id ?? ''))) {{
   mode = 'security';  // 조치 버튼(격리 파드 삭제, 재시작·롤백·증설 승인) → WF-03 (역할 확인은 WF-03 가 한다)
 }} else if (ev.type === 'button_click') {{
@@ -2010,6 +2010,8 @@ quarantine = workflow(W, "WF-05 quarantine (파드 격리)", [
 
 # ---------------- WF-07 fix (수정안 루프) ----------------
 # 1) WF-01 에서 호출: 보고서의 [수정안 만들기](fix_make, 값 = 사건 번호), 진행 글의 [PR 올리기]·[버리기]·[다시 만들기]·[되돌리기]·[다시 고치기](act_fix_*, 값 = 수정안 id).
+#    KubeScope 화면(비용·네트워크 정책)의 수정안 요청(fix_request, 값 = KubeScope 가 만든 인계서 JSON)은 Slack 글 없이 agent 에 바로 넘긴다.
+#    진행은 KubeScope 수정안 화면에서 본다 (place = {kubescope: 'page'}). 인계서의 모양은 agent 가 다시 검사한다.
 #    operator 만. Slack 과 KubeScope 채널(channel.act 를 KubeScope 가 확인, 원래 Slack 글·스레드를 함께 받음)에서. 만들기와 다시 고치기는 스레드에 진행 글을
 #    먼저 올리고 그 글을 새 수정안의 자리(place)로 agent 에 넘긴다 (다시 고치기의 옛 진행 글은 "다시 고침" 으로 끝나고 새 글이 이어 간다).
 # 2) agent 의 진행 이벤트(webhook fix-event): 자리의 진행 글을 그 상태로 고친다. 준비됨이면 줄 단위 diff 를 스레드에 단다.
@@ -2019,7 +2021,12 @@ W = WF["fix"]
 FIX_REQ = """
 const ev = $json;
 const id = String(ev.action?.id ?? ''), value = String(ev.action?.value ?? '');
-let op = id === 'fix_make' ? 'make' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';
+let op = id === 'fix_make' ? 'make' : id === 'fix_request' ? 'request' : id === 'act_fix_rework' ? 'rework' : /^act_fix_(pr|discard|retry|revert|reverify|revise)$/.test(id) ? 'use' : 'unknown', note = '';
+// 화면의 수정안 요청: 값이 인계서다 (8KB 까지). 모양은 agent 가 handoff 검사로 다시 본다
+let handoff = null;
+if (op === 'request') {
+  try { handoff = value.length <= 8192 ? JSON.parse(value) : null; } catch (e) { handoff = null; }
+}
 // 댓글로 다시 쓰기: 값이 수정안 id 와 고른 댓글이다 (초안 댓글은 KubeScope 에만 있다). 댓글의 모양은 agent 가 다시 확인한다
 let run = value, comments = null;
 if (id === 'act_fix_revise') {
@@ -2032,10 +2039,12 @@ if (ev.platform !== 'slack' && ev.platform !== 'kubescope') { op = 'deny'; note 
 else if (ev.role !== 'operator') { op = 'deny'; note = '수정안 버튼은 operator 만 누를 수 있습니다.'; }
 else if (op === 'unknown') { op = 'deny'; note = `모르는 버튼입니다 (${id.slice(0, 40)}).`; }
 else if (op === 'make' && !/^[0-9]{1,9}$/.test(value)) { op = 'deny'; note = '사건 번호가 올바르지 않습니다.'; }
+else if (op === 'request' && ev.platform !== 'kubescope') { op = 'deny'; note = '화면의 수정안 요청은 KubeScope 에서만 옵니다.'; }
+else if (op === 'request' && (!handoff || typeof handoff !== 'object' || Array.isArray(handoff))) { op = 'deny'; note = '수정안 요청의 인계서가 올바르지 않습니다.'; }
 else if (comments && ev.platform !== 'kubescope') { op = 'deny'; note = '댓글로 다시 쓰기는 KubeScope 수정안 화면에서 합니다.'; }
 else if (comments && !comments.length) { op = 'deny'; note = '고른 댓글이 없습니다.'; }
 else if ((op === 'use' || op === 'rework') && !/^[0-9a-f]{12}$/.test(run)) { op = 'deny'; note = '수정안 번호가 올바르지 않습니다.'; }
-return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments } }];
+return [{ json: { ...ev, op, note, incident_id: op === 'make' ? Number(value) : null, fix_run: op === 'use' || op === 'rework' ? run : null, comments, handoff } }];
 """
 FIX_RENDER = """
 // 진행 이벤트 → 진행 글 (머리 한 줄, 바꾼 내용 한 문장(머리말 없이), 바뀐 곳, 영향, 버튼, 꼬리). 모델이 쓴 이유는 글자만 남긴다.
@@ -2116,7 +2125,8 @@ return [{ json: { channel: place.channel ?? null, ts: place.ts ?? null, text: he
 """
 FIX_START_RESULT = """
 // 수정안 만들기 결과. 201 이면 진행 이벤트가 진행 글을 고친다. 아니면 이유를 진행 글에 바로 쓴다.
-const req = $('버튼 정리').item.json, post = $('진행 글').item.json, res = $json;
+// 화면의 수정안 요청은 진행 글을 올리지 않는다 (Slack 글이 없다)
+const req = $('버튼 정리').item.json, post = $('진행 글').isExecuted ? $('진행 글').item.json : {}, res = $json;
 const rework = req.op === 'rework';
 const why = rework && res.body?.error ? String(res.body.error).slice(0, 200)
   : { 409: '이 사건에 진행 중인 수정안이 있습니다. 그 진행 글을 보세요.', 422: '이 보고서에는 수정 인계서가 없어 수정안을 만들 수 없습니다 (보안 사건이거나 원인이 설정이 아님).',
@@ -2144,12 +2154,15 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     node(W, "WF-01 에서 호출", "n8n-nodes-base.executeWorkflowTrigger", 1.1, (0, 300), {"inputSource": "passthrough"}),
     code(W, "버튼 정리", (220, 300), FIX_REQ),
     if_true(W, "만들기?", (440, 300), "={{ $json.op === 'make' || $json.op === 'rework' }}"),
+    if_true(W, "화면 요청?", (660, 330), "={{ $json.op === 'request' }}"),
     http(W, "진행 글", (660, 200), "POST", f"{GATEWAY}/slack/post",
          "={{ JSON.stringify({ channel: $json.channel_id, thread_ts: $json.thread_id, text: $json.op === 'rework' "
          "? ':hourglass_flowing_sand: *수정안* · 원인 분석을 바탕으로 다시 고치려고 줄 섰습니다' : ':hourglass_flowing_sand: *수정안* · 만들려고 줄 섰습니다' }) }}", "gateway"),
     http(W, "수정안 시작", (880, 200), "POST",
          "={{ $('버튼 정리').item.json.op === 'rework' ? '" + AGENT + "/fixes/' + $('버튼 정리').item.json.fix_run + '/rework' : '" + AGENT + "/fixes' }}",
-         "={{ JSON.stringify({ incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, "
+         "={{ JSON.stringify($('버튼 정리').item.json.op === 'request' "
+         "? { handoff: $('버튼 정리').item.json.handoff, user_id: $('버튼 정리').item.json.user_id, place: { kubescope: 'page' } } "
+         ": { incident_id: $('버튼 정리').item.json.incident_id, user_id: $('버튼 정리').item.json.user_id, "
          "place: { channel: $('버튼 정리').item.json.channel_id, ts: $json.body?.ts, thread_ts: $('버튼 정리').item.json.thread_id } }) }}", "agent", timeout_ms=15000),
     code(W, "시작 결과", (1100, 200), FIX_START_RESULT),
     if_true(W, "시작 못 함?", (1320, 200), "={{ !$json.ok && !!$json.ts }}"),
@@ -2180,7 +2193,8 @@ fix = workflow(W, "WF-07 fix (수정안)", [
     call_audit(W, "감사 (WF-99)", (2640, 300)),
 ], links(
     ("WF-01 에서 호출", "버튼 정리"), ("버튼 정리", "만들기?"),
-    ("만들기?", "진행 글", 0), ("만들기?", "고르기?", 1),
+    ("만들기?", "진행 글", 0), ("만들기?", "화면 요청?", 1),
+    ("화면 요청?", "수정안 시작", 0), ("화면 요청?", "고르기?", 1),
     ("진행 글", "수정안 시작"), ("수정안 시작", "시작 결과"), ("시작 결과", "시작 못 함?"), ("시작 결과", "감사 기록"),
     ("시작 못 함?", "진행 글에 이유", 0),
     ("고르기?", "버튼 전달", 0), ("고르기?", "거절 답장", 1),

@@ -759,6 +759,20 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   assert(/이어진 시도 2번째/.test(flat(child)), '새 수정안: 몇 번째 시도인지');
   const startRes = codeOf(fx, '시작 결과');
   assert(/req.op === 'rework'/.test(startRes) && /res.body\?.error/.test(startRes), '다시 고치기 실패: agent 가 준 이유를 진행 글에');
+  // KubeScope 화면의 수정안 요청 (fix_request, 값 = 인계서): KubeScope 에서만, 인계서가 객체여야, 진행 글 없이 agent 로
+  const page = (platform, value, role = 'operator') => run(codeOf(fx, '버튼 정리'), { platform, role, user_id: 'kubescope:u1', channel_id: null, action: { id: 'fix_request', value } })[0].json;
+  const ho = { category: 'config', targets: [{ kind: 'Deployment', namespace: 'shop', name: 'web' }], hypothesis: 'CPU 요청 2 → 800m' };
+  const pg = page('kubescope', JSON.stringify(ho));
+  assert(pg.op === 'request' && pg.handoff.targets[0].name === 'web' && pg.incident_id === null, '화면 요청: 인계서를 넘긴다');
+  assert(page('slack', JSON.stringify(ho)).op === 'deny', '화면 요청: Slack 에서는 못 보냄');
+  assert(page('kubescope', JSON.stringify(ho), 'viewer').op === 'deny', '화면 요청: operator 만');
+  assert(page('kubescope', '[1]').op === 'deny' && page('kubescope', 'x').op === 'deny' && page('kubescope', JSON.stringify({ a: 'x'.repeat(9000) })).op === 'deny', '화면 요청: 인계서 모양·크기');
+  const fxNodes = Object.fromEntries(fx.nodes.map(n => [n.name, n]));
+  assert(fx.connections['만들기?'].main[1][0].node === '화면 요청?' && fx.connections['화면 요청?'].main[0][0].node === '수정안 시작' && fx.connections['화면 요청?'].main[1][0].node === '고르기?', '화면 요청: 진행 글을 건너뛰고 수정안 시작으로');
+  assert(/op === 'request'/.test(fxNodes['수정안 시작'].parameters.jsonBody) && /kubescope: 'page'/.test(fxNodes['수정안 시작'].parameters.jsonBody), '화면 요청: agent 에 인계서와 KubeScope 자리');
+  // 진행 글이 없는 요청의 시작 결과: 진행 글을 고치지 않는다 (ts 없음)
+  const sr = run(startRes, { statusCode: 409, body: { error: 'busy' } }, { '버튼 정리': { ...pg, op: 'request' } })[0].json;
+  assert(sr.ok === false && !sr.ts, '화면 요청 실패: 고칠 진행 글이 없다');
 }
 
 // ── 위험 세션 격리 버튼 (sec_quarantine_pod): 카드에 붙는 조건, 누른 뒤 다시 확인, 상한, viewer, 두 번 누름 ──
