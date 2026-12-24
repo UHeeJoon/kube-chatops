@@ -247,8 +247,10 @@ def pr_body(run: dict[str, Any], user: str) -> str:
         *[f"- {i}" for i in w.get("impact") or ["(없음)"]],
         "",
         "## 반영 뒤 확인",
-        f"병합하면 kube-chatops 가 반영을 기다렸다가 {dw.get('window', '')} 동안 아래 값이 {dw.get('op', '')} {dw.get('threshold', '')} 인지 봅니다. "
-        "나아지지 않으면 Slack 에 [되돌리기] 가 붙습니다.",
+        (f"병합하면 kube-chatops 가 {dw.get('window', '')} 동안 새 리소스가 클러스터에 보이는지 봅니다. 되돌리려면 이 PR 을 revert 하세요."
+         if w.get("create") else
+         f"병합하면 kube-chatops 가 반영을 기다렸다가 {dw.get('window', '')} 동안 아래 값이 {dw.get('op', '')} {dw.get('threshold', '')} 인지 봅니다. "
+         "나아지지 않으면 Slack 에 [되돌리기] 가 붙습니다."),
         "",
         f"`{dw.get('query', '')}`",
         "",

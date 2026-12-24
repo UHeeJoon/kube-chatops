@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from . import graph as g  # noqa: E402
 from . import handoff as fixhandoff  # noqa: E402
-from . import aftermerge, codecheck, codefix, fixwork, progress, retro, revise  # noqa: E402
+from . import aftermerge, codecheck, codefix, fixwork, newfile, progress, retro, revise  # noqa: E402
 from .budget import Ledger, Usage  # noqa: E402
 from .config import settings  # noqa: E402
 from .fixruns import Busy, FixRuns  # noqa: E402
@@ -311,12 +311,51 @@ async def _fix_ready(state: Any, run: dict[str, Any], note: str) -> dict[str, An
     return moved
 
 
+async def _fix_write_new(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
+    """writing (새 리소스): 화면에서 쓴 YAML 을 새 파일로, kustomization 이 있으면 resources 에 한 줄 더해 커밋 → checking.
+    모델은 쓰지 않는다 (LLM 비용 없음)."""
+    _, gw, _ = state.fix_tools
+    w = dict(run.get("work") or {})
+    t = run["handoff"]["targets"][0]
+    text = run["handoff"]["create"]["manifest"]
+    if newfile.parse(text, t)[0] is None:
+        await _fix_fail(state, run, "YAML 이 요청과 다릅니다")
+        return None
+    if await gw.read(run["connection"], run["path"], w["base_branch"]):
+        await _fix_fail(state, run, f"{run['path']} 가 그새 생겼습니다")
+        return None
+    diff = newfile.file_diff(run["path"], "", text)
+    kust = None
+    if w.get("kustomization"):
+        got = await gw.read(run["connection"], w["kustomization"], w["base_branch"])
+        try:
+            if not got:
+                raise ValueError(f"{w['kustomization']} 를 읽지 못했습니다")
+            kust = newfile.add_to_kustomization(got[0], run["path"].rsplit("/", 1)[-1])
+        except ValueError as e:
+            await _fix_fail(state, run, str(e))
+            return None
+        diff += newfile.file_diff(w["kustomization"], got[0], kust)
+    title = f"새 {t['kind']} {t['namespace']}/{t['name']}"
+    msg = f"{title} (kube-chatops 수정안 {run['id']})"
+    base_commit, commit = await fixwork.commit(gw, run["connection"], w["base_branch"], run["branch"], run["path"], text, msg)
+    if kust is not None:
+        _, commit = await fixwork.commit(gw, run["connection"], w["base_branch"], run["branch"], w["kustomization"], kust, msg)
+    w.update(reason="KubeScope 만들기 화면에서 쓴 YAML 을 새 파일로 넣습니다" + (" (kustomization 에 더함)" if kust is not None else ""),
+             title=title, changes=[f"{run['path']}: 새 파일"] + ([f"{w['kustomization']}: resources 에 한 줄"] if kust is not None else []),
+             impact=[f"{t['kind']} {t['namespace']}/{t['name']} 를 새로 만듭니다"], base_commit=base_commit, commit=commit)
+    return await state.fixes.move(run["id"], "checking", expect="writing", note="새 파일", attempts=run["attempts"] + 1, base_sha="",
+                                  patch=diff[:60000], content_hash=hashlib.sha256(text.encode()).hexdigest(), work=w)
+
+
 async def _fix_write(state: Any, run: dict[str, Any]) -> dict[str, Any] | None:
     """writing: 모델이 바꿀 부분을 내고, 코드가 적용·파일 검사, 통과하면 fix/ 브랜치에 커밋 → checking.
     검사에 걸리면 이유를 돌려 다시 쓴다 (attempts 까지)."""
     fixes: FixRuns = state.fixes
     _, gw, _ = state.fix_tools
     w = dict(run.get("work") or {})
+    if w.get("create"):
+        return await _fix_write_new(state, run)
     budget = settings.daily_budget_usd
     if await state.ledger.spent_today() >= budget or await fixes.spent_today(settings.budget_timezone) >= budget * settings.fix_budget_share:
         await _fix_fail(state, run, "오늘 수정안에 쓸 LLM 예산을 다 썼습니다")
@@ -451,8 +490,8 @@ async def _fix_write_code(state: Any, run: dict[str, Any]) -> dict[str, Any] | N
 
 
 async def _fix_retry(state: Any, run: dict[str, Any], why: str) -> dict[str, Any] | None:
-    """검사·CI 실패: 시도가 남았으면 이유를 들고 writing 으로, 아니면 끝."""
-    if run["attempts"] >= settings.fix_max_attempts:
+    """검사·CI 실패: 시도가 남았으면 이유를 들고 writing 으로, 아니면 끝. 새 리소스는 다시 써도 같은 내용이라 바로 끝."""
+    if run["attempts"] >= settings.fix_max_attempts or (run.get("work") or {}).get("create"):
         await _fix_fail(state, run, why)
         return None
     return await state.fixes.move(run["id"], "writing", expect=run["state"], error=why[:4000], note="검사 실패 → 다시 쓰기")
@@ -488,8 +527,9 @@ async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: s
     fixes: FixRuns = state.fixes
     w = run.get("work") or {}
     branch = f"{run['branch']}-revert"
-    if run["kind"] != "config":
-        await _fix_fail(state, run, f"코드 수정은 자동으로 되돌리지 않습니다. GitHub 에서 PR #{run.get('pr_number')} 를 Revert 해 주세요")
+    if run["kind"] != "config" or w.get("create"):
+        what = "새 리소스" if w.get("create") else "코드 수정"
+        await _fix_fail(state, run, f"{what}는 자동으로 되돌리지 않습니다. GitHub 에서 PR #{run.get('pr_number')} 를 Revert 해 주세요")
         return await fixes.get(run["id"]) or run
     try:
         cur = await gw.read(run["connection"], run["path"], w.get("base_branch"))
@@ -634,14 +674,21 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                     await fixes.move(fix_id, "failed", expect="locating", error=f"{cf.repo}/{cf.prefix} 에 진행 중인 다른 수정안이 있습니다")
                     break
             elif st == "locating":
+                create = bool(run["handoff"].get("create"))
                 try:
-                    found = await locate(run["handoff"], argo, gw)
+                    if create:
+                        place = await newfile.locate_new(run["handoff"], argo, gw)
+                        found = place.found
+                    else:
+                        found = await locate(run["handoff"], argo, gw)
                 except NotTarget as e:
                     await fixes.move(fix_id, "not_target", expect="locating", error=str(e))
                     break
                 s = found.source
                 work = {"app": found.owner.app, "base_branch": found.branch,
                         "source": {"kind": s.kind, "repo": s.repo, "path": s.path, "revision": s.revision, "position": s.position}, **revise.carry(run)}
+                if create:
+                    work.update(create=True, kustomization=place.kustomization)
                 try:
                     run = await fixes.move(fix_id, "writing", expect="locating", note=f"{found.owner.app} → {found.repo}/{found.path}",
                                            connection=found.connection, repo=found.repo, path=found.path, base_sha=found.base_sha,
@@ -655,7 +702,10 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
                 run = await fixes.move(fix_id, "waiting_ci", expect="checking", note="재현 커밋의 CI 를 기다림")
             elif st == "checking":
                 w = run["work"]
-                r = await fixwork.render_check(argo, dry, w["app"], _source(w), w["base_commit"], w["commit"])
+                if w.get("create"):
+                    r = await newfile.render_check(argo, dry, w["app"], _source(w), w["base_commit"], w["commit"], run["handoff"]["targets"][0])
+                else:
+                    r = await fixwork.render_check(argo, dry, w["app"], _source(w), w["base_commit"], w["commit"])
                 if not r.ok:
                     run = await _fix_retry(state, run, r.feedback())
                     continue

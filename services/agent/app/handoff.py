@@ -104,7 +104,17 @@ def build(raw: Any, *, security: bool) -> dict[str, Any] | None:
 
 
 def from_page(raw: Any) -> dict[str, Any] | None:
-    """KubeScope 화면(비용·네트워크 정책)이 만든 인계서. 조사의 인계서와 같은 검사를 지나고 설정 수정이어야 한다."""
+    """KubeScope 화면(비용·네트워크 정책·만들기)이 만든 인계서. 조사의 인계서와 같은 검사를 지나고 설정 수정이어야 한다.
+    만들기는 create.manifest(화면에서 쓴 YAML)를 더 싣는다. 있는데 틀리면 인계서 전체를 받지 않는다."""
+    from . import newfile  # newfile → locate → gateway 를 인계서 모듈이 늘 들고 있지 않게
+
     h = build(raw, security=False)
-    return h if h and h["category"] == "config" else None
+    if not h or h["category"] != "config":
+        return None
+    if isinstance(raw, dict) and raw.get("create") is not None:
+        create = newfile.from_handoff(raw.get("create"), h["targets"])
+        if create is None:
+            return None
+        h["create"] = create
+    return h
 

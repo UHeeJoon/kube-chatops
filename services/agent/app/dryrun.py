@@ -22,6 +22,15 @@ PLURALS = {
     ("apps", "DaemonSet"): "daemonsets",
     ("", "ConfigMap"): "configmaps",
     ("autoscaling", "HorizontalPodAutoscaler"): "horizontalpodautoscalers",
+    # 새 리소스 수정안(newfile)이 만드는 종류
+    ("batch", "Job"): "jobs",
+    ("batch", "CronJob"): "cronjobs",
+    ("", "Service"): "services",
+    ("", "PersistentVolumeClaim"): "persistentvolumeclaims",
+    ("", "ServiceAccount"): "serviceaccounts",
+    ("networking.k8s.io", "Ingress"): "ingresses",
+    ("networking.k8s.io", "NetworkPolicy"): "networkpolicies",
+    ("policy", "PodDisruptionBudget"): "poddisruptionbudgets",
 }
 
 
