@@ -18,7 +18,13 @@ install
 for d in statefulset/$R-postgres deploy/$R-observe deploy/$R-runbook deploy/$R-agent deploy/$R-n8n; do
   kubectl -n $NS rollout status $d --timeout=420s || { kubectl -n $NS logs $d --all-containers --tail=40; fail "$d"; }
 done
-[ "$(kubectl -n $NS get pod -l app.kubernetes.io/name=gateway -o jsonpath='{.items[0].status.containerStatuses[0].started}')" = true ] || fail "게이트웨이가 뜨지 않는다"
+# 가짜 토큰이라 게이트웨이는 Slack 인증에서 끝난다. 설정을 모두 읽고 거기까지 갔는지 본다
+for i in $(seq 30); do
+  { kubectl -n $NS logs deploy/$R-gateway; kubectl -n $NS logs deploy/$R-gateway --previous; } > /tmp/gateway.log 2>&1 || true
+  grep -q 'invalid_auth' /tmp/gateway.log && break
+  [ "$i" = 30 ] && { cat /tmp/gateway.log; fail "게이트웨이가 Slack 인증까지 가지 못한다"; }; sleep 3
+done
+kubectl -n $NS get pods -l 'app.kubernetes.io/name in (agent,runbook,n8n)' -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{" "}{end}' | grep -q '[1-9]' && fail "처음 설치할 때 재시작한 파드가 있다"
 
 secret() { kubectl -n $NS get secret $R-secrets -o jsonpath="{.data.$1}" | base64 -d; }
 kubectl -n $NS port-forward svc/$R-observe 18080:8080 > /dev/null & PF1=$!

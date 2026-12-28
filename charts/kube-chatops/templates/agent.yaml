@@ -38,6 +38,7 @@ spec:
       terminationGracePeriodSeconds: 60 # 진행 중인 조사를 끝낼 시간
       securityContext: {{ include "kc.podSecurity" 10001 | nindent 8 }}
       {{- include "kc.scheduling" . | nindent 6 }}
+      initContainers: {{- include "kc.waitDb" . | nindent 8 }}
       containers:
         - name: app
           image: {{ include "kc.image" (list . "agent") }}

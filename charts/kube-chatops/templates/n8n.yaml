@@ -63,6 +63,7 @@ spec:
       securityContext: {{ include "kc.podSecurity" 1000 | nindent 8 }}
       {{- include "kc.scheduling" . | nindent 6 }}
       initContainers:
+        {{- include "kc.waitDb" . | nindent 8 }}
         - name: import
           image: {{ .Values.n8n.image }}
           command: [sh, /scripts/import.sh]
