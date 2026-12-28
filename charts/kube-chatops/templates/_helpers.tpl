@@ -72,7 +72,8 @@ checksum/secret-values: {{ toJson .Values.secrets | sha256sum }}
 {{- end }}
 {{- end }}
 
-{{/* 자리표시자를 채운 워크플로 JSON: (list $ 파일경로) */}}
+{{/* 자리표시자를 채운 워크플로 JSON: (list $ 파일경로).
+   끈 기능의 주소도 비우지 않는다. n8n 은 주소가 빈 노드가 있으면 그 워크플로와, 그것을 부르는 WF-01 까지 게시하지 않는다 */}}
 {{- define "kc.workflow" -}}
 {{- $ := index . 0 -}}
 {{- $roles := list -}}
@@ -85,9 +86,9 @@ checksum/secret-values: {{ toJson .Values.secrets | sha256sum }}
   | replace "__KC_VIEW__" (ternary "KubeScope" "클러스터" (ne $.Values.kubescope.url ""))
   | replace "__KC_ROLES__" (join "," $roles)
   | replace "__KC_MLOPS__" "off"
-  | replace "__KC_MLFLOW_URL__" ""
+  | replace "__KC_MLFLOW_URL__" "http://mlops-off.invalid"
   | replace "__KC_MLFLOW_UI__" ""
-  | replace "__KC_MODEL_PREDICT_URL__" "" -}}
+  | replace "__KC_MODEL_PREDICT_URL__" "http://mlops-off.invalid" -}}
 {{- end }}
 
 {{- define "kc.service" -}}

@@ -2,7 +2,7 @@
 
 사용: python3 n8n/render.py site.json 나갈폴더
 
-site.json 의 키는 아래 KEYS 다. 빠진 값은 빈 문자열이고, 모르는 키는 거절한다.
+site.json 의 키는 아래 KEYS 다. 빠진 값은 DEFAULTS 나 빈 문자열이고, 모르는 키는 거절한다.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ KEYS = {
     "roles": "__KC_ROLES__",
     "view": "__KC_VIEW__",
 }
+# 끈 기능의 주소도 비우지 않는다. n8n 은 주소가 빈 노드가 있으면 그 워크플로와, 그것을 부르는 WF-01 까지 게시하지 않는다
+DEFAULTS = {"view": "클러스터", "mlflow_url": "http://mlops-off.invalid", "model_predict_url": "http://mlops-off.invalid"}
 UNSAFE = re.compile(r"[\"'`\\$\x00-\x1f]")
 
 
@@ -31,7 +33,7 @@ def render(text: str, site: dict[str, str]) -> str:
     if unknown:
         raise ValueError(f"모르는 값: {', '.join(sorted(unknown))}")
     for key, token in KEYS.items():
-        value = str(site.get(key, "")) or ("클러스터" if key == "view" else "")
+        value = str(site.get(key, "")) or DEFAULTS.get(key, "")
         if UNSAFE.search(value):
             raise ValueError(f"{key} 에 쓸 수 없는 글자가 있습니다")
         text = text.replace(token, value)
