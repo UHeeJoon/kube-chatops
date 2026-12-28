@@ -7,13 +7,22 @@ NS=chatops R=kc-kube-chatops
 fail() { echo "실패: $*" >&2; kubectl get pods -A; kubectl -n $NS get events --sort-by=.lastTimestamp | tail -30; exit 1; }
 
 kind create cluster --name kc --wait 120s
-kind load docker-image --name kc local/kube-chatops/{mcp-observe,agent,mcp-runbook,chat-gateway-rs}:ci
-for n in shop payments $NS; do kubectl create ns $n; done
+kind load docker-image --name kc local/kube-chatops/{mcp-observe,agent,mcp-runbook,chat-gateway-rs,demo-app,load-gen}:ci
+for n in shop payments demo $NS; do kubectl create ns $n; done
 kubectl -n shop create deploy web --image=registry.k8s.io/pause:3.10
 kubectl -n shop create deploy locked --image=registry.k8s.io/pause:3.10
 kubectl -n shop annotate deploy web kube-chatops.io/actions=restart
 
-install() { helm upgrade --install kc . -n $NS -f ci/full.yaml --set image.registry=local/kube-chatops --set image.tag=ci "$@"; }
+echo "== 값을 하나도 주지 않은 설치"
+kubectl create ns monitoring
+kubectl -n monitoring create service clusterip prometheus-operated --tcp=9090
+kubectl -n monitoring create service clusterip loki --tcp=3100
+auto=$(helm install auto . -n shop --dry-run=server)
+for want in 'value: "http://prometheus-operated.monitoring.svc:9090"' 'value: "http://loki.monitoring.svc:3100"' 'name: ALLOWED_NAMESPACES, value: "shop"'; do
+  grep -qF "$want" <<< "$auto" || fail "기본값에 없다: $want"
+done
+
+install() { helm upgrade --install kc . -n $NS -f ci/full.yaml --set image.registry=local/kube-chatops --set image.tag=ci --set demo.enabled=true "$@"; }
 install
 for d in statefulset/$R-postgres deploy/$R-observe deploy/$R-runbook deploy/$R-agent deploy/$R-n8n; do
   kubectl -n $NS rollout status $d --timeout=420s || { kubectl -n $NS logs $d --all-containers --tail=40; fail "$d"; }
@@ -38,6 +47,8 @@ mcp() { curl -sS -o /tmp/mcp.out -w '%{http_code}' "http://localhost:18080/$1/mc
 pods() { echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pod_status","arguments":{"namespace":"'"$1"'"}}}'; }
 T=$(secret MCP_TOKEN)
 [ "$(mcp k8s "$T" "$(pods shop)")" = 200 ] && grep -q 'web-' /tmp/mcp.out || { cat /tmp/mcp.out; fail "shop 의 파드를 읽지 못한다"; }
+kubectl -n demo rollout status deploy/demo-app --timeout=120s
+mcp k8s "$T" "$(pods demo)" > /dev/null; grep -q 'demo-app-' /tmp/mcp.out || { cat /tmp/mcp.out; fail "demo 를 켰는데 조사할 곳에 없다"; }
 mcp k8s "$T" "$(pods kube-system)" > /dev/null; grep -q 'coredns' /tmp/mcp.out && fail "범위 밖을 읽었다"
 [ "$(mcp k8s wrong "$(pods shop)")" = 401 ] || fail "틀린 토큰을 받았다"
 kubectl auth can-i list pods -n kube-system --as=system:serviceaccount:$NS:$R-observe && fail "조회 계정이 kube-system 을 볼 수 있다"

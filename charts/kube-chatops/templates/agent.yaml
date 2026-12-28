@@ -3,9 +3,15 @@
 {{- $observe := printf "http://%s:8080" (include "kc.name" (list . "observe")) }}
 {{- $runbook := printf "http://%s:8080" (include "kc.name" (list . "runbook")) }}
 {{- $n8n := printf "http://%s:5678" (include "kc.name" (list . "n8n")) }}
+{{- $bot := include "kc.namespaces" . }}
+{{- if .Values.agent.namespaces }}{{ $bot = include "kc.withDemo" (list . .Values.agent.namespaces) }}{{ end }}
+{{- $default := include "kc.defaultNamespace" . }}
+{{- if not (has $default (splitList "," $bot)) }}{{ $default = first (splitList "," $bot) }}{{ end }}
+{{- $notes := .Values.agent.siteNotes }}
+{{- if .Values.demo.enabled }}{{ $notes = printf "%s\n%s" $notes (.Files.Get "files/demo-notes.md" | replace "__NS__" .Values.demo.namespace) }}{{ end }}
 {{- $mcp := list (printf "k8s=%s/k8s/mcp" $observe) }}
-{{- if .Values.observe.prometheusUrl }}{{ $mcp = append $mcp (printf "prometheus=%s/prometheus/mcp" $observe) }}{{ end }}
-{{- if .Values.observe.lokiUrl }}{{ $mcp = append $mcp (printf "loki=%s/loki/mcp" $observe) }}{{ end }}
+{{- if include "kc.prometheusUrl" . }}{{ $mcp = append $mcp (printf "prometheus=%s/prometheus/mcp" $observe) }}{{ end }}
+{{- if include "kc.lokiUrl" . }}{{ $mcp = append $mcp (printf "loki=%s/loki/mcp" $observe) }}{{ end }}
 {{- if .Values.runbook.enabled }}{{ $mcp = append $mcp (printf "runbook=%s/mcp" $runbook) }}{{ end }}
 {{- with .Values.kubescope.mcpUrl }}{{ $mcp = append $mcp (printf "kubescope=%s" .) }}{{ end }}
 apiVersion: v1
@@ -15,7 +21,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels: {{ include "kc.labels" (list . "agent") | nindent 4 }}
 data:
-  notes.md: {{ .Values.agent.siteNotes | toJson }}
+  notes.md: {{ $notes | toJson }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -31,7 +37,7 @@ spec:
     metadata:
       labels: {{ include "kc.labels" (list . "agent") | nindent 8 }}
       annotations:
-        checksum/site: {{ .Values.agent.siteNotes | sha256sum }}
+        checksum/site: {{ $notes | sha256sum }}
         {{- include "kc.secretChecksum" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false # 클러스터 권한이 없다. 조회는 MCP 서버로만 한다
@@ -68,8 +74,8 @@ spec:
             - { name: DAILY_BUDGET_USD, value: {{ .Values.agent.dailyBudgetUsd | quote }} }
             - { name: MAX_REQUEST_USD, value: {{ .Values.agent.maxRequestUsd | quote }} }
             - { name: BUDGET_TIMEZONE, value: {{ .Values.agent.budgetTimezone }} }
-            - { name: BOT_NAMESPACES, value: {{ join "," .Values.observe.namespaces | quote }} }
-            - { name: DEFAULT_NAMESPACE, value: {{ .Values.observe.defaultNamespace | default (first .Values.observe.namespaces) }} }
+            - { name: BOT_NAMESPACES, value: {{ $bot | quote }} }
+            - { name: DEFAULT_NAMESPACE, value: {{ $default }} }
             - { name: SITE_NOTES_FILE, value: /site/notes.md }
             - { name: GATEWAY_URL, value: "http://{{ include "kc.name" (list . "gateway") }}:8080" }
             - { name: JOB_CALLBACK_URL, value: {{ $n8n }}/webhook/job-result }

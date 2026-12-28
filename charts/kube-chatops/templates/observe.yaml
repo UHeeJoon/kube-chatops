@@ -5,7 +5,7 @@ metadata:
   name: {{ $n }}
   namespace: {{ .Release.Namespace }}
   labels: {{ include "kc.labels" (list . "observe") | nindent 4 }}
-{{- range .Values.observe.namespaces }}
+{{- range splitList "," (include "kc.namespaces" .) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -58,13 +58,16 @@ spec:
             - { name: SERVICE_NAME, value: {{ $n }} }
             - name: POD_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
-            - { name: ALLOWED_NAMESPACES, value: {{ join "," .Values.observe.namespaces | quote }} }
-            - { name: DEFAULT_NAMESPACE, value: {{ .Values.observe.defaultNamespace | default (first .Values.observe.namespaces) }} }
+            - { name: ALLOWED_NAMESPACES, value: {{ include "kc.namespaces" . | quote }} }
+            - { name: DEFAULT_NAMESPACE, value: {{ include "kc.defaultNamespace" . }} }
             - { name: ALLOWED_METRIC_PREFIXES, value: {{ join "," .Values.observe.allowedMetricPrefixes | quote }} }
-            {{- with .Values.observe.prometheusUrl }}
+            {{- with .Values.observe.alertNamespaces }}
+            - { name: ALERT_NAMESPACES, value: {{ join "," . | quote }} }
+            {{- end }}
+            {{- with include "kc.prometheusUrl" . }}
             - { name: PROMETHEUS_URL, value: {{ . | quote }} }
             {{- end }}
-            {{- with .Values.observe.lokiUrl }}
+            {{- with include "kc.lokiUrl" . }}
             - { name: LOKI_URL, value: {{ . | quote }} }
             {{- end }}
             {{- with .Values.observe.logSelectors.tetragon }}

@@ -1,0 +1,2 @@
+- 연습용 앱: 네임스페이스 `__NS__` 의 `demo-app` (주문 API, /api/orders/{id}) 과 `load-gen` (지속 부하). 지표는 `http_requests_total{method,path,status}`, `http_request_duration_seconds` (히스토그램), `demo_chaos_active{kind}`.
+- demo-app 은 오류가 날 때만 로그를 남깁니다. 원인을 좁힐 때 `demo_chaos_active{namespace="__NS__"}` 로 일부러 낸 장애인지 함께 봅니다. 그렇다면 조치는 type "none", reason 에 "/chaos/reset 으로 해제".

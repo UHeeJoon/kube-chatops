@@ -3,7 +3,7 @@ const fs = require('fs');
 const dir = process.argv[2];
 // 자리표시자는 시험용 값으로 채운다. site 를 주면 그 값으로 덮어쓴다
 const SITE = { AGENT_URL: 'http://agent:8080', GATEWAY_URL: 'http://chat-gateway:8080', KUBESCOPE_UI: 'https://scope.example.com', MLFLOW_URL: 'http://mlflow:5000',
-  MLFLOW_UI: 'http://mlflow.example.com', MODEL_PREDICT_URL: 'http://predictor/v1/models/m:predict', MLOPS: 'on', ROLES: 'U1=operator,U2=viewer', VIEW: 'KubeScope' };
+  MLFLOW_UI: 'http://mlflow.example.com', MODEL_PREDICT_URL: 'http://predictor/v1/models/m:predict', MLOPS: 'on', ROLES: 'U1=operator,U2=viewer', VIEW: 'KubeScope', ALERT_NAMESPACES: '' };
 const load = (f, site = {}) => JSON.parse(fs.readFileSync(`${dir}/${f}`, 'utf8').replace(/__KC_([A-Z_]+)__/g, (_, k) => ({ ...SITE, ...site })[k]));
 const codeOf = (wf, name) => wf.nodes.find(n => n.name === name).parameters.jsCode;
 // nodes: 노드 이름 → 출력 (배열이면 항목 여럿). input: 이 노드에 들어온 항목들 (없으면 $json 하나)
@@ -879,6 +879,13 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
 }
 
 // 설치 값: 역할 목록, 끈 기능, 연결하지 않은 화면
+{
+  const only = codeOf(load('wf-02-investigate.json', { ALERT_NAMESPACES: 'shop,payments' }), '알림 정리');
+  const alerts = (...ns) => ({ body: { alerts: ns.map(n => ({ status: 'firing', labels: { alertname: 'A', ...(n && { namespace: n }) }, annotations: {} })) } });
+  const kept = (code, ...ns) => (run(code, alerts(...ns))[0]?.json.alert.alerts ?? []).map(x => x.labels.namespace ?? '-').join();
+  assert(kept(only, 'demo', 'shop', 'payments') === 'shop,payments' && kept(only, 'demo') === '', '알림: 목록에 적은 여러 네임스페이스만 받는다');
+  assert(kept(only, null) === '-' && kept(prep, 'demo') === 'demo', '알림: 라벨이 없는 알림과, 목록이 빈 설치에서는 모두 받는다');
+}
 {
   const prep = codeOf(load('wf-01-intake.json'), '준비');
   const as = (user_id, over = {}, code = prep) => run(code, { body: { platform: 'slack', type: 'message', user_id, text: '파드 상태 어때?', ...over } })[0].json;

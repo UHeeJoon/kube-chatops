@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           grep -rhoE "${REGISTRY}/[a-z0-9-]+@sha256:[0-9a-f]{64}" deploy --include='*.yaml' | sort -u > images.txt
-          for name in mcp-observe agent chat-gateway-rs mcp-runbook; do # 차트가 쓰는 이미지
+          for name in mcp-observe agent chat-gateway-rs mcp-runbook demo-app load-gen; do # 차트가 쓰는 이미지
             grep -q "/${name}@" images.txt || { echo "::error::배포 저장소에 $name 이미지가 없다"; exit 1; }
           done
           {

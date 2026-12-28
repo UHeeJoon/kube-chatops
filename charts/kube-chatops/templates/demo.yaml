@@ -1,0 +1,105 @@
+{{- if .Values.demo.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-app
+  namespace: {{ .Values.demo.namespace }}
+  labels: {{ include "kc.labels" (list . "demo-app") | nindent 4 }}
+spec:
+  selector: {{ include "kc.selector" (list . "demo-app") | nindent 4 }}
+  ports: [{ name: http, port: 8080, targetPort: http }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: {{ .Values.demo.namespace }}
+  labels: {{ include "kc.labels" (list . "demo-app") | nindent 4 }}
+  annotations:
+    kube-chatops.io/actions: "restart"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "demo-app") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "demo-app") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{ include "kc.podSecurity" 10001 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "demo-app") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: http, containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: demo-app }
+          resources: { requests: { cpu: 20m, memory: 48Mi }, limits: { memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-gen
+  namespace: {{ .Values.demo.namespace }}
+  labels: {{ include "kc.labels" (list . "load-gen") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "load-gen") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "load-gen") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{ include "kc.podSecurity" 10001 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "load-gen") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: http, containerPort: 9100 }]
+          env:
+            - { name: TARGET_URL, value: "http://demo-app:8080" }
+            - { name: BASE_RPS, value: {{ .Values.demo.requestsPerSecond | quote }} }
+            - { name: PERIOD_SECONDS, value: "3600" }
+          resources: { requests: { cpu: 20m, memory: 48Mi }, limits: { memory: 128Mi } }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+---
+# 장애를 내는 /chaos 경로가 있어, 부하 생성기와 지표 수집만 들어오게 한다 (사람은 port-forward 로)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-app
+  namespace: {{ .Values.demo.namespace }}
+  labels: {{ include "kc.labels" (list . "demo-app") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{ include "kc.selector" (list . "demo-app") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{ include "kc.selector" (list . "load-gen") | nindent 14 }}
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ .Values.networkPolicy.monitoringNamespace }} } }
+      ports: [{ port: http }]
+{{- if .Values.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: demo-app
+  namespace: {{ .Values.demo.namespace }}
+  labels:
+    {{- include "kc.labels" (list . "demo-app") | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "demo-app") | nindent 6 }}
+  endpoints:
+    - { port: http, path: /metrics, interval: 15s }
+{{- end }}
+{{- end }}

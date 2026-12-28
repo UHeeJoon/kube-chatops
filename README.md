@@ -26,39 +26,29 @@ AI 는 조사와 제안만 합니다.
 Claude Code 같은 MCP 클라이언트에서 파드 상태, 이벤트, 롤아웃, PromQL, 로그를 읽습니다. 적은 네임스페이스에만 읽기 Role 이 생기고, Secret 과 ConfigMap 은 읽지 않습니다.
 
 ```sh
-helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops \
-  --namespace chatops --create-namespace \
-  --set 'observe.namespaces={shop,payments}' \
-  --set observe.prometheusUrl=http://kube-prometheus-stack-prometheus.monitoring.svc:9090 \
-  --set observe.lokiUrl=http://loki.monitoring.svc:3100
+helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops -n shop
 ```
+
+이대로 설치하면 `shop` 네임스페이스를 보고, `monitoring` 네임스페이스에서 Prometheus 와 Loki 를 찾아 연결합니다. 여러 곳을 보려면 `--set 'observe.namespaces={shop,payments}'` 를 더합니다.
 
 설치가 끝나면 `port-forward` 와 `claude mcp add` 명령이 화면에 나옵니다. 저장소를 받아 `helm install kc charts/kube-chatops` 로도 설치할 수 있습니다.
 
 ### Slack ChatOps
 
 1. [`docs/slack-app-manifest.yaml`](docs/slack-app-manifest.yaml) 로 Slack 앱을 만들고 앱 토큰(`xapp-`)과 봇 토큰(`xoxb-`)을 받습니다. 알림을 올릴 채널에 봇을 초대합니다.
-2. 값 파일을 씁니다.
+2. 값 파일을 씁니다. 꼭 적을 것은 채널과 승인할 사람뿐입니다.
 
    ```yaml
-   observe:
-     namespaces: [shop]
-     prometheusUrl: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
-     lokiUrl: http://loki.monitoring.svc:3100
    chatops:
      enabled: true
    slack:
      alertChannel: C0123456789
      operators: [U0123456789]     # 조사와 조치 승인
-     viewers: []                  # 조사만
-   agent:
-     dailyBudgetUsd: 5            # Claude API 하루 상한
-     siteNotes: |                 # 조사 프롬프트에 들어가는 이 클러스터의 설명
-       - 서비스: `orders` (주문 API), `payments` (결제). 네임스페이스 shop.
-       - 지표: `http_requests_total{service,status}`
-   actions:
-     namespaces: [shop]           # 재시작과 격리를 허용할 곳. 비우면 조사와 제안만
+   observe:
+     namespaces: [shop, payments]
    ```
+
+   나머지는 기본값으로 돕니다 (Claude API 하루 5달러까지, 조치 없이 조사와 제안만). 필요할 때 더할 것은 두 가지입니다: 재시작을 허용할 `actions.namespaces`, 서비스와 지표를 설명해 조사를 정확하게 하는 `agent.siteNotes`.
 
 3. 토큰을 넣어 설치합니다.
 
@@ -68,7 +58,20 @@ helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops \
    ```
 
 4. 화면에 나온 안내대로 n8n 관리자 계정을 만들고, Alertmanager 에 webhook 을 더합니다. n8n 은 **처음 연 사람이 관리자**가 되므로 바로 만들어 둡니다.
-5. 재시작을 허용할 Deployment 에 `kube-chatops.io/actions: "restart"` 어노테이션을 붙입니다. 이 표시가 없는 것은 API 서버의 승인 정책이 거절합니다.
+5. `actions.namespaces` 를 적었다면, 재시작을 허용할 Deployment 에 `kube-chatops.io/actions: "restart"` 어노테이션을 붙입니다. 이 표시가 없는 것은 API 서버의 승인 정책이 거절합니다.
+
+### 무엇을 볼지 정하는 값
+
+바꾸지 않아도 됩니다. 범위를 넓히거나 좁힐 때만 씁니다.
+
+| 값 | 정하는 것 | 비우면 |
+|---|---|---|
+| `observe.namespaces` | 조사할 수 있는 네임스페이스. `[shop, payments]` 처럼 여러 개를 적으면 모두 봄 | 설치한 네임스페이스 (`demo.enabled` 를 켰으면 demo) |
+| `agent.namespaces` | 알림 조사와, KubeScope 를 연결하지 않은 Slack 사용자의 범위. 위 목록 안에서 좁힘 | 위 목록 전부 |
+| `alerts.namespaces` | 받아서 조사할 알림의 네임스페이스. 라벨이 없는 알림은 항상 받음 | 모두 받음 |
+| `observe.alertNamespaces` | 울린 알림의 목록만 더 볼 곳 | 없음 |
+| `observe.allowedMetricPrefixes` | 네임스페이스와 상관없이 볼 지표 | 없음 (기본값은 노드 지표) |
+| `demo.enabled` | 장애를 내 볼 수 있는 연습용 앱. `true` 면 설치하고 조사할 곳에 더함 | `false`: 설치하지 않고 보지도 않음 |
 
 모든 값과 설명은 [`charts/kube-chatops/values.yaml`](charts/kube-chatops/values.yaml) 에 있습니다.
 

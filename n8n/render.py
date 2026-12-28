@@ -20,6 +20,7 @@ KEYS = {
     "mlflow_ui": "__KC_MLFLOW_UI__",
     "model_predict_url": "__KC_MODEL_PREDICT_URL__",
     "mlops": "__KC_MLOPS__",
+    "alert_namespaces": "__KC_ALERT_NAMESPACES__",
     "roles": "__KC_ROLES__",
     "view": "__KC_VIEW__",
 }

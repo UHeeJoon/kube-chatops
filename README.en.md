@@ -19,14 +19,12 @@ Requires Kubernetes 1.30+ and Helm 3.8+.
 Gives an MCP client such as Claude Code access to pod status, events, rollouts, PromQL and logs.
 
 ```sh
-helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops \
-  --namespace chatops --create-namespace \
-  --set 'observe.namespaces={shop,payments}' \
-  --set observe.prometheusUrl=http://kube-prometheus-stack-prometheus.monitoring.svc:9090 \
-  --set observe.lokiUrl=http://loki.monitoring.svc:3100
+helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops -n shop
 ```
 
-Leave out `prometheusUrl` or `lokiUrl` and that endpoint is not served.
+With no values it reads the namespace it is installed in and connects to Prometheus and Loki if it finds them in `monitoring`. To cover more, add `--set 'observe.namespaces={shop,payments}'`.
+
+Set `observe.prometheusUrl` or `observe.lokiUrl` if yours live elsewhere. An endpoint without a backend is not served.
 
 | Endpoint | Tools |
 |---|---|
@@ -61,6 +59,15 @@ Adds the agent, Slack gateway, runbook search, n8n and PostgreSQL (about 3 GiB o
 
 3. Follow the printed notes: create the n8n owner account right away (the first visitor becomes the owner) and add the Alertmanager webhook.
 4. Annotate each Deployment that may be restarted with `kube-chatops.io/actions: "restart"`.
+
+### What it looks at
+
+| Value | Meaning | Default |
+|---|---|---|
+| `observe.namespaces` | Namespaces it may read. List several to investigate all of them | the release namespace |
+| `agent.namespaces` | Narrower scope for alert investigations and Slack users without a linked KubeScope account | all of the above |
+| `alerts.namespaces` | Accept alerts from these namespaces only. Alerts without a `namespace` label are always accepted | accept all |
+| `demo.enabled` | Install a practice app you can break on purpose, and add it to the scope | `false` |
 
 If you deploy through `helm template` (Argo CD does), create the Secret yourself and set `secrets.existingSecret`. The [Korean README](README.md) lists the keys.
 

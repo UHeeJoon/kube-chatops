@@ -2,7 +2,7 @@
 name: chart
 on:
   pull_request:
-    paths: ["charts/**", "n8n/**", "services/agent/**", "services/mcp-observe/**", "services/mcp-runbook/**", "services/chat-gateway-rs/**", ".github/workflows/chart.yml"]
+    paths: ["charts/**", "n8n/**", "services/agent/**", "demo/demo-app/**", "demo/load-gen/**", "services/mcp-observe/**", "services/mcp-runbook/**", "services/chat-gateway-rs/**", ".github/workflows/chart.yml"]
   workflow_dispatch:
 
 permissions:
@@ -28,9 +28,13 @@ jobs:
       - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3
       - name: 이 커밋의 이미지 만들기
         run: |
-          for name in mcp-observe agent mcp-runbook chat-gateway-rs; do
+          # 서로 상관없는 이미지라 함께 만든다. 하나라도 실패하면 멈춘다
+          pids=()
+          for dir in services/{mcp-observe,agent,mcp-runbook,chat-gateway-rs} demo/{demo-app,load-gen}; do
+            name=${dir##*/}
             docker buildx build --load -t "local/kube-chatops/$name:ci" --build-context mcp-common=services/mcp-common \
-              --cache-from "type=gha,scope=$name" "services/$name"
+              --cache-from "type=gha,scope=$name" "$dir" > "/tmp/build-$name.log" 2>&1 & pids+=("$!:$name")
           done
+          for p in "${pids[@]}"; do wait "${p%%:*}" || { tail -40 "/tmp/build-${p#*:}.log"; exit 1; }; done
       - name: kind 에 설치하고 확인
         run: bash charts/kube-chatops/ci/install.sh

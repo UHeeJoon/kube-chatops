@@ -1,6 +1,7 @@
 {{- $observe := include "kc.name" (list . "observe") -}}
-조회 서버가 볼 수 있는 네임스페이스: {{ join ", " .Values.observe.namespaces }}
-엔드포인트: /k8s/mcp{{ if .Values.observe.prometheusUrl }}, /prometheus/mcp{{ end }}{{ if .Values.observe.lokiUrl }}, /loki/mcp{{ end }}
+조회 서버가 볼 수 있는 네임스페이스: {{ include "kc.namespaces" . | replace "," ", " }}
+Prometheus: {{ include "kc.prometheusUrl" . | default (printf "찾지 못해 끔 (%s 네임스페이스에 없음. observe.prometheusUrl 로 지정)" .Values.networkPolicy.monitoringNamespace) }}
+Loki: {{ include "kc.lokiUrl" . | default (printf "찾지 못해 끔 (%s 네임스페이스에 없음. observe.lokiUrl 로 지정)" .Values.networkPolicy.monitoringNamespace) }}
 
 Claude Code 에서 써 보기:
 

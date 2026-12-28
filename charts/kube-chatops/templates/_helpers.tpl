@@ -72,6 +72,24 @@ checksum/secret-values: {{ toJson .Values.secrets | sha256sum }}
 {{- end }}
 {{- end }}
 
+{{/* 적은 목록에 demo 를 켰을 때의 네임스페이스를 더한다 (쉼표로 이음): (list $ 목록) */}}
+{{- define "kc.withDemo" -}}
+{{- $l := index . 1 }}{{ if (index . 0).Values.demo.enabled }}{{ $l = append $l (index . 0).Values.demo.namespace }}{{ end }}{{ join "," (uniq $l) }}
+{{- end }}
+{{/* 아무것도 적지 않으면 설치한 네임스페이스를 본다 */}}
+{{- define "kc.namespaces" -}}{{ include "kc.withDemo" (list . .Values.observe.namespaces) | default .Release.Namespace }}{{- end }}
+{{- define "kc.defaultNamespace" -}}{{ .Values.observe.defaultNamespace | default (first (splitList "," (include "kc.namespaces" .))) }}{{- end }}
+
+{{/* 주소를 적지 않으면 monitoringNamespace 에서 흔한 이름의 Service 를 찾는다. 없거나 helm template 이면 빈 값 */}}
+{{- define "kc.findService" -}}
+{{- $ := index . 0 }}{{ $ns := $.Values.networkPolicy.monitoringNamespace }}{{ $url := "" -}}
+{{- if $.Values.observe.autodetect }}{{ range $c := index . 1 }}{{ if not $url }}
+{{- $svc := lookup "v1" "Service" $ns (index $c 0) }}{{ if $svc }}{{ $url = printf "http://%s.%s.svc:%d" (index $c 0) $ns (index $c 1) }}{{ end }}
+{{- end }}{{ end }}{{ end }}{{ $url -}}
+{{- end }}
+{{- define "kc.prometheusUrl" -}}{{ .Values.observe.prometheusUrl | default (include "kc.findService" (list . (list (list "prometheus-operated" 9090) (list "prometheus-server" 80) (list "prometheus" 9090)))) }}{{- end }}
+{{- define "kc.lokiUrl" -}}{{ .Values.observe.lokiUrl | default (include "kc.findService" (list . (list (list "loki-gateway" 80) (list "loki" 3100)))) }}{{- end }}
+
 {{/* 자리표시자를 채운 워크플로 JSON: (list $ 파일경로).
    끈 기능의 주소도 비우지 않는다. n8n 은 주소가 빈 노드가 있으면 그 워크플로와, 그것을 부르는 WF-01 까지 게시하지 않는다 */}}
 {{- define "kc.workflow" -}}
@@ -85,6 +103,7 @@ checksum/secret-values: {{ toJson .Values.secrets | sha256sum }}
   | replace "__KC_KUBESCOPE_UI__" (trimSuffix "/" $.Values.kubescope.url)
   | replace "__KC_VIEW__" (ternary "KubeScope" "클러스터" (ne $.Values.kubescope.url ""))
   | replace "__KC_ROLES__" (join "," $roles)
+  | replace "__KC_ALERT_NAMESPACES__" (ternary (include "kc.withDemo" (list $ $.Values.alerts.namespaces)) "" (gt (len $.Values.alerts.namespaces) 0))
   | replace "__KC_MLOPS__" "off"
   | replace "__KC_MLFLOW_URL__" "http://mlops-off.invalid"
   | replace "__KC_MLFLOW_UI__" ""

@@ -38,12 +38,29 @@ print("워크플로", len(flows), "개, 리소스", len(docs), "개")
 PY
 
 # 잘못된 값은 설치 전에 이유를 말하고 멈춘다
+# demo 는 켠 설치에만 있고, 켜면 조사할 곳에 들어간다. 목록은 여러 개를 모두 쓴다
+env_of() { python3 -c 'import sys,yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d["kind"]=="Deployment" and d["metadata"]["name"].endswith(sys.argv[2]):
+        print(next((e.get("value","") for e in d["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"]==sys.argv[3]),""))' "$@"; }
+is() { [ "$1" = "$2" ] || fail "기대 $2, 실제 $1"; }
+is "$(env_of "$out/full.yaml" -observe ALLOWED_NAMESPACES)" shop,payments
+is "$(env_of "$out/full.yaml" -agent BOT_NAMESPACES)" shop,payments
+helm template kc . -f ci/full.yaml --set demo.enabled=true --set 'agent.namespaces={payments}' --set 'alerts.namespaces={shop}' > "$out/demo.yaml"
+is "$(env_of "$out/demo.yaml" -observe ALLOWED_NAMESPACES)" shop,payments,demo
+is "$(env_of "$out/demo.yaml" -agent BOT_NAMESPACES)" payments,demo
+is "$(env_of "$out/demo.yaml" -agent DEFAULT_NAMESPACE)" payments
+is "$(grep -c "ALERT_NS = 'shop,demo'.split" "$out/demo.yaml")" 1
+helm template kc . -n my-app > "$out/default.yaml"
+is "$(env_of "$out/default.yaml" -observe ALLOWED_NAMESPACES)" my-app
+is "$(helm template kc . --set demo.enabled=true | grep -c '^kind: Deployment')" 3
+
 refuse() { helm template kc . "$@" > /dev/null 2>&1 && fail "받으면 안 되는 값: $*"; return 0; }
-refuse
 refuse --set 'observe.namespaces={shop}' --set chatops.enabled=true
 refuse --set 'observe.namespaces={shop}' --set observe.defaultNamespace=other
 refuse --set 'observe.namespaces={shop}' --set 'actions.namespaces={shop}'
 refuse -f ci/full.yaml --set "slack.operators={U0X'+alert}"
 refuse -f ci/full.yaml --set "kubescope.url=https://x'"
+refuse -f ci/full.yaml --set 'agent.namespaces={other}'
 refuse -f ci/full.yaml --set postgresql.enabled=false
 echo "렌더 검사 통과"
