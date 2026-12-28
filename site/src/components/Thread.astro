@@ -1,0 +1,136 @@
+---
+// 알림 하나가 조사되고 승인으로 끝나는 스레드. 글의 모양과 문구는 n8n/build_workflows.py 가 만드는 것과 같고, 서비스와 숫자는 예시다.
+// 단계(data-step): 1 알림, 2 조사 중, 3 보고서, 4 실행 중, 5 완료. 4 부터는 보는 사람이 버튼을 눌러야 간다.
+// JS 가 없으면 보고서까지 펼쳐 보인다.
+const calls = [
+  ["k8s__get_pod_status", "파드 2개, 재시작 0회"],
+  ["prometheus__query_range", "메모리 210Mi → 470Mi, 3시간 동안 계속 오름"],
+  ["prometheus__query_range", "p95 40ms → 1.8초, 13:50 부터"],
+  ["k8s__rollout_history", "마지막 배포 2일 전"],
+  ["loki__error_summary", "GC overhead 경고 128줄"],
+  ["runbook__search_runbooks", "메모리가 계속 오를 때"],
+];
+const checks = ["누른 사람이 operator 인지", "등록된 제안이고 아직 쓰지 않았는지", "재시작을 허용한 Deployment 인지", "API 서버의 승인 정책"];
+---
+
+<div class="kc-thread" data-step="3" data-thread>
+  <div class="kc-slack">
+    <p class="kc-chan"><b># ops-alerts</b><span>예시 스레드</span></p>
+
+    <article class="kc-msg">
+      <span class="kc-ava" aria-hidden="true"></span>
+      <div>
+        <p class="kc-who"><b>kube-chatops</b><time>14:02</time></p>
+        <p class="kc-line"><i class="kc-dot warn" data-until="4"></i><i class="kc-dot ok" data-from="5"></i><b><span data-until="4">경고 · orders 응답이 느려졌습니다</span><span data-from="5">해소 · orders 응답이 느려졌습니다</span></b></p>
+        <p><b>영향:</b> 주문 조회가 1초 넘게 걸립니다<br /><b>할 일:</b> 조사 결과 확인</p>
+        <p class="kc-tail"><code>OrdersHighLatency</code> · shop · 30~60초 뒤 이 스레드에 답이 달립니다</p>
+      </div>
+    </article>
+
+    <div class="kc-replies" aria-live="polite">
+      <article class="kc-msg" data-from="2" data-until="2">
+        <span class="kc-ava" aria-hidden="true"></span>
+        <div>
+          <p class="kc-who"><b>kube-chatops</b><time>14:02</time></p>
+          <p>조사하고 있습니다. 보통 30~60초 걸립니다.</p>
+        </div>
+      </article>
+
+      <article class="kc-msg" data-from="3">
+        <span class="kc-ava" aria-hidden="true"></span>
+        <div>
+          <p class="kc-who"><b>kube-chatops</b><time>14:03</time></p>
+          <p class="kc-line"><i class="kc-dot warn"></i><b>경고 · orders 메모리가 계속 올라 응답이 느려짐</b></p>
+          <p><b>할 일:</b> 재시작 제안 · <code>shop/orders</code> (위험 낮음) — 메모리를 비워 응답을 되돌립니다<br /><b>영향:</b> 주문 조회 p95 40ms → 1.8초</p>
+          <dl class="kc-fields">
+            <div><dt>느린 응답 (상위 5%)</dt><dd>1.8초 <small>평소 40ms</small></dd></div>
+            <div><dt>메모리</dt><dd>470Mi <small>평소 210Mi</small></dd></div>
+          </dl>
+          <p><b>원인</b> (확신 높음) 메모리 누수로 GC 가 잦아짐</p>
+          <p class="kc-act">
+            <button type="button" data-ask data-until="3">orders 재시작</button>
+            <span class="kc-done" data-from="4">orders 재시작 · 내가 승인함</span>
+          </p>
+          <p class="kc-tail">경과·근거·확인 못 한 것은 스레드에 · <code>OrdersHighLatency</code></p>
+          <div class="kc-confirm" role="group" aria-label="orders 재시작 확인" data-confirm hidden>
+            <p><b>orders 재시작</b></p>
+            <p><code>shop/orders</code> 파드를 하나씩 다시 시작합니다. 서비스는 유지됩니다. 1분쯤 걸립니다.</p>
+            <p class="kc-act"><button type="button" class="ghost" data-no>취소</button><button type="button" data-yes>실행</button></p>
+          </div>
+        </div>
+      </article>
+
+      <article class="kc-msg" data-from="4">
+        <span class="kc-ava" aria-hidden="true"></span>
+        <div>
+          <p class="kc-who"><b>kube-chatops</b><time>14:05</time></p>
+          <p data-until="4"><i class="kc-dot info"></i><b>진행 중</b> · orders 재시작. 파드 2개를 하나씩 새로 띄웁니다.</p>
+          <p data-from="5"><i class="kc-dot ok"></i><b>완료</b> · orders 재시작이 끝났습니다. 파드 2개가 모두 준비됐습니다.</p>
+        </div>
+      </article>
+    </div>
+  </div>
+
+  <aside class="kc-side">
+    <section>
+      <h3>에이전트가 읽은 것 <small>읽기 전용</small></h3>
+      <ol class="kc-calls">
+        {calls.map(([tool, got], i) => <li style={`--i:${i}`}><code>{tool}</code><span>{got}</span></li>)}
+      </ol>
+    </section>
+    <section class="kc-gate">
+      <h3>실행 전에 확인하는 것 <small>n8n</small></h3>
+      <ul>
+        {checks.map((c, i) => <li style={`--i:${i}`}>{c}</li>)}
+      </ul>
+    </section>
+    <button type="button" class="kc-replay" data-replay>처음부터 다시 보기</button>
+  </aside>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>("[data-thread]")) {
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const ask = root.querySelector<HTMLButtonElement>("[data-ask]")!;
+    const box = root.querySelector<HTMLElement>("[data-confirm]")!;
+    const parts = [...root.querySelectorAll<HTMLElement>("[data-from], [data-until]")];
+    let timers: number[] = [];
+    const go = (n: number) => {
+      root.dataset.step = String(n);
+      for (const el of parts) el.hidden = n < Number(el.dataset.from ?? 0) || n > Number(el.dataset.until ?? 9);
+    };
+    const confirm = (open: boolean) => {
+      box.hidden = !open;
+      if (open) box.querySelector<HTMLButtonElement>("[data-yes]")!.focus({ preventScroll: true });
+    };
+    const play = () => {
+      timers.forEach(clearTimeout);
+      confirm(false);
+      if (still) return go(3);
+      go(1);
+      timers = [window.setTimeout(() => go(2), 1200), window.setTimeout(() => go(3), 5200)];
+    };
+    ask.addEventListener("click", () => confirm(true));
+    root.querySelector("[data-no]")!.addEventListener("click", () => {
+      confirm(false);
+      ask.focus({ preventScroll: true });
+    });
+    root.querySelector("[data-yes]")!.addEventListener("click", () => {
+      confirm(false);
+      go(4);
+      timers.push(window.setTimeout(() => go(5), still ? 0 : 2600));
+    });
+    root.querySelector("[data-replay]")!.addEventListener("click", play);
+    // 화면에 들어올 때 한 번 재생한다
+    if (still) go(3);
+    else {
+      go(1);
+      new IntersectionObserver((entries, io) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          io.disconnect();
+          play();
+        }
+      }, { threshold: 0.25 }).observe(root);
+    }
+  }
+</script>

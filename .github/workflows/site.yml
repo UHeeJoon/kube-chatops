@@ -1,0 +1,58 @@
+name: site
+# 소개 사이트(site/, Astro Starlight)를 GitHub Pages 에 올린다: https://uheejoon.github.io/kube-chatops/
+# PR 에서는 빌드와 링크 검사만 하고, main 에서만 올린다.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - site/**
+      - charts/kube-chatops/values.yaml
+      - SECURITY.md
+      - .github/workflows/site.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 올리기는 한 번에 하나만. 이미 도는 배포는 끊지 않는다.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # 쪽마다 "마지막 수정" 날짜를 git 기록에서 읽는다
+      - uses: pnpm/action-setup@v4
+        with: { package_json_file: site/package.json }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # Astro 7 은 22.23.4 이상
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+      - name: 빌드 (안의 링크와 앵커 검사 포함)
+        working-directory: site
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with: { path: site/dist }
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
