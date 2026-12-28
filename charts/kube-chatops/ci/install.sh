@@ -60,9 +60,13 @@ as() { kubectl -n shop --as=system:serviceaccount:$NS:$R-actions "$@"; }
 # 승인 정책은 만든 뒤 잠시 있다가 적용된다
 for i in $(seq 30); do as delete pod -l app=locked --dry-run=server > /dev/null 2>&1 || break; [ "$i" = 30 ] && fail "격리하지 않은 파드를 지울 수 있다"; sleep 2; done
 as rollout restart deploy/web || fail "허용한 Deployment 를 재시작하지 못한다"
-as rollout restart deploy/locked 2>&1 | grep -q '허용하지 않았습니다' || fail "허용하지 않은 Deployment 를 재시작했다"
-as patch deploy/web -p '{"spec":{"replicas":3}}' 2>&1 | grep -q '바꿀 수 없습니다' || fail "replicas 를 바꿨다"
-as get secrets 2>&1 | grep -q Forbidden || fail "조치 계정이 Secret 을 볼 수 있다"
+# 거절된 명령은 0 이 아닌 값으로 끝나므로 출력만 받아 본다 (pipefail)
+denied() { local want="$1" out; shift; out=$(as "$@" 2>&1 || true); echo "  $* → $out"; [[ "$out" == *"$want"* ]]; }
+denied '허용하지 않았습니다' rollout restart deploy/locked || fail "허용하지 않은 Deployment 를 재시작했다"
+denied '바꿀 수 없습니다' patch deploy/web -p '{"spec":{"replicas":3}}' || fail "replicas 를 바꿨다"
+denied '격리된 파드' delete pod -l app=locked || fail "격리하지 않은 파드를 지웠다"
+denied Forbidden get secrets || fail "조치 계정이 Secret 을 볼 수 있다"
+[ "$(kubectl -n shop get deploy locked -o jsonpath='{.metadata.generation}') $(kubectl -n shop get deploy web -o jsonpath='{.spec.replicas}')" = "1 1" ] || fail "거절했다면서 Deployment 가 바뀌었다"
 
 echo "== 다시 설치해도 비밀 값이 그대로"
 before=$(kubectl -n $NS get secret $R-secrets -o jsonpath='{.data}' | sha256sum)
