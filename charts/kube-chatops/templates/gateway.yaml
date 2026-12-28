@@ -1,0 +1,65 @@
+{{- if .Values.chatops.enabled }}
+{{- $n := include "kc.name" (list . "gateway") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-repos
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "gateway") | nindent 4 }}
+data:
+  repos.json: {{ toJson .Values.github.connections | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "gateway") | nindent 4 }}
+spec:
+  replicas: 1 # Slack 웹소켓은 하나만 연결한다
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "gateway") | nindent 8 }}
+      annotations:
+        checksum/repos: {{ toJson .Values.github.connections | sha256sum }}
+        {{- include "kc.secretChecksum" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{ include "kc.podSecurity" 10001 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "chat-gateway-rs") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            {{- include "kc.secretEnv" (list . "SLACK_APP_TOKEN" "SLACK_APP_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "SLACK_BOT_TOKEN" "SLACK_BOT_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "N8N_WEBHOOK_TOKEN" "CHAT_WEBHOOK_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "API_TOKEN" "GATEWAY_API_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "ALERTMANAGER_TOKEN" "ALERT_WEBHOOK_TOKEN") | nindent 12 }}
+            {{- if .Values.github.connections }}
+            {{- include "kc.secretEnv" (list . "GITHUB_APP_ID" "GITHUB_APP_ID") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "GITHUB_APP_PRIVATE_KEY" "GITHUB_APP_PRIVATE_KEY") | nindent 12 }}
+            {{- end }}
+            - { name: N8N_WEBHOOK_URL, value: "http://{{ include "kc.name" (list . "n8n") }}:5678/webhook/chat" }
+            - { name: ALERT_CHANNEL, value: {{ .Values.slack.alertChannel }} }
+            - { name: GRAFANA_URL, value: {{ .Values.gateway.grafanaUrl | quote }} }
+            - { name: KUBESCOPE_URL, value: {{ .Values.kubescope.url | quote }} }
+          resources: {{ toYaml .Values.gateway.resources | nindent 12 }}
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 10 } # Slack 에 연결돼야 Ready
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: repos, mountPath: /config, readOnly: true }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 16Mi } }
+        - { name: repos, configMap: { name: {{ $n }}-repos } }
+---
+{{ include "kc.service" (list . "gateway") }}
+{{- end }}

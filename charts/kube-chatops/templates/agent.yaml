@@ -1,0 +1,88 @@
+{{- if .Values.chatops.enabled }}
+{{- $n := include "kc.name" (list . "agent") }}
+{{- $observe := printf "http://%s:8080" (include "kc.name" (list . "observe")) }}
+{{- $runbook := printf "http://%s:8080" (include "kc.name" (list . "runbook")) }}
+{{- $n8n := printf "http://%s:5678" (include "kc.name" (list . "n8n")) }}
+{{- $mcp := list (printf "k8s=%s/k8s/mcp" $observe) }}
+{{- if .Values.observe.prometheusUrl }}{{ $mcp = append $mcp (printf "prometheus=%s/prometheus/mcp" $observe) }}{{ end }}
+{{- if .Values.observe.lokiUrl }}{{ $mcp = append $mcp (printf "loki=%s/loki/mcp" $observe) }}{{ end }}
+{{- if .Values.runbook.enabled }}{{ $mcp = append $mcp (printf "runbook=%s/mcp" $runbook) }}{{ end }}
+{{- with .Values.kubescope.mcpUrl }}{{ $mcp = append $mcp (printf "kubescope=%s" .) }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-site
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "agent") | nindent 4 }}
+data:
+  notes.md: {{ .Values.agent.siteNotes | toJson }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "agent") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "agent") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "agent") | nindent 8 }}
+      annotations:
+        checksum/site: {{ .Values.agent.siteNotes | sha256sum }}
+        {{- include "kc.secretChecksum" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false # 클러스터 권한이 없다. 조회는 MCP 서버로만 한다
+      terminationGracePeriodSeconds: 60 # 진행 중인 조사를 끝낼 시간
+      securityContext: {{ include "kc.podSecurity" 10001 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "agent") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            {{- include "kc.secretEnv" (list . "ANTHROPIC_API_KEY" "ANTHROPIC_API_KEY") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "API_TOKEN" "AGENT_API_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "PG_PASSWORD" "AGENT_DB_PASSWORD") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN_K8S" "MCP_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN_PROMETHEUS" "MCP_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN_LOKI" "MCP_TOKEN") | nindent 12 }}
+            {{- if .Values.runbook.enabled }}
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN_RUNBOOK" "RUNBOOK_TOKEN") | nindent 12 }}
+            - { name: RUNBOOK_INGEST_URL, value: {{ $runbook }}/ingest }
+            {{- end }}
+            {{- if .Values.kubescope.mcpUrl }}
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN_KUBESCOPE" "KUBESCOPE_MCP_TOKEN") | nindent 12 }}
+            {{- end }}
+            - { name: MCP_SERVERS, value: {{ join "," $mcp | quote }} }
+            - { name: PG_HOST, value: {{ include "kc.pgHost" . }} }
+            - { name: PG_PORT, value: {{ include "kc.pgPort" . | quote }} }
+            - { name: MODEL, value: {{ .Values.agent.model }} }
+            - { name: ROUTE_MODEL, value: {{ .Values.agent.routeModel }} }
+            - { name: DAILY_BUDGET_USD, value: {{ .Values.agent.dailyBudgetUsd | quote }} }
+            - { name: MAX_REQUEST_USD, value: {{ .Values.agent.maxRequestUsd | quote }} }
+            - { name: BUDGET_TIMEZONE, value: {{ .Values.agent.budgetTimezone }} }
+            - { name: BOT_NAMESPACES, value: {{ join "," .Values.observe.namespaces | quote }} }
+            - { name: DEFAULT_NAMESPACE, value: {{ .Values.observe.defaultNamespace | default (first .Values.observe.namespaces) }} }
+            - { name: SITE_NOTES_FILE, value: /site/notes.md }
+            - { name: GATEWAY_URL, value: "http://{{ include "kc.name" (list . "gateway") }}:8080" }
+            - { name: JOB_CALLBACK_URL, value: {{ $n8n }}/webhook/job-result }
+          resources: {{ toYaml .Values.agent.resources | nindent 12 }}
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20, timeoutSeconds: 5 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: site, mountPath: /site, readOnly: true }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+        - { name: site, configMap: { name: {{ $n }}-site } }
+---
+{{ include "kc.service" (list . "agent") }}
+{{- end }}

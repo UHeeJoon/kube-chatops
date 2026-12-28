@@ -1,0 +1,20 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- $parts := list "observe" }}
+{{- if .Values.chatops.enabled }}{{ $parts = concat $parts (list "agent" "gateway") }}{{ if .Values.runbook.enabled }}{{ $parts = append $parts "runbook" }}{{ end }}{{ end }}
+{{- range $parts }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "kc.name" (list $ .) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "kc.labels" (list $ .) | nindent 4 }}
+    {{- with $.Values.serviceMonitor.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  selector:
+    matchLabels: {{ include "kc.selector" (list $ .) | nindent 6 }}
+  endpoints:
+    - { port: metrics, path: /metrics, interval: 30s }
+{{- end }}
+{{- end }}

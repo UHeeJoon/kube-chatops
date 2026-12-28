@@ -1,0 +1,139 @@
+# kube-chatops 차트 값.
+# 꼭 정할 값은 observe.namespaces 하나다. 그대로 설치하면 조회용 MCP 서버만 뜬다.
+# Slack 봇까지 쓰려면 chatops.enabled 를 켜고 slack, secrets 를 채운다.
+
+image:
+  registry: ghcr.io/uheejoon/kube-chatops
+  tag: "" # 비우면 v<appVersion>
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# ---------------- 조회용 MCP 서버 (mcp-observe) ----------------
+observe:
+  # 볼 수 있는 네임스페이스. 여기 적은 곳에만 읽기 Role 을 만든다 (파드, 이벤트, Deployment, ReplicaSet. Secret 과 ConfigMap 은 없다).
+  # 네임스페이스는 미리 있어야 한다.
+  namespaces: []
+  defaultNamespace: "" # 도구가 namespace 없이 불렸을 때. 비우면 namespaces 의 첫 번째
+  prometheusUrl: "" # 예: http://kube-prometheus-stack-prometheus.monitoring.svc:9090. 비우면 /prometheus/mcp 를 열지 않는다
+  lokiUrl: "" # 예: http://loki.monitoring.svc:3100. 비우면 /loki/mcp 를 열지 않는다
+  # PromQL 은 선택마다 허용된 네임스페이스 라벨이 있어야 한다. 이 접두어로 시작하는 지표만 예외다
+  allowedMetricPrefixes: [node_, kube_node_]
+  # 특정 로그를 읽는 도구의 Loki 선택자. 비우면 그 도구를 내놓지 않는다
+  logSelectors:
+    tetragon: "" # 예: '{namespace="kube-system", container="export-stdout"}'
+    waf: ""
+    runtimeJudge: ""
+  replicas: 1
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { memory: 256Mi }
+
+# ---------------- Slack ChatOps ----------------
+chatops:
+  enabled: false
+
+slack:
+  alertChannel: "" # 알림을 올릴 채널 ID (C 로 시작)
+  # Slack 사용자 ID (U 로 시작). 목록에 없는 사람의 요청은 거절한다
+  operators: [] # 조사, 조회, 조치 승인
+  viewers: [] # 조사, 조회
+
+agent:
+  model: claude-opus-5-5
+  routeModel: claude-haiku-5-5
+  dailyBudgetUsd: 5
+  maxRequestUsd: 0.6
+  budgetTimezone: Etc/UTC # 하루 예산을 새로 세는 기준
+  # 조사 프롬프트에 들어갈 이 클러스터의 설명. 서비스 이름, 쓰는 지표, 라벨 규칙을 적으면 조사가 정확해진다.
+  # Claude API 로 그대로 나가므로 비밀 값을 적지 않는다.
+  siteNotes: ""
+  #  - 서비스: `orders` (주문 API), `payments` (결제). 네임스페이스 shop.
+  #  - 지표: `http_requests_total{service,status}`, `http_request_duration_seconds` (히스토그램)
+  #  - 파드 라벨은 `app.kubernetes.io/name=<서비스>`
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 768Mi }
+
+gateway:
+  grafanaUrl: "" # 알림 글의 Grafana 버튼
+  resources:
+    requests: { cpu: 20m, memory: 96Mi }
+    limits: { memory: 256Mi }
+
+# 런북과 과거 사건 검색
+runbook:
+  enabled: true
+  # 차트에 든 런북에 더할 것. 파일 이름: 내용. 같은 이름이면 바꾼다. 형식은 files/runbooks 를 본다
+  extra: {}
+  resources:
+    requests: { cpu: 50m, memory: 1Gi }
+    limits: { memory: 1536Mi }
+
+n8n:
+  image: docker.io/n8nio/n8n:2.49.6@sha256:a1a9955a4a9e5dd9fa65a62f59e0751351b45b9e5cd2c17e6e330a8d0026cad8
+  timezone: Etc/UTC
+  secureCookie: false # 화면을 HTTPS 로 열면 true
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 1Gi }
+
+# 승인한 조치. 비우면 봇은 조사와 제안만 한다.
+actions:
+  # 재시작과 파드 격리를 허용할 네임스페이스. Deployment 는 어노테이션 kube-chatops.io/actions: "restart" 로 따로 허용해야 한다
+  namespaces: []
+  # 조치 계정이 할 수 있는 변경을 API 서버에서 한 번 더 좁힌다 (ValidatingAdmissionPolicy). 끄면 RBAC 만 남는다
+  admissionPolicy: true
+  # 격리한 파드의 통신을 막는 정책. networkpolicy 는 다른 허용 정책과 합쳐지므로 그쪽이 파드를 고르면 통신이 남는다.
+  # Cilium 을 쓰면 cilium (Deny 가 우선한다)
+  quarantinePolicy: networkpolicy
+
+# 증설, 롤백, 정책 PR 이 쓰는 GitHub 저장소 (GitHub App 필요). README 의 저장소 연결을 본다
+github:
+  connections: {}
+  #  workloads: { repo: my-org/deploy, paths: ["apps/*.yaml"], direct_commit: true }
+
+# KubeScope 를 함께 쓸 때
+kubescope:
+  url: "" # 알림 글의 [KubeScope 에서 보기] 주소. 비우면 버튼이 없다
+  mcpUrl: "" # 예: http://backend.kubescope.svc:8080/mcp. secrets 의 KUBESCOPE_MCP_TOKEN 필요
+
+# ---------------- PostgreSQL ----------------
+postgresql:
+  enabled: true
+  image: docker.io/pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+  storage: 10Gi
+  storageClass: "" # 비우면 기본 StorageClass
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 512Mi }
+  # enabled: false 일 때 쓸 서버. DB 와 계정 n8n, agent, rag 를 미리 만들고 rag 에 pgvector 확장을 켜 둔다
+  externalHost: ""
+  externalPort: 5432
+
+# ---------------- 비밀 값 ----------------
+secrets:
+  # 직접 만든 Secret 이름. Argo CD 처럼 helm template 으로 배포하면 꼭 써야 한다
+  # (차트가 만드는 무작위 토큰은 클러스터의 기존 값을 읽어 유지하는데, helm template 은 클러스터를 읽지 못한다).
+  # 필요한 키는 README 에 있다.
+  existingSecret: ""
+  # existingSecret 을 쓰지 않을 때 받는 값. 내부 토큰과 DB 비밀번호는 차트가 만든다
+  anthropicApiKey: ""
+  slackAppToken: "" # xapp-
+  slackBotToken: "" # xoxb-
+  githubAppId: ""
+  githubAppPrivateKey: ""
+  kubescopeMcpToken: ""
+
+# ---------------- 클러스터 연동 ----------------
+networkPolicy:
+  enabled: true # 들어오는 통신만 좁힌다
+  monitoringNamespace: monitoring # Alertmanager 가 webhook 을 부르고 Prometheus 가 지표를 긁어 가는 곳
+  # MCP 서버를 부를 다른 파드. 예: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: agents } } }]
+  mcpClients: []
+serviceMonitor:
+  enabled: false
+  labels: {} # Prometheus 의 serviceMonitorSelector 에 맞는 라벨
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

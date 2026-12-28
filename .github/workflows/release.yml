@@ -1,6 +1,7 @@
 # 이정표 릴리스. 사람이 main 의 커밋에 v0.6.0 같은 태그를 찍으면:
 #   1) 그때 배포 저장소(kube-chatops-deploy main)에 적힌 이미지 digest 마다 같은 버전 태그를 붙이고 (다시 빌드하지 않는다)
-#   2) 지난 태그 뒤로 머지된 PR 을 라벨별로 묶은 노트(.github/release.yml)와 이미지 표로 GitHub Release 를 만든다.
+#   2) 같은 버전으로 Helm 차트를 ghcr.io 에 올리고
+#   3) 지난 태그 뒤로 머지된 PR 을 라벨별로 묶은 노트(.github/release.yml)와 이미지 표로 GitHub Release 를 만든다.
 # 배포는 지금처럼 digest bump 로 하고, 버전 태그는 "이 이정표에 돌던 이미지" 를 레지스트리에서도 찾게 하는 표시다.
 # 이미 있는 릴리스에 이미지 태그만 다시 붙일 때는 workflow_dispatch 로 태그를 준다.
 name: release
@@ -69,7 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           grep -rhoE "${REGISTRY}/[a-z0-9-]+@sha256:[0-9a-f]{64}" deploy --include='*.yaml' | sort -u > images.txt
-          [ -s images.txt ] || { echo "::error::배포 저장소에서 이미지를 찾지 못했다"; exit 1; }
+          for name in mcp-observe agent chat-gateway-rs mcp-runbook; do # 차트가 쓰는 이미지
+            grep -q "/${name}@" images.txt || { echo "::error::배포 저장소에 $name 이미지가 없다"; exit 1; }
+          done
           {
             echo "## 이 이정표의 이미지"
             echo
@@ -84,6 +87,18 @@ jobs:
             echo "| \`${name##*/}:${TAG}\` | \`${digest:0:19}…\` |" >> images.md
           done < images.txt
           cat images.md >> "$GITHUB_STEP_SUMMARY"
+
+      # 차트 버전과 이미지 태그를 릴리스 태그에 맞춘다. 저장소의 Chart.yaml 값은 다음 릴리스 번호일 뿐이다
+      - name: Helm 차트 올리기
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -d charts/kube-chatops ]; then echo "이 태그에는 차트가 없다" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          helm package charts/kube-chatops --version "${TAG#v}" --app-version "${TAG#v}" -d dist
+          echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push dist/kube-chatops-*.tgz "oci://${REGISTRY}/charts"
 
       - name: GitHub Release
         env:

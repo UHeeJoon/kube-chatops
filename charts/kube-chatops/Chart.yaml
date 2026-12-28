@@ -1,0 +1,10 @@
+apiVersion: v2
+name: kube-chatops
+description: 쿠버네티스 조회용 MCP 서버와, 장애를 조사하고 승인받아 조치하는 Slack ChatOps
+type: application
+version: 0.6.0
+appVersion: "0.6.0"
+kubeVersion: ">=1.30.0-0" # ValidatingAdmissionPolicy v1
+home: https://github.com/UHeeJoon/kube-chatops
+sources: [https://github.com/UHeeJoon/kube-chatops]
+keywords: [mcp, chatops, slack, prometheus, loki, sre]

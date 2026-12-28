@@ -1,0 +1,141 @@
+{{- if .Values.chatops.enabled }}
+{{- $n := include "kc.name" (list . "n8n") }}
+{{- $actions := gt (len .Values.actions.namespaces) 0 }}
+{{- $workflows := dict }}
+{{- range $p, $_ := .Files.Glob "files/workflows/*.json" }}{{ $_ := set $workflows (base $p) (include "kc.workflow" (list $ $p)) }}{{ end }}
+{{- $scripts := dict "import.sh" (.Files.Get "files/import.sh") "k8s-tokens.js" (.Files.Get "files/k8s-tokens.js") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-workflows
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "n8n") | nindent 4 }}
+data: {{ toYaml $workflows | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-scripts
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "n8n") | nindent 4 }}
+data: {{ toYaml $scripts | nindent 2 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "n8n") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "n8n") | nindent 4 }}
+spec:
+  selector: {{ include "kc.selector" (list . "n8n") | nindent 4 }}
+  ports:
+    - { name: http, port: 5678, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "n8n") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "n8n") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "n8n") | nindent 8 }}
+      annotations:
+        checksum/files: {{ list $workflows $scripts | toJson | sha256sum }}
+        {{- include "kc.secretChecksum" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $n }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false # Service 이름에서 생기는 N8N_* 환경 변수가 n8n 설정과 겹치지 않게
+      securityContext: {{ include "kc.podSecurity" 1000 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      initContainers:
+        - name: import
+          image: {{ .Values.n8n.image }}
+          command: [sh, /scripts/import.sh]
+          env:
+            {{- include "kc.n8nDb" . | nindent 12 }}
+            {{- range $k := list "AGENT_API_TOKEN" "GATEWAY_API_TOKEN" "CHAT_WEBHOOK_TOKEN" "ALERT_WEBHOOK_TOKEN" }}
+            {{- include "kc.secretEnv" (list $ $k $k) | nindent 12 }}
+            {{- end }}
+          resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 768Mi } }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: home, mountPath: /home/node }
+            - { name: tmp, mountPath: /tmp }
+            - { name: import, mountPath: /import }
+            - { name: workflows, mountPath: /workflows, readOnly: true }
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            {{- if $actions }}
+            - { name: sa-token, mountPath: /var/run/secrets/n8n-sa, readOnly: true }
+            {{- end }}
+      containers:
+        - name: n8n
+          image: {{ .Values.n8n.image }}
+          ports:
+            - { name: http, containerPort: 5678 }
+          env:
+            {{- include "kc.n8nDb" . | nindent 12 }}
+            - { name: WEBHOOK_URL, value: "http://{{ $n }}:5678/" }
+            - { name: N8N_SECURE_COOKIE, value: {{ .Values.n8n.secureCookie | quote }} }
+            - { name: GENERIC_TIMEZONE, value: {{ .Values.n8n.timezone }} }
+            - { name: TZ, value: {{ .Values.n8n.timezone }} }
+            - { name: N8N_VERSION_NOTIFICATIONS_ENABLED, value: "false" }
+            - { name: N8N_PERSONALIZATION_ENABLED, value: "false" }
+            - { name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS, value: "true" }
+            - { name: EXECUTIONS_DATA_PRUNE, value: "true" }
+            - { name: EXECUTIONS_DATA_MAX_AGE, value: "336" }
+            - { name: NODE_EXTRA_CA_CERTS, value: /etc/k8s-ca/ca.crt } # 조치가 부르는 API 서버의 CA
+          resources: {{ toYaml .Values.n8n.resources | nindent 12 }}
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /healthz/readiness, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: home, mountPath: /home/node }
+            - { name: tmp, mountPath: /tmp }
+            - { name: k8s-ca, mountPath: /etc/k8s-ca, readOnly: true }
+        {{- if $actions }}
+        - name: token-refresh
+          image: {{ .Values.n8n.image }}
+          command: [node, /scripts/k8s-tokens.js, loop]
+          env: {{- include "kc.n8nDb" . | nindent 12 }}
+          resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 512Mi } }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: refresh-home, mountPath: /home/node }
+            - { name: tmp, mountPath: /tmp }
+            - { name: import, mountPath: /import }
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            - { name: sa-token, mountPath: /var/run/secrets/n8n-sa, readOnly: true }
+        {{- end }}
+      volumes:
+        - { name: home, emptyDir: { sizeLimit: 256Mi } }
+        - { name: tmp, emptyDir: { sizeLimit: 256Mi } }
+        - { name: import, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
+        - { name: workflows, configMap: { name: {{ $n }}-workflows } }
+        - { name: scripts, configMap: { name: {{ $n }}-scripts } }
+        - { name: k8s-ca, configMap: { name: kube-root-ca.crt } }
+        {{- if $actions }}
+        - { name: refresh-home, emptyDir: { sizeLimit: 64Mi } }
+        # n8n 본 컨테이너에는 마운트하지 않는다
+        - name: sa-token
+          projected:
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap: { name: kube-root-ca.crt, items: [{ key: ca.crt, path: ca.crt }] }
+        {{- end }}
+{{- end }}

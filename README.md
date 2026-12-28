@@ -2,7 +2,9 @@
 
 [![최신 릴리스](https://img.shields.io/github/v/release/UHeeJoon/kube-chatops?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4)](https://github.com/UHeeJoon/kube-chatops/releases) [![위키](https://img.shields.io/badge/%EC%9C%84%ED%82%A4-%EB%AC%B8%EC%84%9C-blue)](https://github.com/UHeeJoon/kube-chatops/wiki)
 
-Slack 에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 프로젝트입니다.
+[English](README.en.md)
+
+Slack 에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 입니다. 조회용 MCP 서버만 따로 쓸 수도 있습니다.
 
 AI 는 조사와 제안만 합니다.
 
@@ -10,11 +12,95 @@ AI 는 조사와 제안만 합니다.
 - 재시작, 증설, 롤백 같은 조치는 사람이 버튼으로 승인한 뒤 n8n 만 실행합니다.
 - 설정이나 코드의 수정안은 에이전트가 저장소의 `fix/` 브랜치에만 씁니다. PR 을 올릴지, 병합할지는 사람이 정합니다.
 
+## 설치
+
+쿠버네티스 1.30 이상, Helm 3.8 이상이 필요합니다. 두 가지로 쓸 수 있습니다.
+
+| 형태 | 뜨는 것 | 필요한 것 |
+|---|---|---|
+| **조회용 MCP 서버만** | `mcp-observe` 하나 | 없음 (Prometheus, Loki 는 있으면 연결) |
+| **Slack ChatOps** | 위 + 에이전트, Slack 게이트웨이, 런북 검색, n8n, PostgreSQL | Slack 앱, Claude API 키, 메모리 약 3 GiB |
+
+### 조회용 MCP 서버
+
+Claude Code 같은 MCP 클라이언트에서 파드 상태, 이벤트, 롤아웃, PromQL, 로그를 읽습니다. 적은 네임스페이스에만 읽기 Role 이 생기고, Secret 과 ConfigMap 은 읽지 않습니다.
+
+```sh
+helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops \
+  --namespace chatops --create-namespace \
+  --set 'observe.namespaces={shop,payments}' \
+  --set observe.prometheusUrl=http://kube-prometheus-stack-prometheus.monitoring.svc:9090 \
+  --set observe.lokiUrl=http://loki.monitoring.svc:3100
+```
+
+설치가 끝나면 `port-forward` 와 `claude mcp add` 명령이 화면에 나옵니다. 저장소를 받아 `helm install kc charts/kube-chatops` 로도 설치할 수 있습니다.
+
+### Slack ChatOps
+
+1. [`docs/slack-app-manifest.yaml`](docs/slack-app-manifest.yaml) 로 Slack 앱을 만들고 앱 토큰(`xapp-`)과 봇 토큰(`xoxb-`)을 받습니다. 알림을 올릴 채널에 봇을 초대합니다.
+2. 값 파일을 씁니다.
+
+   ```yaml
+   observe:
+     namespaces: [shop]
+     prometheusUrl: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+     lokiUrl: http://loki.monitoring.svc:3100
+   chatops:
+     enabled: true
+   slack:
+     alertChannel: C0123456789
+     operators: [U0123456789]     # 조사와 조치 승인
+     viewers: []                  # 조사만
+   agent:
+     dailyBudgetUsd: 5            # Claude API 하루 상한
+     siteNotes: |                 # 조사 프롬프트에 들어가는 이 클러스터의 설명
+       - 서비스: `orders` (주문 API), `payments` (결제). 네임스페이스 shop.
+       - 지표: `http_requests_total{service,status}`
+   actions:
+     namespaces: [shop]           # 재시작과 격리를 허용할 곳. 비우면 조사와 제안만
+   ```
+
+3. 토큰을 넣어 설치합니다.
+
+   ```sh
+   helm install kc oci://ghcr.io/uheejoon/kube-chatops/charts/kube-chatops -n chatops --create-namespace -f values.yaml \
+     --set secrets.anthropicApiKey="$ANTHROPIC_API_KEY" --set secrets.slackAppToken="$SLACK_APP_TOKEN" --set secrets.slackBotToken="$SLACK_BOT_TOKEN"
+   ```
+
+4. 화면에 나온 안내대로 n8n 관리자 계정을 만들고, Alertmanager 에 webhook 을 더합니다. n8n 은 **처음 연 사람이 관리자**가 되므로 바로 만들어 둡니다.
+5. 재시작을 허용할 Deployment 에 `kube-chatops.io/actions: "restart"` 어노테이션을 붙입니다. 이 표시가 없는 것은 API 서버의 승인 정책이 거절합니다.
+
+모든 값과 설명은 [`charts/kube-chatops/values.yaml`](charts/kube-chatops/values.yaml) 에 있습니다.
+
+### Secret 을 직접 만들 때
+
+Argo CD 처럼 `helm template` 으로 배포하면 차트가 앞서 만든 무작위 토큰을 읽지 못해 배포할 때마다 바뀝니다. Secret 을 직접 만들고 `secrets.existingSecret` 에 이름을 적습니다.
+
+| 키 | 내용 |
+|---|---|
+| `MCP_TOKEN` | MCP 서버의 Bearer 토큰 (조회 서버만 쓸 때는 이것만) |
+| `ANTHROPIC_API_KEY`, `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN` | 바깥 서비스 토큰 |
+| `AGENT_API_TOKEN`, `GATEWAY_API_TOKEN`, `CHAT_WEBHOOK_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `RUNBOOK_TOKEN` | 서비스끼리 쓰는 토큰. 32자 이상, 서로 다르게 |
+| `N8N_ENCRYPTION_KEY` | n8n 이 자격 증명을 암호화하는 키. 바꾸면 저장된 것을 못 읽음 |
+| `POSTGRES_PASSWORD`, `N8N_DB_PASSWORD`, `AGENT_DB_PASSWORD`, `RAG_DB_PASSWORD` | DB 비밀번호 |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` | 증설, 롤백 커밋을 쓸 때 (`github.connections`) |
+| `KUBESCOPE_MCP_TOKEN` | KubeScope 를 연결할 때 |
+
+### 알아 둘 것
+
+- 조사할 때 파드 상태, 이벤트, 로그, 지표가 **Claude API 로 나갑니다.** 로그에 개인정보나 비밀 값이 있으면 먼저 가려야 합니다.
+- 봇의 글과 화면 문구는 한국어입니다.
+- 이상 탐지 모델, 정책 제안 학습, 런타임 이상 판단, 수정안 PR 만들기는 차트에 없습니다. 아래 구조 설명에는 있지만 이 저장소의 운영 환경에서만 돕니다.
+- 증설과 롤백은 배포 저장소에 커밋하는 방식이라 GitHub App 과 저장소 연결이 필요합니다.
+- n8n 은 [Sustainable Use License](https://docs.n8n.io/sustainable-use-license/) 를 따릅니다. 사내에서 쓰는 것은 되지만, 남에게 파는 서비스에 넣으려면 조건을 확인해야 합니다.
+
+## 구조
+
 [위키](https://github.com/UHeeJoon/kube-chatops/wiki)에 기능마다 만든 배경, 동작 그림, 측정 결과, 겪은 문제를 정리해 두었습니다.
 
 [에이전트](https://github.com/UHeeJoon/kube-chatops/wiki/에이전트) · [MCP 서버](https://github.com/UHeeJoon/kube-chatops/wiki/MCP-서버) · [알림 글 형식](https://github.com/UHeeJoon/kube-chatops/wiki/알림-글-형식) · [보안 탐지와 차단](https://github.com/UHeeJoon/kube-chatops/wiki/보안-탐지와-차단) · [런타임 이상 판단](https://github.com/UHeeJoon/kube-chatops/wiki/런타임-이상-판단) · [조치 승인과 방어](https://github.com/UHeeJoon/kube-chatops/wiki/조치-승인과-방어) · [정책 제안 학습](https://github.com/UHeeJoon/kube-chatops/wiki/정책-제안-학습) · [이상 탐지 모델](https://github.com/UHeeJoon/kube-chatops/wiki/이상-탐지-모델) · [LLM 비용 최적화](https://github.com/UHeeJoon/kube-chatops/wiki/LLM-비용-최적화) · [진행 기록](https://github.com/UHeeJoon/kube-chatops/wiki/진행-기록)
 
-## 한 번의 흐름
+### 한 번의 흐름
 
 ```mermaid
 flowchart LR
@@ -61,6 +147,8 @@ flowchart LR
 | `ml/policy-learn` | Tetragon 기록에서 공격과 평소 실행을 나눠 런타임 차단 정책을 제안 (`python -m policylearn run`), 런타임 이상 판단 서비스 (`python -m policylearn judge`) | Python |
 | `n8n/build_workflows.py` | n8n 워크플로 생성기. `n8n/workflows/*.json` 은 이 파일이 만든 결과다 (손으로 고치지 않는다) | Python |
 | `n8n/test_workflows.js` | 워크플로의 Code 노드를 꺼내 가짜 입력으로 돌리는 시험 | JavaScript |
+| `charts/kube-chatops` | Helm 차트. 런북 8개(쿠버네티스 기본 알림용)와 설치 시험 포함 | YAML |
+| `n8n/render.py` | 워크플로의 자리표시자(주소, 역할)를 설치 값으로 채움. 차트를 쓰지 않을 때 | Python |
 | `scenarios` | 장애 시나리오와 주입 시각 기록 자리 (아직 비어 있음) | |
 
 ## n8n 워크플로
@@ -109,9 +197,9 @@ Vault 에 넣을 때는 앱을 만들기 전에 Vault 에 닿는지와 토큰이
 - WF-06: 제안을 Slack 카드로 보여 주고, operator 가 승인하면 버튼 값을 다시 검사한 뒤 틀에서 YAML 을 만들어 PR 을 올립니다. 승인과 무시는 MLflow 등록 모델 `tetragon-policy` 의 태그에 남아 같은 제안이 다시 나오지 않습니다. 승인된 정책은 제안마다 파일 하나(`learned-<제안 id>.yaml`)가 되어, 되돌릴 때 그 파일만 지우면 됩니다.
 - `runtime-judge`(`python -m policylearn judge`): 1분마다 Tetragon 기록을 세션(밖에서 들어온 셸, 웹 서버가 띄운 셸)으로 묶어 한 일(정찰·권한 상승·역방향 셸·감싼 명령·시그널 등)로 위험도(0~1)를 매깁니다. 0.5 이상은 `RuntimeSessionAnomalous`, 0.8 이상은 `RuntimeSessionCritical` 알림이 되고, 에이전트는 판단 기록을 읽어 보안 권고 넷 가운데 하나를 고릅니다.
 
-## 배포
+## 이 저장소의 운영 환경
 
-이 저장소는 코드와 이미지 빌드만 담당합니다. 쿠버네티스 매니페스트는 별도 배포 저장소 [`UHeeJoon/kube-chatops-deploy`](https://github.com/UHeeJoon/kube-chatops-deploy)에 둡니다.
+만든 사람의 클러스터는 차트가 아니라 별도 배포 저장소로 운영합니다. 매니페스트는 [`UHeeJoon/kube-chatops-deploy`](https://github.com/UHeeJoon/kube-chatops-deploy)에 있습니다.
 
 ```
 main push → GitHub Actions: 시험(test.yml) 통과 → 바뀐 서비스만 빌드 → ghcr.io 푸시 → cosign 서명 → 배포 저장소에 digest bump

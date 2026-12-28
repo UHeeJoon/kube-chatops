@@ -1,0 +1,124 @@
+{{- define "kc.fullname" -}}
+{{- if contains "kube-chatops" .Release.Name }}{{ .Release.Name | trunc 40 | trimSuffix "-" }}{{ else }}{{ printf "%s-kube-chatops" .Release.Name | trunc 40 | trimSuffix "-" }}{{ end }}
+{{- end }}
+
+{{/* 부품 이름: (list $ "agent") */}}
+{{- define "kc.name" -}}{{ include "kc.fullname" (index . 0) }}-{{ index . 1 }}{{- end }}
+
+{{- define "kc.selector" -}}
+app.kubernetes.io/name: {{ index . 1 }}
+app.kubernetes.io/instance: {{ (index . 0).Release.Name }}
+{{- end }}
+
+{{- define "kc.labels" -}}
+{{ include "kc.selector" . }}
+app.kubernetes.io/part-of: kube-chatops
+app.kubernetes.io/version: {{ (index . 0).Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ (index . 0).Release.Service }}
+helm.sh/chart: {{ (index . 0).Chart.Name }}-{{ (index . 0).Chart.Version }}
+{{- end }}
+
+{{- define "kc.image" -}}
+{{- $v := (index . 0).Values.image -}}
+{{ $v.registry }}/{{ index . 1 }}:{{ $v.tag | default (printf "v%s" (index . 0).Chart.AppVersion) }}
+{{- end }}
+
+{{- define "kc.secret" -}}{{ .Values.secrets.existingSecret | default (printf "%s-secrets" (include "kc.fullname" .)) }}{{- end }}
+
+{{/* env 한 줄: (list $ "환경 변수" "Secret 키" optional?) */}}
+{{- define "kc.secretEnv" -}}
+- name: {{ index . 1 }}
+  valueFrom: { secretKeyRef: { name: {{ include "kc.secret" (index . 0) }}, key: {{ index . 2 }}{{ if gt (len .) 3 }}, optional: true{{ end }} } }
+{{- end }}
+
+{{- define "kc.pgHost" -}}
+{{- if .Values.postgresql.enabled }}{{ include "kc.name" (list . "postgres") }}{{ else }}{{ required "postgresql.enabled 가 false 면 postgresql.externalHost 를 정하세요" .Values.postgresql.externalHost }}{{ end }}
+{{- end }}
+{{- define "kc.pgPort" -}}{{ if .Values.postgresql.enabled }}5432{{ else }}{{ .Values.postgresql.externalPort }}{{ end }}{{- end }}
+
+{{- define "kc.podSecurity" -}}
+runAsNonRoot: true
+runAsUser: {{ . }}
+runAsGroup: {{ . }}
+fsGroup: {{ . }}
+seccompProfile: { type: RuntimeDefault }
+{{- end }}
+
+{{- define "kc.containerSecurity" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities: { drop: [ALL] }
+{{- end }}
+
+{{- define "kc.scheduling" -}}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.nodeSelector }}
+nodeSelector: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.tolerations }}
+tolerations: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.affinity }}
+affinity: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/* 비밀 값이 바뀌면 파드를 다시 띄운다 */}}
+{{- define "kc.secretChecksum" -}}
+{{- if not .Values.secrets.existingSecret }}
+checksum/secret-values: {{ toJson .Values.secrets | sha256sum }}
+{{- end }}
+{{- end }}
+
+{{/* 자리표시자를 채운 워크플로 JSON: (list $ 파일경로) */}}
+{{- define "kc.workflow" -}}
+{{- $ := index . 0 -}}
+{{- $roles := list -}}
+{{- range $.Values.slack.operators }}{{ $roles = append $roles (printf "%s=operator" .) }}{{ end -}}
+{{- range $.Values.slack.viewers }}{{ $roles = append $roles (printf "%s=viewer" .) }}{{ end -}}
+{{- $.Files.Get (index . 1)
+  | replace "__KC_AGENT_URL__" (printf "http://%s:8080" (include "kc.name" (list $ "agent")))
+  | replace "__KC_GATEWAY_URL__" (printf "http://%s:8080" (include "kc.name" (list $ "gateway")))
+  | replace "__KC_KUBESCOPE_UI__" (trimSuffix "/" $.Values.kubescope.url)
+  | replace "__KC_VIEW__" (ternary "KubeScope" "클러스터" (ne $.Values.kubescope.url ""))
+  | replace "__KC_ROLES__" (join "," $roles)
+  | replace "__KC_MLOPS__" "off"
+  | replace "__KC_MLFLOW_URL__" ""
+  | replace "__KC_MLFLOW_UI__" ""
+  | replace "__KC_MODEL_PREDICT_URL__" "" -}}
+{{- end }}
+
+{{- define "kc.service" -}}
+{{- $ := index . 0 }}{{ $c := index . 1 -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kc.name" . }}
+  namespace: {{ $.Release.Namespace }}
+  labels: {{ include "kc.labels" . | nindent 4 }}
+spec:
+  selector: {{ include "kc.selector" . | nindent 4 }}
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    - { name: metrics, port: 9090, targetPort: metrics }
+{{- end }}
+
+{{- define "kc.from" -}}{{ toJson (dict "podSelector" (dict "matchLabels" (fromYaml (include "kc.selector" .)))) }}{{ end }}
+
+{{- define "kc.n8nDb" -}}
+- { name: DB_TYPE, value: postgresdb }
+- { name: DB_POSTGRESDB_HOST, value: {{ include "kc.pgHost" . }} }
+- { name: DB_POSTGRESDB_PORT, value: {{ include "kc.pgPort" . | quote }} }
+- { name: DB_POSTGRESDB_DATABASE, value: n8n }
+- { name: DB_POSTGRESDB_USER, value: n8n }
+{{ include "kc.secretEnv" (list . "DB_POSTGRESDB_PASSWORD" "N8N_DB_PASSWORD") }}
+{{ include "kc.secretEnv" (list . "N8N_ENCRYPTION_KEY" "N8N_ENCRYPTION_KEY") }}
+- { name: N8N_DIAGNOSTICS_ENABLED, value: "false" }
+{{- if .Values.actions.namespaces }}
+- { name: ACTIONS_SERVICE_ACCOUNT, value: {{ include "kc.name" (list . "actions") }} }
+- name: POD_NAMESPACE
+  valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+{{- end }}
+{{- end }}
