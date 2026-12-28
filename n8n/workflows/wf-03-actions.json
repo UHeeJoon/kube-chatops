@@ -419,7 +419,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://agent.aiops.svc:8080/proposals/use",
+        "url": "__KC_AGENT_URL__/proposals/use",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -718,7 +718,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'http://chat-gateway.aiops.svc:8080/repos/workloads/github/contents/' + $('대상 판단').item.json.manifest + '?ref=' + '@default' }}",
+        "url": "={{ '__KC_GATEWAY_URL__/repos/workloads/github/contents/' + $('대상 판단').item.json.manifest + '?ref=' + '@default' }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -783,7 +783,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'http://chat-gateway.aiops.svc:8080/repos/workloads/github/commits?sha=@default&per_page=2&path=' + encodeURIComponent($('대상 판단').item.json.manifest) }}",
+        "url": "={{ '__KC_GATEWAY_URL__/repos/workloads/github/commits?sha=@default&per_page=2&path=' + encodeURIComponent($('대상 판단').item.json.manifest) }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -827,7 +827,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ 'http://chat-gateway.aiops.svc:8080/repos/workloads/github/contents/' + $('대상 판단').item.json.manifest + '?ref=' + ($json.prev_sha ?? '@default') }}",
+        "url": "={{ '__KC_GATEWAY_URL__/repos/workloads/github/contents/' + $('대상 판단').item.json.manifest + '?ref=' + ($json.prev_sha ?? '@default') }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
@@ -905,7 +905,7 @@
       ],
       "parameters": {
         "method": "PUT",
-        "url": "={{ 'http://chat-gateway.aiops.svc:8080/repos/workloads/github/contents/' + $json.manifest }}",
+        "url": "={{ '__KC_GATEWAY_URL__/repos/workloads/github/contents/' + $json.manifest }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -965,7 +965,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -1033,7 +1033,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/update",
+        "url": "__KC_GATEWAY_URL__/slack/update",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -1179,7 +1179,7 @@
         500
       ],
       "parameters": {
-        "jsCode": "// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.\nconst ef = $('답장 정리').item.json.effect;\nconst res = $json;\nconst d = res.body ?? {};\nconst want = Number(d.spec?.replicas ?? 0);\nconst st = d.status ?? {};\nconst ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);\nconst rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;\nlet ok = res.statusCode === 200 && rolled, pending = '';\nif (res.statusCode === 200 && ef.op === 'scale') {\n  const to = Number((String(ef.what ?? '').match(/→ (\\d+)/) ?? [])[1] ?? 0);\n  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }\n}\nif (res.statusCode === 200 && ef.op === 'rollback') {\n  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];\n  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');\n  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }\n}\nconst mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));\nif (ef.op === 'quarantine') {\n  // 격리 뒤 새 파드: ReplicaSet 이 격리한 파드 대신 띄운 파드가 준비됐나\n  const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · 격리 뒤 ${ef.deploy} 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 새 파드를 확인하세요.`\n    : ready >= want ? `:large_green_circle: *새 파드* · ${ef.deploy} ${ready}/${want} 준비됨. 격리한 파드 대신 떴습니다 (${mins}분 뒤 확인).`\n    : `:large_orange_circle: *새 파드가 아직 준비되지 않음* · ${ef.deploy} ${ready}/${want} (${mins}분 뒤).\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\n  return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];\n}\nconst name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;\nconst text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`\n  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \\`@봇 다시 조사해줘\\` 로 물어보세요.`\n  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\nreturn [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];"
+        "jsCode": "// 조치 몇 분 뒤 Deployment 상태로 결과를 본다. 재시작: 새 파드가 다 준비됐나. 증설: replicas 가 늘었나. 되돌리기: 이미지가 바뀌었나.\nconst ef = $('답장 정리').item.json.effect;\nconst res = $json;\nconst d = res.body ?? {};\nconst want = Number(d.spec?.replicas ?? 0);\nconst st = d.status ?? {};\nconst ready = Number(st.readyReplicas ?? 0), updated = Number(st.updatedReplicas ?? 0);\nconst rolled = (st.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) && updated === want && ready === want && !st.unavailableReplicas;\nlet ok = res.statusCode === 200 && rolled, pending = '';\nif (res.statusCode === 200 && ef.op === 'scale') {\n  const to = Number((String(ef.what ?? '').match(/→ (\\d+)/) ?? [])[1] ?? 0);\n  if (to && want < to) { ok = false; pending = `아직 replicas ${want} 입니다 (Argo CD 가 반영하기 전).`; }\n}\nif (res.statusCode === 200 && ef.op === 'rollback') {\n  const img = (String(ef.what ?? '').match(/→ ([0-9a-f]{12})/) ?? [])[1];\n  const now = (d.spec?.template?.spec?.containers ?? []).map(c => String(c.image)).join(' ');\n  if (img && !now.includes(img)) { ok = false; pending = '아직 이전 이미지로 바뀌지 않았습니다 (Argo CD 가 반영하기 전).'; }\n}\nconst mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));\nif (ef.op === 'quarantine') {\n  // 격리 뒤 새 파드: ReplicaSet 이 격리한 파드 대신 띄운 파드가 준비됐나\n  const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · 격리 뒤 ${ef.deploy} 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). __KC_VIEW__ 에서 새 파드를 확인하세요.`\n    : ready >= want ? `:large_green_circle: *새 파드* · ${ef.deploy} ${ready}/${want} 준비됨. 격리한 파드 대신 떴습니다 (${mins}분 뒤 확인).`\n    : `:large_orange_circle: *새 파드가 아직 준비되지 않음* · ${ef.deploy} ${ready}/${want} (${mins}분 뒤).\\n*할 일:* __KC_VIEW__ 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\n  return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];\n}\nconst name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;\nconst text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). __KC_VIEW__ 에서 직접 확인하세요.`\n  : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \\`@봇 다시 조사해줘\\` 로 물어보세요.`\n  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\\n*할 일:* __KC_VIEW__ 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;\nreturn [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];"
       }
     },
     {
@@ -1193,7 +1193,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,

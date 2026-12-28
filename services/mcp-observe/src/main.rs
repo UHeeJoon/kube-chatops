@@ -162,9 +162,17 @@ async fn serve() -> Result<()> {
     // 조회 범위: OBSERVE_NAMESPACE_LABEL 이 있으면 그 라벨이 붙은 네임스페이스 (5분마다 다시 읽음), 없으면 ALLOWED_NAMESPACES 목록.
     // 라벨은 범위만 정한다. 실제로 읽으려면 그 네임스페이스에 이 계정의 RoleBinding 이 있어야 한다 (배포 저장소에서 사람이 머지).
     let label = env_or("OBSERVE_NAMESPACE_LABEL", "");
-    let scope = Scope::new(&env_or("ALLOWED_NAMESPACES", "demo"));
+    let scope = Scope::new(&env_or("ALLOWED_NAMESPACES", ""));
     if label.is_empty() && scope.list().is_empty() {
-        bail!("ALLOWED_NAMESPACES 가 비었습니다");
+        bail!("조회할 네임스페이스가 없습니다. ALLOWED_NAMESPACES(쉼표 목록)나 OBSERVE_NAMESPACE_LABEL(key=value)을 정하세요.");
+    }
+    // 도구가 네임스페이스 없이 불렸을 때의 값. 정하지 않았고 볼 곳이 하나뿐이면 그곳이다.
+    let default_ns = env_or("DEFAULT_NAMESPACE", "");
+    let only = scope.list();
+    match (default_ns.is_empty(), only.as_slice()) {
+        (false, _) => common::set_default_namespace(default_ns),
+        (true, [one]) if label.is_empty() => common::set_default_namespace(one.clone()),
+        _ => {}
     }
     let http = common::http_client().context("HTTP 클라이언트")?;
 
@@ -176,12 +184,14 @@ async fn serve() -> Result<()> {
         scope.replace(found);
         tokio::spawn(refresh_scope(k8s.clone(), scope.clone(), label));
     }
+    // 주소를 주지 않은 백엔드의 엔드포인트는 열지 않는다
+    let prometheus_url = env_or("PROMETHEUS_URL", "");
     let prom = prom::Prom::new(
         http.clone(),
         prom::PromConfig {
-            base_url: env_or("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090"),
-            alert_namespaces: split_list(&env_or("ALERT_NAMESPACES", "mlops")),
-            metric_prefixes: split_list(&env_or("ALLOWED_METRIC_PREFIXES", "node_,kube_node_,anomaly_,demo_")),
+            base_url: prometheus_url.clone(),
+            alert_namespaces: split_list(&env_or("ALERT_NAMESPACES", "")),
+            metric_prefixes: split_list(&env_or("ALLOWED_METRIC_PREFIXES", "node_,kube_node_")),
             max_range_minutes: env_num("MCP_MAX_RANGE_MINUTES", 1440)?,
             max_series: usize::try_from(env_num("MCP_MAX_SERIES", 20)?).context("MCP_MAX_SERIES")?,
             max_points: env_num("MCP_MAX_POINTS", 60)?,
@@ -189,14 +199,17 @@ async fn serve() -> Result<()> {
         scope.clone(),
         metrics.clone(),
     );
+    let loki_url = env_or("LOKI_URL", "");
     let loki = loki::Loki::new(
         http,
         loki::LokiConfig {
-            base_url: env_or("LOKI_URL", "http://loki.monitoring.svc:3100"),
+            base_url: loki_url.clone(),
             max_range_minutes: env_num("MCP_MAX_RANGE_MINUTES", 1440)?,
             security_max_range_minutes: env_num("MCP_SECURITY_MAX_RANGE_MINUTES", 10080)?,
             max_lines: env_num("MCP_MAX_LINES", 100)?,
-            waf_selector: env_or("WAF_LOKI_SELECTOR", loki::WAF_SELECTOR_DEFAULT),
+            waf_selector: env_or("WAF_LOKI_SELECTOR", ""),
+            tetragon_selector: env_or("TETRAGON_LOKI_SELECTOR", ""),
+            judge_selector: env_or("JUDGE_LOKI_SELECTOR", ""),
             max_concurrent: u32::try_from(env_num("LOKI_MAX_CONCURRENT", 4)?).context("LOKI_MAX_CONCURRENT")?,
         },
         scope,
@@ -205,10 +218,15 @@ async fn serve() -> Result<()> {
     .context("loki 도구")?;
 
     let hosts = allowed_hosts(&env_or("SERVICE_NAME", "mcp-observe"), &env_or("POD_NAMESPACE", "mcp"));
-    let protected = Router::new()
-        .nest_service("/k8s/mcp", mcp_service(k8s, &hosts))
-        .nest_service("/prometheus/mcp", mcp_service(prom, &hosts))
-        .nest_service("/loki/mcp", mcp_service(loki, &hosts))
+    let mut endpoints = Router::new().nest_service("/k8s/mcp", mcp_service(k8s, &hosts));
+    if !prometheus_url.is_empty() {
+        endpoints = endpoints.nest_service("/prometheus/mcp", mcp_service(prom, &hosts));
+    }
+    if !loki_url.is_empty() {
+        endpoints = endpoints.nest_service("/loki/mcp", mcp_service(loki, &hosts));
+    }
+    tracing::info!(prometheus = !prometheus_url.is_empty(), loki = !loki_url.is_empty(), "켠 엔드포인트");
+    let protected = endpoints
         .layer(middleware::from_fn_with_state(auth, require_token))
         .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))

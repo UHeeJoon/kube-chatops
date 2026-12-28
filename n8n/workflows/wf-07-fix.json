@@ -108,7 +108,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -142,7 +142,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $('버튼 정리').item.json.op === 'rework' ? 'http://agent.aiops.svc:8080/fixes/' + $('버튼 정리').item.json.fix_run + '/rework' : 'http://agent.aiops.svc:8080/fixes' }}",
+        "url": "={{ $('버튼 정리').item.json.op === 'rework' ? '__KC_AGENT_URL__/fixes/' + $('버튼 정리').item.json.fix_run + '/rework' : '__KC_AGENT_URL__/fixes' }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -223,7 +223,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/update",
+        "url": "__KC_GATEWAY_URL__/slack/update",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -291,7 +291,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ 'http://agent.aiops.svc:8080/fixes/' + $json.fix_run + '/use' }}",
+        "url": "={{ '__KC_AGENT_URL__/fixes/' + $json.fix_run + '/use' }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -372,7 +372,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -406,7 +406,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -477,7 +477,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/update",
+        "url": "__KC_GATEWAY_URL__/slack/update",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -511,7 +511,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/kubescope/fixes",
+        "url": "__KC_GATEWAY_URL__/kubescope/fixes",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -579,7 +579,7 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "http://chat-gateway.aiops.svc:8080/slack/post",
+        "url": "__KC_GATEWAY_URL__/slack/post",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,

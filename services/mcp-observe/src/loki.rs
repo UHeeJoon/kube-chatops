@@ -27,11 +27,6 @@ use crate::common::{
 };
 
 pub const TOOLS: [&str; 5] = ["search_logs", "error_summary", "security_events", "waf_blocks", "runtime_judgements"];
-/// 배포가 WAF_LOKI_SELECTOR 를 주지 않을 때. demo 의 WAF 컨테이너 하나만 읽는다
-pub const WAF_SELECTOR_DEFAULT: &str = r#"{namespace="demo", container="waf"}"#;
-pub const TETRAGON_SELECTOR: &str = r#"{namespace="kube-system", container="export-stdout"}"#;
-/// 런타임 이상 판단(mlops 의 runtime-judge)이 세션 단계가 오를 때 남기는 JSON 한 줄 ({"step": "flagged", ...})
-pub const JUDGE_SELECTOR: &str = r#"{namespace="mlops", container="judge"}"#;
 const ERROR_PATTERN: &str = r#"(?i)(\"level\"\s*:\s*\"(error|critical|fatal)\"|exception|traceback|panic)"#;
 const MAX_LINE_CHARS: usize = 600;
 /// 보안 도구가 한 번에 읽는 최대 줄 수 (집계는 이 안에서)
@@ -47,7 +42,12 @@ pub struct LokiConfig {
     /// 보안 이벤트·WAF 기간 상한 (분, Loki 보존 기간)
     pub security_max_range_minutes: i64,
     pub max_lines: i64,
+    /// 로그 선택자. 비어 있으면 그 로그를 읽는 도구를 내놓지 않는다
     pub waf_selector: String,
+    /// Tetragon 이 내보내는 이벤트 (보통 {namespace="kube-system", container="export-stdout"})
+    pub tetragon_selector: String,
+    /// 런타임 이상 판단(ml/policy-learn 의 judge)이 세션 단계가 오를 때 남기는 JSON 한 줄 ({"step": "flagged", ...})
+    pub judge_selector: String,
     /// 동시에 도는 Loki 도구 수. 응답 하나가 최대 16MiB 이고 보안 로그 줄은 이스케이프 때문에 복사되므로
     /// 메모리 상한(limit)에 맞춰 묶는다. waf_blocks 는 본문 둘을 받으므로 두 칸을 쓴다
     pub max_concurrent: u32,
@@ -79,10 +79,10 @@ pub struct Loki {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// 네임스페이스 (기본 demo)
+    /// 네임스페이스 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
-    /// Deployment 이름 (예: demo-app). 그 Deployment 의 파드 로그만 본다
+    /// Deployment 이름 (예: web). 그 Deployment 의 파드 로그만 본다
     #[serde(default)]
     pub service: Option<String>,
     /// 이 문자열이 들어간 줄만 (대소문자 구분)
@@ -103,7 +103,7 @@ pub struct SearchArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SummaryArgs {
-    /// 네임스페이스 (기본 demo)
+    /// 네임스페이스 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
     /// 최근 몇 분 (최대 1440)
@@ -114,7 +114,7 @@ pub struct SummaryArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SecurityArgs {
-    /// 이 네임스페이스의 파드만 (기본 demo)
+    /// 이 네임스페이스의 파드만 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
     /// 최근 몇 분 (최대 10080 = 7일)
@@ -144,7 +144,7 @@ pub struct WafArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct JudgeArgs {
-    /// 이 네임스페이스의 세션만 (기본 demo)
+    /// 이 네임스페이스의 세션만 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
     /// 최근 몇 분 (최대 10080)
@@ -890,7 +890,17 @@ impl Loki {
             coraza_rule: Regex::new(r#"\[id "(\d+)"\].*?\[msg "([^"]*)"\]"#)?,
         };
         let slots = tokio::sync::Semaphore::new(config.max_concurrent.max(2) as usize);
-        Ok(Self { inner: Arc::new(Inner { http, config, scope, metrics, re, slots }), tool_router: Self::tool_router() })
+        let mut tool_router = Self::tool_router();
+        for (selector, tool) in [
+            (&config.waf_selector, "waf_blocks"),
+            (&config.tetragon_selector, "security_events"),
+            (&config.judge_selector, "runtime_judgements"),
+        ] {
+            if selector.is_empty() {
+                tool_router.remove_route(tool);
+            }
+        }
+        Ok(Self { inner: Arc::new(Inner { http, config, scope, metrics, re, slots }), tool_router })
     }
 
     /// 칸을 얻은 뒤에 도구를 돌린다 (기다린 시간도 도구 시간에 든다)
@@ -905,7 +915,7 @@ impl Loki {
         if let Some(svc) = service.filter(|s| !s.is_empty()) {
             // Alloy 가 붙이는 service_name 은 컨테이너 이름(app 등)이라 서비스 구분이 안 된다 → 파드 이름 접두어로 고른다
             if !self.inner.re.name.is_match(svc) {
-                return Err(ToolError::input("service 는 Deployment 이름 형식이어야 합니다 (예: demo-app)"));
+                return Err(ToolError::input("service 는 Deployment 이름 형식이어야 합니다 (예: web)"));
             }
             out.push_str(&format!(r#", pod=~"{svc}-[a-z0-9]+(-[a-z0-9]+)?""#));
         }
@@ -1016,7 +1026,8 @@ impl Loki {
         let limit = limit_in(a.limit, 50, "limit")?;
         let pod = self.check_pod(a.pod.as_deref())?;
         let ns = self.inner.scope.check(&a.namespace)?;
-        let mut query = format!(r#"{TETRAGON_SELECTOR} |= "process_kprobe" |= {}"#, quote(&format!(r#""namespace":"{ns}""#)));
+        let mut query =
+            format!(r#"{} |= "process_kprobe" |= {}"#, self.inner.config.tetragon_selector, quote(&format!(r#""namespace":"{ns}""#)));
         if let Some(p) = pod {
             query.push_str(&format!(" |= {}", quote(&format!(r#""name":"{p}""#))));
         }
@@ -1053,7 +1064,7 @@ impl Loki {
         let pod = self.check_pod(a.pod.as_deref())?;
         let ns = self.inner.scope.check(&a.namespace)?;
         let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes)?;
-        let query = judge_query(ns, pod);
+        let query = judge_query(&self.inner.config.judge_selector, ns, pod);
         let body = self.range(&query, &start, &end, SECURITY_SCAN_LINES).await?;
         let streams: Streams = parse(&body, "Loki")?;
         let rows = judgements(&streams, ns, pod);
@@ -1063,7 +1074,7 @@ impl Loki {
     }
 
     #[tool(
-        description = "로그를 최신순으로 검색한다.\n\n- service: Deployment 이름 (예: demo-app). 그 Deployment 의 파드 로그만 본다\n- contains: 이 문자열이 들어간 줄만 (대소문자 구분)\n- errors_only: 오류로 보이는 줄만 (level error/critical, exception, traceback)\n- minutes: 최근 몇 분 (최대 1440 = 24시간), limit: 최대 줄 수 (최대 100)\nts 는 epoch 밀리초다. 숫자만 다른 줄은 한 묶음으로 (count, first_ts~last_ts, pods)."
+        description = "로그를 최신순으로 검색한다.\n\n- service: Deployment 이름 (예: web). 그 Deployment 의 파드 로그만 본다\n- contains: 이 문자열이 들어간 줄만 (대소문자 구분)\n- errors_only: 오류로 보이는 줄만 (level error/critical, exception, traceback)\n- minutes: 최근 몇 분 (최대 1440 = 24시간), limit: 최대 줄 수 (최대 100)\nts 는 epoch 밀리초다. 숫자만 다른 줄은 한 묶음으로 (count, first_ts~last_ts, pods)."
     )]
     async fn search_logs(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         instrumented(&self.inner.metrics, "search_logs", &a, self.limited(1, self.search(&a))).await
@@ -1096,8 +1107,8 @@ impl Loki {
     }
 }
 
-fn judge_query(namespace: &str, pod: Option<&str>) -> String {
-    let mut q = format!(r#"{JUDGE_SELECTOR} |= "flagged" |= {}"#, quote(&format!(r#""namespace": "{namespace}""#)));
+fn judge_query(selector: &str, namespace: &str, pod: Option<&str>) -> String {
+    let mut q = format!(r#"{selector} |= "flagged" |= {}"#, quote(&format!(r#""namespace": "{namespace}""#)));
     if let Some(p) = pod {
         q.push_str(&format!(" |= {}", quote(&format!(r#""pod": "{p}""#))));
     }
@@ -1118,17 +1129,25 @@ mod tests {
     use super::*;
     use crate::common::tests::{OUTSIDE, assert_scope_rejected};
 
+    const WAF: &str = r#"{namespace="demo", container="waf"}"#;
+    const JUDGE: &str = r#"{namespace="mlops", container="judge"}"#;
+
     /// Loki 는 닫힌 포트. 검사를 지나 Loki 까지 가면 "도구 실행 실패" 가 나서 시험이 실패한다.
-    fn server() -> Loki {
-        let config = LokiConfig {
+    fn config() -> LokiConfig {
+        LokiConfig {
             base_url: "http://127.0.0.1:9".into(),
             max_range_minutes: 1440,
             security_max_range_minutes: 10080,
             max_concurrent: 4,
             max_lines: 100,
-            waf_selector: WAF_SELECTOR_DEFAULT.into(),
-        };
-        Loki::new(crate::common::http_client().unwrap(), config, Scope::new("demo"), Arc::new(Metrics::new().unwrap())).unwrap()
+            waf_selector: WAF.into(),
+            tetragon_selector: r#"{namespace="kube-system", container="export-stdout"}"#.into(),
+            judge_selector: JUDGE.into(),
+        }
+    }
+
+    fn server() -> Loki {
+        Loki::new(crate::common::http_client().unwrap(), config(), Scope::new("demo"), Arc::new(Metrics::new().unwrap())).unwrap()
     }
 
     /// Loki 응답 모양으로 감싼다: 줄마다 [ts, line]
@@ -1183,9 +1202,15 @@ mod tests {
     }
 
     #[test]
-    fn fixed_selectors_stay_in_place() {
-        assert!(WAF_SELECTOR_DEFAULT.starts_with(r#"{namespace="demo""#));
-        assert_eq!(TETRAGON_SELECTOR, r#"{namespace="kube-system", container="export-stdout"}"#);
+    fn tools_without_a_selector_are_not_offered() {
+        let names = |s: &Loki| s.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&server()).len(), 5);
+        let config =
+            LokiConfig { waf_selector: String::new(), judge_selector: String::new(), tetragon_selector: String::new(), ..config() };
+        let bare = Loki::new(crate::common::http_client().unwrap(), config, Scope::new("demo"), Arc::new(Metrics::new().unwrap())).unwrap();
+        let mut left = names(&bare);
+        left.sort();
+        assert_eq!(left, ["error_summary", "search_logs"]);
     }
 
     #[test]
@@ -1350,8 +1375,8 @@ mod tests {
         let by_pod = judge_by_pod(&out);
         assert_eq!(by_pod[0].codes.iter().map(String::as_str).collect::<Vec<_>>(), ["history", "signal"]);
         assert_eq!(by_pod[0].sessions, 1);
-        let q = judge_query("demo", None);
-        assert!(q.starts_with(JUDGE_SELECTOR) && q.contains(r#""\"namespace\": \"demo\"""#), "{q}");
+        let q = judge_query(JUDGE, "demo", None);
+        assert!(q.starts_with(JUDGE) && q.contains(r#""\"namespace\": \"demo\"""#), "{q}");
     }
 }
 

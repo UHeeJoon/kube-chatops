@@ -460,7 +460,7 @@ impl Prom {
     }
 
     #[tool(
-        description = "PromQL 을 현재 시점으로 조회한다.\n\n예: sum by (path, status) (rate(http_requests_total{namespace=\"demo\"}[5m]))\n결과는 최대 20개 시계열의 라벨과 값이다. 많으면 sum by / topk 로 줄여서 다시 조회한다.\n지표 선택마다 네임스페이스 조건(namespace, source_namespace, destination_namespace 를 `=` 로)이 있어야 한다. 노드 지표(node_, kube_node_)와 anomaly_, demo_ 는 예외."
+        description = "PromQL 을 현재 시점으로 조회한다.\n\n예: sum by (path, status) (rate(http_requests_total{namespace=\"shop\"}[5m]))\n결과는 최대 20개 시계열의 라벨과 값이다. 많으면 sum by / topk 로 줄여서 다시 조회한다.\n지표 선택마다 네임스페이스 조건(namespace, source_namespace, destination_namespace 를 `=` 로)이 있어야 한다. 노드 지표(node_, kube_node_)와 서버 설정에서 허용한 접두어는 예외."
     )]
     async fn query_instant(&self, Parameters(a): Parameters<InstantArgs>) -> String {
         instrumented(&self.inner.metrics, "query_instant", &a, self.instant(&a)).await

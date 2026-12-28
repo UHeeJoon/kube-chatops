@@ -136,7 +136,7 @@ async fn call(router: &Router, method: &str, path: &str, token: Option<&str>, bo
 #[tokio::test]
 async fn n8n_calls_only_paths_the_router_has() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../n8n/workflows");
-    let url = Regex::new(r"chat-gateway\.aiops\.svc:8080(/[^\x22]*)").unwrap();
+    let url = Regex::new(r"__KC_GATEWAY_URL__(/[^\x22]*)").unwrap();
     let concat_mid = Regex::new(r"' \+ .*? \+ '").unwrap();
     let concat_end = Regex::new(r"' \+ .*$").unwrap();
     let mut paths = std::collections::BTreeSet::new();

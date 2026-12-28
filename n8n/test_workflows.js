@@ -1,7 +1,10 @@
 // 생성된 워크플로의 Code 노드를 꺼내 가짜 입력으로 실행해 본다
 const fs = require('fs');
 const dir = process.argv[2];
-const load = f => JSON.parse(fs.readFileSync(`${dir}/${f}`, 'utf8'));
+// 자리표시자는 시험용 값으로 채운다. site 를 주면 그 값으로 덮어쓴다
+const SITE = { AGENT_URL: 'http://agent:8080', GATEWAY_URL: 'http://chat-gateway:8080', KUBESCOPE_UI: 'https://scope.example.com', MLFLOW_URL: 'http://mlflow:5000',
+  MLFLOW_UI: 'http://mlflow.example.com', MODEL_PREDICT_URL: 'http://predictor/v1/models/m:predict', MLOPS: 'on', ROLES: 'U1=operator,U2=viewer', VIEW: 'KubeScope' };
+const load = (f, site = {}) => JSON.parse(fs.readFileSync(`${dir}/${f}`, 'utf8').replace(/__KC_([A-Z_]+)__/g, (_, k) => ({ ...SITE, ...site })[k]));
 const codeOf = (wf, name) => wf.nodes.find(n => n.name === name).parameters.jsCode;
 // nodes: 노드 이름 → 출력 (배열이면 항목 여럿). input: 이 노드에 들어온 항목들 (없으면 $json 하나)
 const items = v => (Array.isArray(v) ? v : [v]).map(json => ({ json }));
@@ -619,7 +622,7 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const f = b.find(x => x.fields).fields.map(x => x.text);
   assert(f[0] === '*위험도*\n1 / 최고 1 (0.8 이상 위험)' && f[1] === '*한 일*\n둘러보기, 비밀 읽기' && f[2] === '*시작*\n12월 12일 18:18', '알림 근거 칸: value 를 이름별로 + 시작');
   const btn = b.find(x => x.type === 'actions').elements;
-  assert(btn[0].url === 'https://wiki/x' && btn[1].url === 'https://scope.ascode.click/security', '알림 버튼: 대응 문서, KubeScope(보안)');
+  assert(btn[0].url === 'https://wiki/x' && btn[1].url === 'https://scope.example.com/security', '알림 버튼: 대응 문서, KubeScope(보안)');
   assert(b[b.length - 1].type === 'context' && /^`RuntimeSessionCritical` · demo · /.test(b[b.length - 1].elements[0].text), '알림 꼬리: 알림 이름 · 네임스페이스');
   const star = run(codeOf(inv7, '알림 정리'), { body: { status: 'firing', alerts: [{ status: 'firing', startsAt: '2026-12-12T09:18:00Z',
     labels: { alertname: 'X', severity: 'warning' }, annotations: { title: '*굵게* 끊기' } }] } })[0].json;
@@ -633,12 +636,12 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const qf = one.blocks.find(x => x.fields).fields.map(x => x.text);
   assert(qf[0] === '*격리한 파드*\n`attack-lab-php-b9b7dd89b-czt5w`' && qf[1] === '*격리 상태*\n통신 전부 차단 · 증거로 보존 중', '격리 글 근거 칸');
   const qb = one.blocks.find(x => x.type === 'actions').elements;
-  assert(qb[0].url === 'https://scope.ascode.click/inspect/u-1' && qb[1].action_id === 'sec_delete_pod' && qb[1].value === 'demo/attack-lab-php-b9b7dd89b-czt5w' && qb[1].text.text === '격리 파드 지우기' && qb[1].confirm, '격리 글 버튼: KubeScope(파드), 격리 파드 지우기(확인 창)');
+  assert(qb[0].url === 'https://scope.example.com/inspect/u-1' && qb[1].action_id === 'sec_delete_pod' && qb[1].value === 'demo/attack-lab-php-b9b7dd89b-czt5w' && qb[1].text.text === '격리 파드 지우기' && qb[1].confirm, '격리 글 버튼: KubeScope(파드), 격리 파드 지우기(확인 창)');
   assert(/^`DemoWebshellRepeated` · demo · 원래 라벨은 어노테이션에 보관$/.test(one.blocks[one.blocks.length - 1].elements[0].text), '격리 글 꼬리');
   const many = run(codeOf(inv7, '격리 반영'), null, { '알림 정리': prep7 }, [
     { namespace: 'demo', pod: 'a-1-x1', app: 'a', done: true }, { namespace: 'demo', pod: 'b-1-y2', app: 'b', done: true }])[0].json;
   const mb = many.blocks.filter(x => x.type === 'actions').map(x => x.elements);
-  assert(mb.length === 2 && mb[0][0].url === 'https://scope.ascode.click/security' && mb[0][1].text.text === 'x1 지우기' && mb[1].length === 1 && mb[1][0].text.text === 'y2 지우기',
+  assert(mb.length === 2 && mb[0][0].url === 'https://scope.example.com/security' && mb[0][1].text.text === 'x1 지우기' && mb[1].length === 1 && mb[1][0].text.text === 'y2 지우기',
     '여러 파드: 파드마다 지우기 (둘째부터 줄을 따로, action_id 가 한 블록에 겹치지 않게), uid 없으면 보안 화면');
   const wf05 = load('wf-05-quarantine.json');
   const pr7 = { statusCode: 200, body: { metadata: { uid: 'u-9', labels: {}, ownerReferences: [] }, spec: {} } };
@@ -873,4 +876,18 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const pc = run(codeOf(pol, '제안 카드'), { body: { status: 'Succeeded', workflow: 'w', stats: {}, proposals: [{ id: 'abcdef012345', template: 'exec-deny', values: ['shred'], title: 't', summary: 's',
     simulation: { days: 5, attack_hits: 1, normal_hits: 0 }, evidence: [], cases: { quarantines: [{ time: '2026-12-12T18:25:00Z', namespace: 'demo', pod: 'p', kind: 'human', by: 'U0TESTUSER1' }, { time: 't', kind: 'auto' }], blocked_sessions: 2 } }] } })[0].json;
   assert(/\*사례 출처:\* 사람이 격리한 세션 1건 \(<@U0TESTUSER1>, 12월 13일 03:25\) · 자동 격리 1건 · 커널 차단 세션 2건/.test(flat(pc)), '정책 카드: 사례 출처');
+}
+
+// 설치 값: 역할 목록, 끈 기능, 연결하지 않은 화면
+{
+  const prep = codeOf(load('wf-01-intake.json'), '준비');
+  const as = (user_id, over = {}, code = prep) => run(code, { body: { platform: 'slack', type: 'message', user_id, text: '파드 상태 어때?', ...over } })[0].json;
+  assert(as('U1').role === 'operator' && as('U2').role === 'viewer' && as('U9').role === 'none', '역할: 설치 값의 목록대로');
+  const none = codeOf(load('wf-01-intake.json', { ROLES: '' }), '준비');
+  assert(as('U1', {}, none).role === 'none', '역할: 목록이 비면 아무도 쓰지 못한다');
+  const odd = codeOf(load('wf-01-intake.json', { ROLES: 'U1=admin, U2 =viewer,__proto__=operator' }), '준비');
+  assert(as('U1', {}, odd).role === 'none' && as('toString', {}, odd).role === 'none', '역할: 모르는 역할과 객체의 기본 속성은 권한이 아니다');
+  const off = codeOf(load('wf-01-intake.json', { MLOPS: 'off' }), '준비');
+  const click = { type: 'button_click', action: { id: 'mlops_retrain' } };
+  assert(as('U1', click).mode === 'mlops' && as('U1', click, off).mode === 'reply', '재학습 버튼: 켠 설치에서만');
 }
