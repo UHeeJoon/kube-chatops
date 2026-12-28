@@ -22,12 +22,13 @@ from prometheus_client import Counter, Histogram
 
 from .config import settings
 from .safety import guard_tool_text
-from .scope import INCIDENT, Delegation, bot_scope, check, usable
+from .scope import INCIDENT, Delegation, bot_scope, check, configure, usable, with_default
 
 TOOL_CALLS = Counter("agent_tool_calls_total", "에이전트가 부른 MCP 도구 수", ["server", "tool", "status"])
 MCP_UNAVAILABLE = Counter("agent_mcp_unavailable_total", "연결하지 못해 요청에서 뺀 MCP 서버 수", ["server"])
 INJECTION = Counter("agent_injection_suspected_total", "지시처럼 보이는 문장이 든 도구 결과 수", ["server", "tool"])
 TOOL_SECONDS = Histogram("agent_tool_duration_seconds", "MCP 도구 호출 시간", ["server"], buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30))
+configure(settings.default_namespace, settings.waf_namespace, settings.anomaly_namespace)
 tracer = trace.get_tracer("agent.toolbox")
 log = logging.getLogger("agent.toolbox")
 
@@ -77,6 +78,7 @@ class Toolbox:
 
     async def call(self, full_name: str, args: dict[str, Any]) -> tuple[str, bool]:
         server, _, tool = full_name.partition("__")
+        args = with_default(full_name, args)
         reason = check(full_name, args, self.scope, self.bot)
         if reason is not None:
             self.denied.append(full_name)

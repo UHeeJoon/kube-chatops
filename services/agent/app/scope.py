@@ -29,13 +29,30 @@ class Delegation(BaseModel):
     scope: AgentScope = Field(default_factory=AgentScope)
 
 
-# MCP 서버가 namespace 를 생략하면 쓰는 값 (mcp-observe 의 k8s·loki 기본값과 같다)
-DEFAULT_NAMESPACE = "demo"
-# 네임스페이스를 받지 않고 이 네임스페이스만 읽는 도구 (mcp-observe 의 WAF, mcp-anomaly 의 대상 앱)
+# 모델이 namespace 를 생략했을 때 채워 넣는 값 (configure). 비어 있으면 지정하라고 돌려준다.
+_default_namespace = ""
+# 네임스페이스를 받지 않고 정해진 네임스페이스만 읽는 도구 → (범위 종류, 그 네임스페이스). 빈 값이면 아무도 쓰지 못한다.
 FIXED = {
-    "loki__waf_blocks": ("logs", "demo"),
-    "anomaly__detect_anomalies": ("metrics", "demo"),
+    "loki__waf_blocks": ("logs", ""),
+    "anomaly__detect_anomalies": ("metrics", ""),
 }
+
+
+def configure(default_namespace: str = "", waf_namespace: str = "", anomaly_namespace: str = "") -> None:
+    """설치 값(config.Settings)으로 뜰 때 한 번 정한다."""
+    global _default_namespace
+    _default_namespace = default_namespace.strip()
+    FIXED["loki__waf_blocks"] = ("logs", waf_namespace.strip())
+    FIXED["anomaly__detect_anomalies"] = ("metrics", anomaly_namespace.strip())
+
+
+def with_default(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """생략된 namespace 를 채운다. 검사한 값과 서버가 쓰는 값이 같아야 하므로 서버의 기본값에 맡기지 않는다."""
+    if name in BY_ARG and not args.get("namespace") and _default_namespace:
+        return {**args, "namespace": _default_namespace}
+    return args
+
+
 BY_ARG = {
     "k8s__get_pod_status": "namespaces",
     "k8s__get_events": "namespaces",
@@ -98,8 +115,10 @@ def check(name: str, args: dict[str, Any], scope: AgentScope, bot: bool = False)
         kind, ns = FIXED[name]
         return None if ns in getattr(scope, kind) else _deny(ns, kind)
     if name in BY_ARG:
-        ns = str(args.get("namespace") or DEFAULT_NAMESPACE)
         kind = BY_ARG[name]
+        ns = str(with_default(name, args).get("namespace") or "")
+        if not ns:
+            return "namespace 를 지정하세요. 볼 수 있는 곳: " + _list(getattr(scope, kind))
         return None if ns in getattr(scope, kind) else _deny(ns, kind)
     if name in ("prometheus__query_instant", "prometheus__query_range"):
         return promql_outside(str(args.get("query") or ""), scope.metrics)
@@ -192,8 +211,10 @@ def promql_outside(query: str, allowed: list[str]) -> str | None:
     return None
 
 
-def note_bot(scope: AgentScope) -> str:
+def note_bot(scope: AgentScope, kubescope: bool = True) -> str:
     """봇 권한으로 묻는 질문 앞에 붙인다. 범위 밖이 필요하면 계정 연결을 안내하게 한다."""
+    if not kubescope:
+        return f"[조회 범위 — 리소스·로그·지표: {_list(scope.namespaces)}. 범위 밖은 조회하지 말고, 필요하면 이 챗봇이 볼 수 없는 곳이라고 답한다.]"
     return (f"[조회 범위 — 봇 권한 (묻는 사람의 Slack 계정이 KubeScope 에 연결되지 않음). 리소스·로그·지표: {_list(scope.namespaces)}. "
             "범위 밖이 필요하면 볼 권한이 없다고 답하고, Slack 에서 `/kube 연결` 로 KubeScope 계정을 연결하면 본인 권한으로 조회할 수 있다고 안내한다.]")
 

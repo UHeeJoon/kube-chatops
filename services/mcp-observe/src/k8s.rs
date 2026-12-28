@@ -1,6 +1,6 @@
 //! 쿠버네티스 도구: get_pod_status, get_events, describe_deployment, rollout_history (`/k8s/mcp`).
 //!
-//! 권한: demo 네임스페이스 Role(get/list: pods, events, deployments, replicasets) 만. secrets 는 권한 자체가 없다.
+//! 권한: 허용한 네임스페이스마다 Role(get/list: pods, events, deployments, replicasets) 만. secrets 는 권한 자체가 없다.
 //! 코드에서도 ALLOWED_NAMESPACES 밖은 거절한다 (권한과 코드 이중 제한).
 //!
 //! k8s-openapi 의 전체 타입(managedFields 등 수백 필드) 대신 필요한 필드만 가진 구조체로 응답을 빌려 읽는다.
@@ -44,17 +44,17 @@ pub struct K8s {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PodArgs {
-    /// 네임스페이스 (기본 demo)
+    /// 네임스페이스 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
-    /// 예: app.kubernetes.io/name=demo-app
+    /// 예: app.kubernetes.io/name=web
     #[serde(default)]
     pub label_selector: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct EventArgs {
-    /// 네임스페이스 (기본 demo)
+    /// 네임스페이스 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
     /// 최근 몇 분 (1~1440, 기본 60)
@@ -73,7 +73,7 @@ pub struct EventArgs {
 pub struct DeploymentArgs {
     /// Deployment 이름
     pub name: String,
-    /// 네임스페이스 (기본 demo)
+    /// 네임스페이스 (생략하면 서버에 정한 기본값)
     #[serde(default = "default_namespace")]
     pub namespace: String,
 }
@@ -729,9 +729,7 @@ impl K8s {
         let ns = self.inner.scope.check(&a.namespace)?; // 범위 검사가 먼저 (다른 입력 검사나 API 호출보다 앞)
         let selector = a.label_selector.as_deref().unwrap_or("");
         if !selector.is_empty() && !self.inner.label_selector.is_match(selector) {
-            return Err(ToolError::input(
-                "label_selector 는 key=value 를 쉼표로 이은 형식이어야 합니다 (예: app.kubernetes.io/name=demo-app)",
-            ));
+            return Err(ToolError::input("label_selector 는 key=value 를 쉼표로 이은 형식이어야 합니다 (예: app.kubernetes.io/name=web)"));
         }
         let body = self.get(&format!("/api/v1/namespaces/{ns}/pods?{}", query(&[("labelSelector", selector), ("limit", "50")]))).await?;
         pods_json(&body, ns, Utc::now())
@@ -769,7 +767,7 @@ impl K8s {
     }
 
     #[tool(
-        description = "파드 목록과 상태 (phase, 준비, 재시작 수, 마지막 종료 이유 예: OOMKilled, 대기 이유 예: CrashLoopBackOff).\n\nlabel_selector 예: app.kubernetes.io/name=demo-app"
+        description = "파드 목록과 상태 (phase, 준비, 재시작 수, 마지막 종료 이유 예: OOMKilled, 대기 이유 예: CrashLoopBackOff).\n\nlabel_selector 예: app.kubernetes.io/name=web"
     )]
     async fn get_pod_status(&self, Parameters(a): Parameters<PodArgs>) -> String {
         instrumented(&self.inner.metrics, "get_pod_status", &a, self.pods(&a)).await

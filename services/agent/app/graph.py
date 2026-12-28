@@ -48,7 +48,7 @@ from .budget import Ledger, Usage
 from .config import settings
 from .safety import clean, guard_tool_text, verify_references
 from . import handoff as _handoff
-from .prompts import FINISH_NOTE, INVESTIGATE_SYSTEM, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM
+from .prompts import FINISH_NOTE, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM, investigate_system
 from .toolbox import Toolbox
 from .prefetch import prefetch as _prefetch
 from .models import choose as _choose, sticky as _sticky
@@ -73,6 +73,7 @@ FALLBACK = {"betas": ["server-side-fallback-2026-07-01", "thinking-binding-contr
 # 시스템 프롬프트 끝에 캐시 지점 고정 (도구 + 시스템을 모든 요청이 공유). 대화 쪽 자동 캐시(5분)보다 앞에 있다.
 # 수정안 루프를 켜면 인계서 도구(submit_handoff, strict 아님)를 더한다 (handoff.py). 시작할 때 한 번 정해 프롬프트 캐시가 흔들리지 않는다.
 # API 가 받는지는 뜰 때 enable_handoff() 가 작은 호출로 확인한 뒤에만 바꾼다 (12-13: 켜자마자 모든 조사가 400 이던 일).
+INVESTIGATE_SYSTEM = investigate_system(settings.site_notes())
 SYSTEM_TEXT = INVESTIGATE_SYSTEM
 REPORT = REPORT_TOOL["name"]
 HANDOFF = _handoff.HANDOFF_TOOL["name"]

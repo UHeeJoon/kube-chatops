@@ -21,12 +21,16 @@ from pathlib import Path
 OUT = Path(__file__).parent / "workflows"
 NS = uuid.UUID("6f1c9d2e-8a4b-4c3d-9e5f-0a1b2c3d4e5f")
 
-AGENT = "http://agent.aiops.svc:8080"
-GATEWAY = "http://chat-gateway.aiops.svc:8080"
-MLFLOW = "http://mlflow.mlops.svc:5000"
-MLFLOW_UI = "http://mlflow.ascode.click"
-KUBESCOPE_UI = "https://scope.ascode.click"  # 알림 글의 [KubeScope 에서 보기] 버튼 (파드는 /inspect/<uid>)
-MODEL_PREDICT = "http://demo-anomaly-predictor.mlops.svc/v1/models/demo-anomaly:predict"
+# 설치마다 다른 값은 자리표시자로 둔다. Helm 차트가 설치할 때 채우고, 차트를 쓰지 않으면 `python3 n8n/render.py` 로 채운다.
+# 값에는 JSON 문자열을 깨는 글자(따옴표, 역슬래시, 줄바꿈)를 쓸 수 없다 (render.py 와 차트가 검사한다).
+AGENT = "__KC_AGENT_URL__"
+GATEWAY = "__KC_GATEWAY_URL__"
+MLFLOW = "__KC_MLFLOW_URL__"
+MLFLOW_UI = "__KC_MLFLOW_UI__"
+KUBESCOPE_UI = "__KC_KUBESCOPE_UI__"  # 알림 글의 [KubeScope 에서 보기] 버튼 (파드는 /inspect/<uid>). 비면 버튼을 붙이지 않는다
+MODEL_PREDICT = "__KC_MODEL_PREDICT_URL__"
+MLOPS = "__KC_MLOPS__"  # on 이면 재학습·승격(WF-04)을 받는다
+VIEW = "__KC_VIEW__"  # 사람이 상태를 보러 갈 곳 ("KubeScope" 또는 "클러스터")
 K8S = "https://kubernetes.default.svc"  # CA 는 n8n 의 NODE_EXTRA_CA_CERTS (kube-root-ca.crt)
 # GitHub 는 chat-gateway 의 저장소 연결을 거친다 (services/chat-gateway/app/repos.py). 저장소 이름·경로·인증은 거기 설정에 있고 여기에는 연결 이름만 있다.
 #   model: 서빙 모델 파일 하나, workloads: 워크로드 매니페스트, policy: 학습한 차단 정책 파일 하나
@@ -49,11 +53,9 @@ WF = {"intake": "kcwf01intake0001", "investigate": "kcwf02investig01", "actions"
 QUARANTINE_LABEL = "security.kube-chatops/quarantine"  # 이 라벨이 붙은 파드는 demo/security 의 CiliumNetworkPolicy 가 모든 통신을 막는다
 GUARD_LABEL = "kube-chatops.io/runtime-guard"  # 보호 라벨 (enforce | audit). 사람이 누르는 격리 버튼은 이 라벨이 있는 파드만
 
-# Slack 사용자 ID → 역할. viewer: 조사와 조회, operator: viewer + 조치 승인 (Day 6).
-# 목록에 없는 사용자의 요청은 거절하고 감사 로그만 남긴다.
-ROLES: dict[str, str] = {
-    "U0B330BGTJA": "operator",  # 프로젝트 운영자 (2026-11-26 등록)
-}
+# Slack 사용자 ID → 역할. viewer: 조사와 조회, operator: viewer + 조치 승인.
+# 목록에 없는 사용자의 요청은 거절하고 감사 로그만 남긴다. 값은 "U0123ABCD=operator,U0456EFGH=viewer" 모양.
+ROLES = "__KC_ROLES__"
 
 # 사람이 읽는 알림의 공통 틀 (docs: 알림 메시지 개선, 12-10).
 #   ① 머리 한 줄: 상태 아이콘 + 한국어 종류 + 무슨 일 (대상)  ② 할 일 ("할 일 없음" 도 적는다)
@@ -97,7 +99,9 @@ const head = (s, what) => sec(headLine(sev(s)[0], sev(s)[1], what));
 const valueFields = v => String(v ?? '').split(/\n| \| /).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean)
   .map(x => { const m = /^([^:：\d][^:：]{0,19})[:：]\s+(.+)$/.exec(x); return m ? [m[1].trim(), m[2].trim()] : ['지금 값', x]; }).slice(0, 4);
 // 링크 버튼 (누르면 주소만 열린다. action_id 는 Slack 이 요구해서 둔다)
-const urlBtn = (id, label, url) => ({ type: 'button', action_id: id, url, text: { type: 'plain_text', text: label } });
+// 주소가 없으면(화면을 연결하지 않은 설치) null. 버튼이 하나도 없는 줄은 Slack 이 거절하므로 actionsRow 가 줄째로 뺀다
+const urlBtn = (id, label, url) => /^https?:\/\//.test(String(url ?? '')) ? { type: 'button', action_id: id, url, text: { type: 'plain_text', text: label } } : null;
+const actionsRow = list => { const elements = list.filter(Boolean); return elements.length ? { type: 'actions', elements } : null; };
 // 할 일. 비어 있으면 "할 일 없음" + 이유
 const todo = (t, none) => sec(t ? `*할 일:* ${t}` : `*할 일 없음.* ${none ?? ''}`.trim());
 // 근거 칸: [[이름, 값, 비교], ...] → 두 칸짜리 필드 (최대 10개)
@@ -194,15 +198,19 @@ def workflow(wid: str, name: str, nodes: list, connections: dict, error_wf: bool
 W = WF["intake"]
 PREPARE = f"""
 // chat-gateway 가 보낸 공통 이벤트 JSON (body). 권한을 확인하고 다음 단계를 정한다.
-const ROLES = {json.dumps(ROLES)};
+const ROLES = new Map('{ROLES}'.split(',').map(x => x.split('=').map(v => v.trim())).filter(([id, r]) => id && ['operator', 'viewer'].includes(r)));
+const MLOPS = '{MLOPS}' === 'on';
 const ev = $json.body ?? {{}};
 // KubeScope 에서 온 것은 KubeScope 가 사람과 권한을 확인했다 (chat-gateway 만 이 webhook 을 부른다).
 // 질문(channel.ask)은 viewer, 채널에서 누른 조치 버튼(channel.act)은 operator. 버튼은 Slack 과 같은 WF-03/04 규칙으로 처리한다.
-const role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES[ev.user_id] ?? 'none');
+const role = ev.platform === 'kubescope' ? (ev.type === 'button_click' && ev.kubescope_role === 'operator' ? 'operator' : 'viewer') : (ROLES.get(ev.user_id) ?? 'none');
 let mode = 'route', reply = '';
 if (role === 'none') {{
   mode = 'reply';
   reply = `권한이 없습니다. 운영자에게 사용자 ID \\`${{ev.user_id}}\\` 등록을 요청하세요.`;
+}} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_') && !MLOPS) {{
+  mode = 'reply';
+  reply = '이 설치에서는 모델 재학습과 승격을 켜지 않았습니다.';
 }} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('mlops_')) {{
   mode = 'mlops';  // 재학습·승격 버튼 → WF-04 (역할 확인은 WF-04 가 한다)
 }} else if (ev.type === 'button_click' && String(ev.action?.id ?? '').startsWith('policy_')) {{
@@ -232,8 +240,9 @@ if (res.statusCode === 200) {
   intent = res.body.intent;
   if (intent === 'investigate' || intent === 'query') next = 'investigate';
   if (intent === 'query') mode = 'answer';
+  else if (intent === 'mlops' && '__KC_MLOPS__' !== 'on') reply = '이 설치에서는 모델 재학습과 승격을 켜지 않았습니다.';
   else if (intent === 'mlops') next = 'mlops';
-  else if (intent === 'action_request') reply = '조치는 조사 보고서에 붙는 승인 버튼으로만 실행합니다 (말로 요청한 조치는 실행하지 않습니다). 먼저 무엇이 문제인지 물어봐 주세요. 예: demo-app 왜 재시작해?';
+  else if (intent === 'action_request') reply = '조치는 조사 보고서에 붙는 승인 버튼으로만 실행합니다 (말로 요청한 조치는 실행하지 않습니다). 먼저 무엇이 문제인지 물어봐 주세요. 예: 주문 API 파드가 왜 재시작해?';
   else reply = res.body.reply || '네.';
   if (ev.platform === 'kubescope') {  // KubeScope 에서는 질문만: 조사도 짧은 답으로, 재학습·승격은 Slack 에서
     if (next === 'investigate') mode = 'answer';
@@ -379,7 +388,7 @@ const buttons = [runbook ? urlBtn('alert_runbook', '대응 문서', runbook) : n
   urlBtn('alert_kubescope', 'KubeScope 에서 보기', `__KS__/${security ? 'security' : 'incidents'}`), offerBtn].filter(Boolean);
 const tail = `\`${name}\`${ns ? ` · ${ns}` : ''} · 30~60초 뒤 이 스레드에 답이 달립니다 (같은 일을 이미 조사했으면 그 결론)`;
 const blocks = [sec(headLine(icon, label, whatHead)), body ? sec(body) : null, more ? sec(more) : null,
-  fields(evidence), { type: 'actions', elements: buttons }, ctx(tail)].filter(Boolean);
+  fields(evidence), actionsRow(buttons), ctx(tail)].filter(Boolean);
 // 선 조치: auto_action=quarantine 알림의 대상 파드를 모두 격리한다 (묶음 하나에 레플리카 여럿이 같이 올 수 있다).
 // 최근에 시작된 것부터, 같은 파드는 한 번, 최대 5개. 실제 격리는 WF-05 가 하나씩 하고 상한(3개)도 거기서 본다.
 // 네임스페이스는 여기서 고르지 않는다. 조치 계정의 RoleBinding 이 있는 네임스페이스만 되고, 없으면 파드 조회가 403 으로 끝난다.
@@ -476,14 +485,14 @@ if (ok.length) {
     fields([['격리한 파드', ok.map(r => `\`${r.pod}\``).join('\n')], ['격리 상태', '통신 전부 차단 · 증거로 보존 중']]),
     // Slack 은 한 블록 안의 action_id 가 겹치면 글 전체를 거부한다(invalid_attachments). 지우기 버튼은 이름이 같으므로
     // 둘째 파드부터는 줄(actions 블록)을 따로 둔다 (12-13 00:19 java·php 두 파드 격리 글이 거부됨)
-    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', ks), delBtn(shown[0], shown.length > 1)] },
+    actionsRow([urlBtn('alert_kubescope', 'KubeScope 에서 보기', ks), delBtn(shown[0], shown.length > 1)]),
     ...shown.slice(1).map(r => ({ type: 'actions', elements: [delBtn(r, true)] })),
     tail];
 } else if (bad.length) {
   text = '공격 의심 · 파드를 자동으로 격리하지 못했습니다';
   blocks = [sec(headLine(':red_circle:', '공격 의심', '파드를 자동으로 격리하지 못했습니다')),
     sec(`${whatLine}\n*할 일:* 스레드의 조사 결과를 보고 직접 격리할지 정하세요` + badLines),
-    { type: 'actions', elements: [urlBtn('alert_kubescope', 'KubeScope 에서 보기', '__KS__/security')] }, tail];
+    actionsRow([urlBtn('alert_kubescope', 'KubeScope 에서 보기', '__KS__/security')]), tail].filter(Boolean);
 }
 // 서비스 상태를 볼 Deployment (격리한 파드의 소유자), 같은 것은 한 번, 최대 3개
 const svcSeen = new Set();
@@ -504,7 +513,7 @@ const st = $input.all().map((x, i) => ({ s: p.services[i], r: x.json })).filter(
 if (!st.length) return [{ json: p }];
 const allOk = st.every(x => x.ready >= x.want);
 const each = st.map(x => `${x.app} ${x.ready}/${x.want}`).join(', ');
-const line = allOk ? `영향 없음 · 새 파드가 대신 떠서 ${each} 정상` : `${each} 준비됨 · 새 파드가 뜨는 중 (KubeScope 에서 확인)`;
+const line = allOk ? `영향 없음 · 새 파드가 대신 떠서 ${each} 정상` : `${each} 준비됨 · 새 파드가 뜨는 중 (__KC_VIEW__ 에서 확인)`;
 const from = `*서비스:* ${p.service_default}`, to = `*서비스:* ${line}`;
 const blocks = p.blocks.map(b => b.type === 'section' && b.text?.text?.includes(from) ? { ...b, text: { ...b.text, text: b.text.text.replace(from, to) } } : b);
 return [{ json: { ...p, blocks } }];
@@ -636,7 +645,7 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
     const t = /^(?:([a-z0-9-]{1,63})\/)?(?:deployments?\/)?([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)$/.exec(String(a.target ?? '').trim());
     const ns = t?.[1] ?? req.alert?.commonLabels?.namespace ?? (req.alert?.alerts ?? [])[0]?.labels?.namespace ?? null;
     const m = t && /^[a-z0-9-]{1,63}$/.test(String(ns ?? '')) ? `${ns}/${t[2]}` : null;
-    if (a.type === 'retrain' && !btns.some(b => b.action_id === 'mlops_retrain')) {
+    if (a.type === 'retrain' && '__KC_MLOPS__' === 'on' && !btns.some(b => b.action_id === 'mlops_retrain')) {
       btns.push({ type: 'button', action_id: 'mlops_retrain', value: 'anomaly-train', text: { type: 'plain_text', text: '이상 탐지 모델 다시 학습' } });
     } else if (m && APPROVE[a.type] && !btns.some(b => b.action_id === `act_${a.type}`)) {
       const [pns, pname] = m.split('/');
@@ -1882,15 +1891,15 @@ if (res.statusCode === 200 && ef.op === 'rollback') {
 const mins = Math.max(1, Math.round((Date.now() - ef.at) / 60000));
 if (ef.op === 'quarantine') {
   // 격리 뒤 새 파드: ReplicaSet 이 격리한 파드 대신 띄운 파드가 준비됐나
-  const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · 격리 뒤 ${ef.deploy} 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 새 파드를 확인하세요.`
+  const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · 격리 뒤 ${ef.deploy} 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). __KC_VIEW__ 에서 새 파드를 확인하세요.`
     : ready >= want ? `:large_green_circle: *새 파드* · ${ef.deploy} ${ready}/${want} 준비됨. 격리한 파드 대신 떴습니다 (${mins}분 뒤 확인).`
-    : `:large_orange_circle: *새 파드가 아직 준비되지 않음* · ${ef.deploy} ${ready}/${want} (${mins}분 뒤).\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;
+    : `:large_orange_circle: *새 파드가 아직 준비되지 않음* · ${ef.deploy} ${ready}/${want} (${mins}분 뒤).\n*할 일:* __KC_VIEW__ 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;
   return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];
 }
 const name = { restart: '재시작', scale: '1대 늘리기', rollback: '되돌리기' }[ef.op] ?? ef.op;
-const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). KubeScope 에서 직접 확인하세요.`
+const text = res.statusCode !== 200 ? `:large_orange_circle: *확인 못 함* · ${ef.deploy} ${name} 뒤 상태를 읽지 못했습니다 (쿠버네티스 ${res.statusCode}). __KC_VIEW__ 에서 직접 확인하세요.`
   : ok ? `:large_green_circle: *완료* · ${ef.deploy} ${name}${ef.op === 'restart' ? '이' : '가'} 끝났습니다. 파드 ${want}개가 모두 준비됐습니다 (${mins}분 뒤 확인).\n원래 알림이 풀리면 알림 글이 해소로 바뀝니다. 증상이 계속되면 \`@봇 다시 조사해줘\` 로 물어보세요.`
-  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\n*할 일:* KubeScope 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;
+  : `:large_orange_circle: *아직 끝나지 않음* · ${ef.deploy} ${name} ${mins}분 뒤: ${pending || `준비된 파드 ${ready}/${want}개 (새 버전 ${updated}개).`}\n*할 일:* __KC_VIEW__ 에서 ${ef.namespace}/${ef.deploy} 파드의 이벤트(이미지, 스케줄, 준비 검사)를 확인`;
 return [{ json: { channel: ef.channel, thread_ts: ef.thread_ts, text } }];
 """
 AUDIT_03 = """
@@ -2231,9 +2240,9 @@ const flow = String(e.flow).replace(/[<>`*_~|]/g, ' ');
 const KO = [
   [/WF-01/, '봇에게 한 질문이나 누른 버튼', '답이 없으면 같은 질문을 다시 하거나 버튼을 다시 누르세요'],
   [/WF-02/, '장애 알림의 조사나 보고서', '알림 스레드에 조사 결과가 없으면 `@봇 다시 조사해줘` 로 요청하세요'],
-  [/WF-03/, '조치 버튼(격리·재시작·되돌리기·늘리기·격리 파드 지우기)', 'KubeScope 에서 대상의 상태를 보고, 되지 않았으면 버튼을 다시 누르세요'],
+  [/WF-03/, '조치 버튼(격리·재시작·되돌리기·늘리기·격리 파드 지우기)', '__KC_VIEW__ 에서 대상의 상태를 보고, 되지 않았으면 버튼을 다시 누르세요'],
   [/WF-04/, '모델 학습 결과나 교체·재학습 버튼', '버튼을 다시 누르거나 MLflow 에서 모델 상태를 확인하세요'],
-  [/WF-05/, '공격 의심 파드 격리', 'KubeScope 에서 그 파드가 격리됐는지 보고, 아니면 직접 격리하세요'],
+  [/WF-05/, '공격 의심 파드 격리', '__KC_VIEW__ 에서 그 파드가 격리됐는지 보고, 아니면 직접 격리하세요'],
   [/WF-06/, '정책 제안 카드나 PR 버튼', '버튼을 다시 누르거나 저장소에 PR 이 생겼는지 확인하세요'],
 ];
 const [, what, todo] = KO.find(([re]) => re.test(flow)) ?? [null, '자동화 처리', 'n8n 실행 기록에서 실패 단계를 확인하세요'];

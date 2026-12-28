@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
 
@@ -19,11 +21,11 @@ class Settings(BaseSettings):
     # 질문(단순 조회, 정리): 도구 한두 번과 짧은 답.
     answer_model: str = "claude-sonnet-5-5"
     answer_effort: str = "low"
-    # 가벼운 알림 조사: 런북의 확인 조회만으로 원인이 드러나는 알림. 11-28 에 같은 장애로 비교해 Opus medium 과 같은 원인·조치를 낸 것만 넣는다
-    # (지연 $0.040 → $0.018, 오류 $0.047 → $0.019, 파드 하나 $0.066 → $0.022). 보안 알림은 공격자가 만든 글을 읽으므로 넣지 않는다.
+    # 가벼운 알림 조사: 런북의 확인 조회만으로 원인이 드러나는 알림. 같은 장애로 비교해 무거운 모델과 같은 원인·조치를 낸 것만 넣는다
+    # (demo 의 지연 알림 $0.040 → $0.018, 오류율 알림 $0.047 → $0.019). 쉼표로 여럿. 보안 알림은 공격자가 만든 글을 읽으므로 넣지 않는다.
     light_model: str = "claude-sonnet-5-5"
     light_effort: str = "low"
-    light_alerts: str = "DemoHighLatency,DemoHighErrorRate,DemoSinglePodAnomaly"
+    light_alerts: str = ""
     # 시스템 프롬프트 + 도구 정의(약 2.2만 토큰)의 캐시 유효 시간. auto | 1h | 5m.
     # "1h" 는 쓰기가 2배(5분은 1.25배)라 한 시간 안에 다시 읽힐 때만 이득이다. auto 는 같은 앞부분을 한 시간 안에 보낸 적이
     # 있으면 1h, 아니면 5m 으로 쓴다: 몰려 오는 알림은 1시간 캐시를 나눠 읽고, 몇 시간 만에 오는 조사는 덜 낸다.
@@ -53,15 +55,22 @@ class Settings(BaseSettings):
     fix_event_url: str = ""
     fix_job_priority: int = 5  # 조사(0~2)보다 늘 뒤
     # 대상 찾기·렌더: Argo CD 계정 kube-chatops-fix (Vault kube-chatops/agent argocd_token). 저장소: chat-gateway 의 agent 토큰 (gateway_repo_token)
-    argocd_url: str = "http://argocd-server.cicd.svc"
+    argocd_url: str = "http://argocd-server.argocd.svc"
     argocd_token: SecretStr | None = None
-    gateway_url: str = "http://chat-gateway.aiops.svc:8080"
+    gateway_url: str = "http://chat-gateway:8080"
     agent_repo_token: SecretStr | None = None
     # dry-run 계정이 dry-run 만 되는지 뜰 때 확인할 네임스페이스 (그 계정의 RoleBinding 이 있는 곳)
-    fix_dryrun_check_namespace: str = "monitoring"
+    fix_dryrun_check_namespace: str = "default"
     # Slack 계정을 KubeScope 에 연결하지 않은 사람·알림 조사의 조회 범위 (리소스·로그·지표). 쉼표로 여럿.
     # 위쪽 한도는 mcp-observe(라벨 kube-chatops.io/observe=true) 이고, 여기서 그 안을 더 좁힌다.
-    bot_namespaces: str = "demo"
+    bot_namespaces: str = ""
+    # 도구가 namespace 없이 불렸을 때의 값. 비어 있으면 지정하라고 돌려준다. mcp-observe 의 DEFAULT_NAMESPACE 와 같게 둔다.
+    default_namespace: str = ""
+    # namespace 를 받지 않는 도구가 읽는 곳 (WAF 로그, 이상 탐지 대상 앱). 그곳을 볼 수 있는 사람만 쓴다. 비어 있으면 쓰지 않는다.
+    waf_namespace: str = ""
+    anomaly_namespace: str = ""
+    # 환경 설명 파일 (서비스, 지표 이름, 라벨 규칙). 조사 프롬프트의 '환경' 에 그대로 들어간다. 비밀 값을 적지 않는다.
+    site_notes_file: str = ""
     # 수정안 쓰기: 모델, 시도 수(검사·CI 실패 포함), 하루 예산 중 수정안 몫 (조사가 쓸 몫을 남긴다)
     fix_model: str = "claude-sonnet-5-5"
     fix_effort: str = "medium"
@@ -74,9 +83,9 @@ class Settings(BaseSettings):
 
     # MCP 서버: 이름=URL, 토큰은 MCP_TOKEN_<이름 대문자>
     mcp_servers: str = (
-        "prometheus=http://mcp-observe.mcp.svc:8080/prometheus/mcp,"
-        "loki=http://mcp-observe.mcp.svc:8080/loki/mcp,"
-        "k8s=http://mcp-observe.mcp.svc:8080/k8s/mcp"
+        "prometheus=http://mcp-observe:8080/prometheus/mcp,"
+        "loki=http://mcp-observe:8080/loki/mcp,"
+        "k8s=http://mcp-observe:8080/k8s/mcp"
     )
     mcp_token_prometheus: SecretStr | None = None
     mcp_token_loki: SecretStr | None = None
@@ -88,8 +97,8 @@ class Settings(BaseSettings):
     runbook_ingest_url: str = ""
     max_tool_result_chars: int = 12000
 
-    # Postgres (aiops-pg 의 agent DB): 체크포인터와 예산 장부
-    pg_host: str = "aiops-pg-rw"
+    # Postgres: 체크포인터와 예산 장부
+    pg_host: str = "postgres"
     pg_port: int = 5432
     pg_database: str = "agent"
     pg_user: str = "agent"
@@ -97,6 +106,11 @@ class Settings(BaseSettings):
 
     otel_exporter_otlp_endpoint: str | None = None  # 예: http://tempo.monitoring.svc:4317
     metrics_port: int = 9090
+
+    def site_notes(self) -> str:
+        if not self.site_notes_file:
+            return ""
+        return Path(self.site_notes_file).read_text(encoding="utf-8")[:8000]
 
     def mcp_targets(self) -> dict[str, tuple[str, str]]:
         out = {}

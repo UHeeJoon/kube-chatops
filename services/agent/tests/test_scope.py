@@ -1,8 +1,41 @@
-from app.scope import AgentScope, check, note, promql_outside, usable
+import pytest
+
+from app import scope as scope_mod
+from app.scope import AgentScope, check, configure, note, note_bot, promql_outside, usable, with_default
 
 DEMO = AgentScope(namespaces=["demo"], logs=["demo"], metrics=["demo"], limit="demo")
 NOLOGS = AgentScope(namespaces=["shop"], logs=[], metrics=[])
 EMPTY = AgentScope()
+
+
+@pytest.fixture(autouse=True)
+def site():
+    configure("demo", "demo", "demo")
+    yield
+    configure()
+
+
+def test_without_site_values():
+    """설치 값이 없으면 namespace 를 꼭 적어야 하고, 대상이 정해지지 않은 도구는 봇도 쓰지 못한다."""
+    configure()
+    assert "지정하세요" in check("k8s__get_pod_status", {}, DEMO)
+    assert check("k8s__get_pod_status", {"namespace": "demo"}, DEMO) is None
+    for tool in scope_mod.FIXED:
+        assert not usable(tool, DEMO, bot=True)
+        assert check(tool, {}, DEMO, bot=True) is not None
+
+
+def test_default_namespace_is_sent_to_the_server():
+    """검사한 네임스페이스와 서버가 읽는 네임스페이스가 다르면 범위 밖을 읽는다."""
+    assert with_default("loki__search_logs", {"minutes": 5}) == {"minutes": 5, "namespace": "demo"}
+    assert with_default("loki__search_logs", {"namespace": "shop"}) == {"namespace": "shop"}
+    assert with_default("prometheus__list_firing_alerts", {}) == {}
+    configure()
+    assert with_default("loki__search_logs", {}) == {}
+
+
+def test_bot_note_without_kubescope():
+    assert "KubeScope" in note_bot(DEMO) and "KubeScope" not in note_bot(DEMO, kubescope=False)
 
 
 def test_namespace_args():

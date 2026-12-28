@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -253,9 +253,16 @@ pub fn now_nanos() -> i64 {
     chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
 }
 
-/// 도구 인자의 기본값 (Python 판과 같다).
+static DEFAULT_NAMESPACE: OnceLock<String> = OnceLock::new();
+
+/// 도구가 namespace 없이 불렸을 때 쓸 값을 뜰 때 한 번 정한다.
+pub fn set_default_namespace(ns: String) {
+    let _ = DEFAULT_NAMESPACE.set(ns);
+}
+
+/// 도구 인자의 기본값. 정하지 않았으면 빈 값이고, 범위 검사가 볼 수 있는 곳을 적어 거절한다.
 pub fn default_namespace() -> String {
-    "demo".to_owned()
+    DEFAULT_NAMESPACE.get().cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
