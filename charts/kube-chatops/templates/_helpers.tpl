@@ -123,11 +123,12 @@ spec:
 {{- end }}
 {{- end }}
 
-{{/* DB 가 뜰 때까지 기다린다. 처음 설치할 때 파드가 여러 번 재시작하지 않게 */}}
+{{/* DB 가 뜰 때까지 기다린다. 처음 설치할 때 파드가 여러 번 재시작하지 않게.
+   -U 가 없으면 이미지에 없는 사용자 번호에서 pg_isready 가 시도도 하지 않고 끝난다 */}}
 {{- define "kc.waitDb" -}}
 - name: wait-db
   image: {{ .Values.postgresql.image }}
-  command: [sh, -c, 'until pg_isready -q -t 3 -h "$0" -p "$1"; do echo "DB 를 기다립니다: $0:$1"; sleep 2; done', {{ include "kc.pgHost" . | quote }}, {{ include "kc.pgPort" . | quote }}]
+  command: [sh, -c, 'until pg_isready -q -t 3 -U postgres -h "$0" -p "$1"; do echo "DB 를 기다립니다: $0:$1"; sleep 2; done', {{ include "kc.pgHost" . | quote }}, {{ include "kc.pgPort" . | quote }}]
   resources: { requests: { cpu: 5m, memory: 16Mi }, limits: { memory: 64Mi } }
   securityContext: {{ include "kc.containerSecurity" . | nindent 4 }}
 {{- end }}
