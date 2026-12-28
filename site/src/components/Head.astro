@@ -1,0 +1,13 @@
+---
+// 첫 페이지 구역의 머리: 제목과 회색 보충 한 줄.
+interface Props {
+  id: string;
+  title: string;
+}
+const { id, title } = Astro.props;
+---
+
+<header class="kc-head">
+  <h2 id={id}>{title}</h2>
+  {Astro.slots.has("default") && <p><slot /></p>}
+</header>

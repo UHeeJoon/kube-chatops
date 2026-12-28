@@ -1,0 +1,19 @@
+---
+// 읽는 길과 바꾸는 길. 글자가 작아지지 않도록 그림 대신 HTML 로 그린다.
+const paths = [
+  { name: "읽는 길", note: "알림이나 질문마다. 에이전트에는 쿠버네티스 권한이 없고, 조회 서버만 정한 네임스페이스를 읽습니다.",
+    nodes: ["Slack · Alertmanager", "n8n", "에이전트 (Claude)", "조회 서버", "클러스터 · Prometheus · Loki"] },
+  { name: "바꾸는 길", note: "operator 가 버튼을 누른 뒤에만. 모델이 쓴 글은 이 길에 들어오지 않습니다.",
+    nodes: ["승인 버튼", "n8n", "조치 계정", "API 서버의 승인 정책", "Deployment"], gate: true },
+];
+---
+
+<div class="kc-paths">
+  {paths.map((p) => (
+    <section class:list={{ gate: p.gate }}>
+      <h3>{p.name}</h3>
+      <ol>{p.nodes.map((n) => <li>{n}</li>)}</ol>
+      <p>{p.note}</p>
+    </section>
+  ))}
+</div>

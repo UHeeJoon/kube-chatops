@@ -1,0 +1,367 @@
+/* 초록은 승인과 누를 수 있는 것에만 쓴다. 나머지는 무채색. */
+:root {
+  --sl-color-accent-low: #0d2b1e;
+  --sl-color-accent: #16875a;
+  --sl-color-accent-high: #8fdcb7;
+  --kc-warn: #e08a1e;
+  --kc-info: #3f83d6;
+  --kc-line: var(--sl-color-gray-5);
+  --kc-panel: var(--sl-color-gray-7, var(--sl-color-gray-6));
+  /* 한국어는 낱말 중간에서 줄을 바꾸지 않는다 */
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+:root[data-theme="light"] {
+  --sl-color-accent-low: #d3eee1;
+  --sl-color-accent: #0f7a4f;
+  --sl-color-accent-high: #0a4a30;
+}
+
+/* ---- 첫 페이지 ---- */
+:root[data-has-hero] .hero {
+  padding-block: clamp(2.5rem, 7vw, 5rem) clamp(1.5rem, 4vw, 2.5rem);
+}
+.hero h1 {
+  font-size: clamp(1.75rem, 5.2vw, 3.25rem);
+  letter-spacing: -0.02em;
+}
+.hero .tagline {
+  max-width: 54ch;
+  text-wrap: pretty;
+}
+.kc-sec {
+  padding-block: clamp(3rem, 7vw, 5rem) 0;
+}
+.sl-markdown-content .kc-head h2 {
+  margin: 0;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+}
+.sl-markdown-content .kc-head p {
+  margin: 0.5rem 0 0;
+  color: var(--sl-color-gray-3);
+}
+.sl-markdown-content .kc-head {
+  margin-bottom: 1.5rem;
+}
+.sl-markdown-content .kc-note {
+  margin-top: 0.75rem;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+}
+
+/* 스레드 */
+.kc-thread [hidden] {
+  display: none !important;
+}
+.sl-markdown-content .kc-thread {
+  display: grid;
+  border: 1px solid var(--kc-line);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+.sl-markdown-content .kc-thread :is(p, article, section, h3, ol, ul, dl, aside, div, button, span, small) {
+  margin: 0;
+}
+.kc-slack {
+  position: relative;
+  padding: 0 1.25rem 1.25rem;
+  background: var(--sl-color-black);
+}
+.kc-chan {
+  display: flex;
+  justify-content: space-between;
+  margin-inline: -1.25rem !important;
+  padding: 0.7rem 1.25rem;
+  border-bottom: 1px solid var(--kc-line);
+  color: var(--sl-color-gray-3);
+}
+.kc-chan b,
+.kc-msg b {
+  color: var(--sl-color-white);
+}
+.kc-msg {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr);
+  gap: 0.75rem;
+  padding-top: 1.1rem;
+}
+.kc-msg > div {
+  display: grid;
+  gap: 0.35rem;
+}
+.kc-replies {
+  margin-left: 1.1rem !important;
+}
+.kc-ava {
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.5rem;
+  background: var(--sl-color-accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Cpath d='m9 16.5 5 5L23.500 11' stroke='%23fff' stroke-width='3.500' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 70% no-repeat;
+}
+.kc-who time,
+.kc-tail,
+.kc-chan span {
+  font-size: var(--sl-text-xs);
+  color: var(--sl-color-gray-3);
+}
+.kc-who time {
+  margin-left: 0.5rem;
+}
+.kc-dot {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  margin-right: 0.45rem;
+  border-radius: 50%;
+  background: var(--kc-info);
+}
+.kc-dot.warn {
+  background: var(--kc-warn);
+}
+.kc-dot.ok {
+  background: var(--sl-color-accent);
+}
+.kc-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  padding-block: 0.35rem;
+}
+.kc-fields dt {
+  font-size: var(--sl-text-xs);
+  color: var(--sl-color-gray-3);
+}
+.sl-markdown-content .kc-fields dd {
+  margin: 0;
+  padding: 0;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+.kc-fields small {
+  font-weight: 400;
+  color: var(--sl-color-gray-3);
+}
+.kc-act {
+  display: flex;
+  gap: 0.5rem;
+  padding-block: 0.35rem;
+}
+.kc-thread button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  font: inherit;
+  font-weight: 600;
+  color: #fff;
+  background: #0f7a4f;
+  cursor: pointer;
+}
+.kc-thread button:hover {
+  background: #0c6642;
+}
+.kc-thread button:focus-visible {
+  outline: 2px solid var(--sl-color-white);
+  outline-offset: 2px;
+}
+.kc-thread :is(button.ghost, button.kc-replay) {
+  border-color: var(--sl-color-gray-4);
+  color: var(--sl-color-white);
+  background: transparent;
+}
+.kc-done {
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+}
+.kc-confirm {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--sl-color-gray-4);
+  border-radius: 0.6rem;
+  background: var(--kc-panel);
+}
+.kc-confirm .kc-act {
+  justify-content: flex-end;
+}
+.kc-side {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+  padding: 1rem 1.25rem 1.25rem;
+  border-top: 1px solid var(--kc-line);
+  background: var(--kc-panel);
+}
+.sl-markdown-content .kc-side h3 {
+  margin-bottom: 0.6rem;
+  font-size: var(--sl-text-sm);
+}
+.kc-side h3 small {
+  margin-left: 0.4rem !important;
+  font-weight: 400;
+  color: var(--sl-color-gray-3);
+}
+.sl-markdown-content .kc-side :is(ol, ul) {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0;
+  list-style: none;
+}
+.sl-markdown-content .kc-side li {
+  margin: 0;
+  font-size: var(--sl-text-sm);
+  line-height: 1.45;
+  transition: opacity 0.3s;
+}
+.kc-calls code {
+  padding: 0;
+  background: none;
+  color: var(--sl-color-white);
+}
+.kc-calls span {
+  display: block;
+  color: var(--sl-color-gray-3);
+}
+.kc-gate li {
+  position: relative;
+  padding-left: 1.4rem;
+}
+.kc-gate li::before {
+  content: "";
+  position: absolute;
+  left: 0.1rem;
+  top: 0.3em;
+  width: 0.7em;
+  height: 0.7em;
+  border: 1.5px solid var(--sl-color-gray-3);
+  border-radius: 50%;
+}
+.kc-thread:is([data-step="4"], [data-step="5"]) .kc-gate li::before {
+  border-color: var(--sl-color-accent);
+  background: var(--sl-color-accent);
+  transition: background 0.2s calc(var(--i) * 0.4s), border-color 0.2s calc(var(--i) * 0.4s);
+}
+.kc-thread[data-step="1"] .kc-calls li {
+  opacity: 0;
+}
+.kc-thread[data-step="2"] .kc-calls li {
+  transition-delay: calc(var(--i) * 0.6s);
+}
+.kc-replay {
+  align-self: flex-start;
+  margin-top: auto !important;
+  font-size: var(--sl-text-sm) !important;
+}
+@media (min-width: 56rem) {
+  .sl-markdown-content .kc-thread {
+    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+    /* 단계가 바뀌어도 아래 글이 밀리지 않게 끝 단계의 높이를 잡아 둔다 */
+    min-height: 40rem;
+  }
+  .kc-side {
+    border-top: 0;
+    border-left: 1px solid var(--kc-line);
+  }
+}
+
+/* 숫자 */
+.sl-markdown-content .kc-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 1.5rem 2rem;
+  margin: 0;
+}
+.sl-markdown-content .kc-stats div {
+  margin: 0;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--kc-line);
+}
+.kc-stats dt {
+  font-size: var(--sl-text-2xl);
+  font-weight: 700;
+  color: var(--sl-color-white);
+}
+.sl-markdown-content .kc-stats dd {
+  margin: 0.25rem 0 0;
+  padding: 0;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+}
+
+/* 할 수 있는 일 */
+.sl-markdown-content .kc-feats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr));
+  gap: 1.75rem 2rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sl-markdown-content .kc-feats li {
+  margin: 0;
+}
+.sl-markdown-content .kc-feats a {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+  text-decoration-color: var(--sl-color-gray-4);
+  text-underline-offset: 0.3em;
+}
+.sl-markdown-content .kc-feats a:hover {
+  text-decoration-color: var(--sl-color-accent);
+}
+
+/* 읽는 길과 바꾸는 길 */
+.sl-markdown-content .kc-paths {
+  display: grid;
+  gap: 2rem;
+}
+.sl-markdown-content .kc-paths :is(section, p) {
+  margin: 0;
+}
+.sl-markdown-content .kc-paths h3 {
+  margin: 0;
+  font-size: var(--sl-text-lg);
+}
+.sl-markdown-content .kc-paths p {
+  color: var(--sl-color-gray-3);
+}
+.sl-markdown-content .kc-paths ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 0;
+  margin: 0.75rem 0;
+  padding: 0;
+  list-style: none;
+}
+.sl-markdown-content .kc-paths li {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--sl-color-gray-4);
+  border-radius: 0.5rem;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-white);
+}
+.sl-markdown-content .kc-paths li + li {
+  margin-left: 2.25rem;
+  position: relative;
+}
+.kc-paths li + li::before {
+  content: "→";
+  position: absolute;
+  left: -1.6rem;
+  color: var(--sl-color-gray-3);
+}
+.sl-markdown-content .kc-paths .gate li:first-child {
+  border-color: var(--sl-color-accent);
+  background: var(--sl-color-accent-low);
+}
+@media (prefers-reduced-motion: reduce) {
+  .kc-thread * {
+    transition: none !important;
+  }
+}

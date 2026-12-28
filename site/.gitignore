@@ -1,0 +1,6 @@
+node_modules
+dist
+.astro
+# 저장소의 원본에서 만드는 문서 (scripts/sync-docs.mjs)
+src/content/docs/operate/configuration.md
+src/content/docs/operate/security.md

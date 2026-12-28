@@ -1,10 +1,10 @@
 # kube-chatops
 
-[![최신 릴리스](https://img.shields.io/github/v/release/UHeeJoon/kube-chatops?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4)](https://github.com/UHeeJoon/kube-chatops/releases) [![위키](https://img.shields.io/badge/%EC%9C%84%ED%82%A4-%EB%AC%B8%EC%84%9C-blue)](https://github.com/UHeeJoon/kube-chatops/wiki)
+[![최신 릴리스](https://img.shields.io/github/v/release/UHeeJoon/kube-chatops?label=%EB%A6%B4%EB%A6%AC%EC%8A%A4)](https://github.com/UHeeJoon/kube-chatops/releases) [![소개 사이트](https://img.shields.io/badge/%EC%86%8C%EA%B0%9C-%EC%82%AC%EC%9D%B4%ED%8A%B8-16875a)](https://uheejoon.github.io/kube-chatops/) [![위키](https://img.shields.io/badge/%EC%9C%84%ED%82%A4-%EB%AC%B8%EC%84%9C-blue)](https://github.com/UHeeJoon/kube-chatops/wiki)
 
 [English](README.en.md)
 
-Slack 에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 입니다. 조회용 MCP 서버만 따로 쓸 수도 있습니다.
+Slack 에서 쿠버네티스 장애와 공격을 조사하고, 사람이 승인하면 조치까지 하는 ChatOps 입니다. 조회용 MCP 서버만 따로 쓸 수도 있습니다. [소개 사이트](https://uheejoon.github.io/kube-chatops/)에서 승인 흐름을 눌러 볼 수 있습니다.
 
 AI 는 조사와 제안만 합니다.
 
@@ -151,6 +151,7 @@ flowchart LR
 | `n8n/build_workflows.py` | n8n 워크플로 생성기. `n8n/workflows/*.json` 은 이 파일이 만든 결과다 (손으로 고치지 않는다) | Python |
 | `n8n/test_workflows.js` | 워크플로의 Code 노드를 꺼내 가짜 입력으로 돌리는 시험 | JavaScript |
 | `charts/kube-chatops` | Helm 차트. 런북 8개(쿠버네티스 기본 알림용)와 설치 시험 포함 | YAML |
+| `site` | 소개 사이트 (Astro Starlight). main 에 병합되면 GitHub Pages 에 올라감 | MDX |
 | `n8n/render.py` | 워크플로의 자리표시자(주소, 역할)를 설치 값으로 채움. 차트를 쓰지 않을 때 | Python |
 | `scenarios` | 장애 시나리오와 주입 시각 기록 자리 (아직 비어 있음) | |
 
