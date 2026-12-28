@@ -1,0 +1,88 @@
+{{- if and .Values.chatops.enabled .Values.postgresql.enabled }}
+{{- $n := include "kc.name" (list . "postgres") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-init
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "postgres") | nindent 4 }}
+data:
+  # 데이터 폴더가 비어 있을 때 한 번만 돈다. 서비스마다 DB 와 계정을 나눈다
+  init.sh: |
+    set -eu
+    make_db() {
+      psql -v ON_ERROR_STOP=1 -U postgres -v name="$1" -v pw="$2" <<'SQL'
+    create role :"name" login password :'pw';
+    create database :"name" owner :"name";
+    revoke connect on database :"name" from public;
+    SQL
+    }
+    make_db n8n "$N8N_DB_PASSWORD"
+    make_db agent "$AGENT_DB_PASSWORD"
+    make_db rag "$RAG_DB_PASSWORD"
+    psql -v ON_ERROR_STOP=1 -U postgres -d rag -c 'create extension if not exists vector'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "postgres") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: {{ include "kc.selector" (list . "postgres") | nindent 4 }}
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "postgres") | nindent 4 }}
+spec:
+  serviceName: {{ $n }}
+  replicas: 1
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "postgres") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "postgres") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{ include "kc.podSecurity" 999 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: postgres
+          image: {{ .Values.postgresql.image }}
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          env:
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            {{- range $k := list "POSTGRES_PASSWORD" "N8N_DB_PASSWORD" "AGENT_DB_PASSWORD" "RAG_DB_PASSWORD" }}
+            {{- include "kc.secretEnv" (list $ $k $k) | nindent 12 }}
+            {{- end }}
+          resources: {{ toYaml .Values.postgresql.resources | nindent 12 }}
+          # 처음 초기화하는 동안의 임시 서버는 TCP 를 열지 않는다. 127.0.0.1 로 봐야 초기화가 끝난 것을 안다
+          startupProbe: { exec: { command: [pg_isready, -h, 127.0.0.1, -U, postgres] }, periodSeconds: 3, failureThreshold: 60 }
+          readinessProbe: { exec: { command: [pg_isready, -h, 127.0.0.1, -U, postgres] }, periodSeconds: 10 }
+          livenessProbe: { exec: { command: [pg_isready, -h, 127.0.0.1, -U, postgres] }, periodSeconds: 20, failureThreshold: 6 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tmp, mountPath: /tmp }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+      volumes:
+        - { name: run, emptyDir: {} }
+        - { name: tmp, emptyDir: {} }
+        - { name: init, configMap: { name: {{ $n }}-init } }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.postgresql.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: { requests: { storage: {{ .Values.postgresql.storage }} } }
+{{- end }}

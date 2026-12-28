@@ -1,0 +1,87 @@
+{{- $n := include "kc.name" (list . "observe") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "observe") | nindent 4 }}
+{{- range splitList "," (include "kc.namespaces" .) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $n }}-{{ $.Release.Namespace }}
+  namespace: {{ . }}
+  labels: {{ include "kc.labels" (list $ "observe") | nindent 4 }}
+rules:
+  - { apiGroups: [""], resources: [pods, events], verbs: [get, list] }
+  - { apiGroups: [apps], resources: [deployments, replicasets], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $n }}-{{ $.Release.Namespace }}
+  namespace: {{ . }}
+  labels: {{ include "kc.labels" (list $ "observe") | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $n }}-{{ $.Release.Namespace }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ $n }}, namespace: {{ $.Release.Namespace }} }
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "observe") | nindent 4 }}
+spec:
+  replicas: {{ .Values.observe.replicas }}
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "observe") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "observe") | nindent 8 }}
+      annotations: {{ include "kc.secretChecksum" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $n }}
+      securityContext: {{ include "kc.podSecurity" 65532 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "mcp-observe") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            {{- include "kc.secretEnv" (list . "MCP_TOKEN" "MCP_TOKEN") | nindent 12 }}
+            - { name: SERVICE_NAME, value: {{ $n }} }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - { name: ALLOWED_NAMESPACES, value: {{ include "kc.namespaces" . | quote }} }
+            - { name: DEFAULT_NAMESPACE, value: {{ include "kc.defaultNamespace" . }} }
+            - { name: ALLOWED_METRIC_PREFIXES, value: {{ join "," .Values.observe.allowedMetricPrefixes | quote }} }
+            {{- with .Values.observe.alertNamespaces }}
+            - { name: ALERT_NAMESPACES, value: {{ join "," . | quote }} }
+            {{- end }}
+            {{- with include "kc.prometheusUrl" . }}
+            - { name: PROMETHEUS_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- with include "kc.lokiUrl" . }}
+            - { name: LOKI_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.observe.logSelectors.tetragon }}
+            - { name: TETRAGON_LOKI_SELECTOR, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.observe.logSelectors.waf }}
+            - { name: WAF_LOKI_SELECTOR, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.observe.logSelectors.runtimeJudge }}
+            - { name: JUDGE_LOKI_SELECTOR, value: {{ . | quote }} }
+            {{- end }}
+          resources: {{ toYaml .Values.observe.resources | nindent 12 }}
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+---
+{{ include "kc.service" (list . "observe") }}

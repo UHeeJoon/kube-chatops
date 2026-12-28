@@ -1,0 +1,10 @@
+{{- with .Values.observe.defaultNamespace }}{{ if not (has . (splitList "," (include "kc.namespaces" $))) }}{{ fail "observe.defaultNamespace 는 observe.namespaces 안에 있어야 합니다" }}{{ end }}{{ end }}
+{{- range .Values.agent.namespaces }}{{ if not (has . (splitList "," (include "kc.namespaces" $))) }}{{ fail (printf "agent.namespaces 의 %s 가 observe.namespaces 에 없습니다" .) }}{{ end }}{{ end }}
+{{- if .Values.chatops.enabled }}
+{{- if not (or .Values.slack.operators .Values.slack.viewers) }}{{ fail "chatops 를 켜려면 slack.operators 나 slack.viewers 에 Slack 사용자 ID 를 적으세요. 비어 있으면 아무도 봇을 쓸 수 없습니다" }}{{ end }}
+{{- if not .Values.slack.alertChannel }}{{ fail "chatops 를 켜려면 slack.alertChannel 에 알림을 올릴 채널 ID 를 적으세요" }}{{ end }}
+{{- if not .Values.secrets.existingSecret }}
+{{- range $k := list "anthropicApiKey" "slackAppToken" "slackBotToken" }}{{ if not (index $.Values.secrets $k) }}{{ fail (printf "secrets.%s 를 주거나 secrets.existingSecret 을 쓰세요" $k) }}{{ end }}{{ end }}
+{{- end }}
+{{- else if .Values.actions.namespaces }}{{ fail "actions.namespaces 는 chatops.enabled 와 함께 씁니다" }}
+{{- end }}

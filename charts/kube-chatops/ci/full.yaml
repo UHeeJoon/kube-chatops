@@ -1,0 +1,21 @@
+# CI 가 kind 에 설치해 보는 값. 토큰은 모양만 맞춘 가짜다
+observe:
+  namespaces: [shop, payments]
+  prometheusUrl: http://prometheus.monitoring.svc:9090
+  lokiUrl: http://loki.monitoring.svc:3100
+  logSelectors:
+    tetragon: '{namespace="kube-system", container="export-stdout"}'
+chatops: { enabled: true }
+slack:
+  alertChannel: C0EXAMPLE
+  operators: [U0EXAMPLE1]
+  viewers: [U0EXAMPLE2]
+agent:
+  siteNotes: |
+    - 서비스: `orders` (주문 API). 네임스페이스 shop.
+actions:
+  namespaces: [shop]
+secrets:
+  anthropicApiKey: fake-anthropic
+  slackAppToken: fake-app
+  slackBotToken: fake-bot

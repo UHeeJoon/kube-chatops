@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "ns": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" },
+    "nsList": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/ns" } },
+    "url": { "type": "string", "pattern": "^(https?://[A-Za-z0-9._~:/?#@%&=+-]+)?$" },
+    "slackUsers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[UW][A-Z0-9]{5,}$" } }
+  },
+  "properties": {
+    "global": { "type": "object" },
+    "image": { "type": "object", "additionalProperties": false, "properties": { "registry": { "type": "string" }, "tag": { "type": "string" }, "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] } } },
+    "imagePullSecrets": { "type": "array" },
+    "observe": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "namespaces": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/ns" } },
+        "defaultNamespace": { "type": "string" },
+        "autodetect": { "type": "boolean" },
+        "prometheusUrl": { "$ref": "#/definitions/url" },
+        "lokiUrl": { "$ref": "#/definitions/url" },
+        "allowedMetricPrefixes": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$" } },
+        "alertNamespaces": { "$ref": "#/definitions/nsList" },
+        "logSelectors": { "type": "object", "additionalProperties": false, "properties": { "tetragon": { "type": "string" }, "waf": { "type": "string" }, "runtimeJudge": { "type": "string" } } },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "resources": { "type": "object" }
+      }
+    },
+    "demo": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "namespace": { "$ref": "#/definitions/ns" }, "requestsPerSecond": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 } } },
+    "alerts": { "type": "object", "additionalProperties": false, "properties": { "namespaces": { "$ref": "#/definitions/nsList" } } },
+    "chatops": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } },
+    "slack": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "alertChannel": { "type": "string", "pattern": "^([CG][A-Z0-9]+)?$" }, "operators": { "$ref": "#/definitions/slackUsers" }, "viewers": { "$ref": "#/definitions/slackUsers" } }
+    },
+    "agent": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "namespaces": { "$ref": "#/definitions/nsList" },
+        "model": { "type": "string" }, "routeModel": { "type": "string" },
+        "dailyBudgetUsd": { "type": "number", "exclusiveMinimum": 0 }, "maxRequestUsd": { "type": "number", "exclusiveMinimum": 0 },
+        "budgetTimezone": { "type": "string" }, "siteNotes": { "type": "string", "maxLength": 8000 }, "resources": { "type": "object" }
+      }
+    },
+    "gateway": { "type": "object", "additionalProperties": false, "properties": { "grafanaUrl": { "$ref": "#/definitions/url" }, "resources": { "type": "object" } } },
+    "runbook": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "extra": { "type": "object", "additionalProperties": { "type": "string" }, "propertyNames": { "pattern": "^[A-Za-z0-9._-]+\\.md$" } }, "resources": { "type": "object" } } },
+    "n8n": { "type": "object", "additionalProperties": false, "properties": { "image": { "type": "string" }, "timezone": { "type": "string" }, "secureCookie": { "type": "boolean" }, "resources": { "type": "object" } } },
+    "actions": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "namespaces": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/ns" } }, "admissionPolicy": { "type": "boolean" }, "quarantinePolicy": { "enum": ["networkpolicy", "cilium"] } }
+    },
+    "github": { "type": "object", "additionalProperties": false, "properties": { "connections": { "type": "object" } } },
+    "kubescope": { "type": "object", "additionalProperties": false, "properties": { "url": { "$ref": "#/definitions/url" }, "mcpUrl": { "$ref": "#/definitions/url" } } },
+    "postgresql": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" }, "image": { "type": "string" }, "storage": { "type": "string" }, "storageClass": { "type": "string" }, "resources": { "type": "object" }, "externalHost": { "type": "string" }, "externalPort": { "type": "integer" } }
+    },
+    "secrets": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "existingSecret": { "type": "string" }, "anthropicApiKey": { "type": "string" }, "slackAppToken": { "type": "string" }, "slackBotToken": { "type": "string" }, "githubAppId": { "type": ["string", "integer"] }, "githubAppPrivateKey": { "type": "string" }, "kubescopeMcpToken": { "type": "string" } }
+    },
+    "networkPolicy": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "monitoringNamespace": { "$ref": "#/definitions/ns" }, "mcpClients": { "type": "array" } } },
+    "serviceMonitor": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "labels": { "type": "object" } } },
+    "nodeSelector": { "type": "object" }, "tolerations": { "type": "array" }, "affinity": { "type": "object" }
+  }
+}

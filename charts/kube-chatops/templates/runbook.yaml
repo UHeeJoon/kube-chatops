@@ -1,0 +1,62 @@
+{{- if and .Values.chatops.enabled .Values.runbook.enabled }}
+{{- $n := include "kc.name" (list . "runbook") }}
+{{- $files := dict }}
+{{- range $p, $_ := .Files.Glob "files/runbooks/*.md" }}{{ $_ := set $files (base $p) ($.Files.Get $p) }}{{ end }}
+{{- range $k, $v := .Values.runbook.extra }}{{ $_ := set $files $k $v }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $n }}-files
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "runbook") | nindent 4 }}
+data: {{ toYaml $files | nindent 2 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $n }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "kc.labels" (list . "runbook") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{ include "kc.selector" (list . "runbook") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "kc.labels" (list . "runbook") | nindent 8 }}
+      annotations:
+        checksum/files: {{ toJson $files | sha256sum }}
+        {{- include "kc.secretChecksum" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{ include "kc.podSecurity" 65532 | nindent 8 }}
+      {{- include "kc.scheduling" . | nindent 6 }}
+      initContainers: {{- include "kc.waitDb" . | nindent 8 }}
+      containers:
+        - name: app
+          image: {{ include "kc.image" (list . "mcp-runbook") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          env:
+            {{- include "kc.secretEnv" (list . "API_TOKEN" "RUNBOOK_TOKEN") | nindent 12 }}
+            {{- include "kc.secretEnv" (list . "PGPASSWORD" "RAG_DB_PASSWORD") | nindent 12 }}
+            - { name: PGHOST, value: {{ include "kc.pgHost" . }} }
+            - { name: PGPORT, value: {{ include "kc.pgPort" . | quote }} }
+            - { name: PGUSER, value: rag }
+            - { name: PGDATABASE, value: rag }
+            - { name: EMBED_THREADS, value: "2" }
+            - { name: ALLOWED_HOSTS, value: "{{ $n }},{{ $n }}:8080,localhost,localhost:8080,127.0.0.1:8080" }
+          resources: {{ toYaml .Values.runbook.resources | nindent 12 }}
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 3, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20 }
+          securityContext: {{ include "kc.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: runbooks, mountPath: /runbooks, readOnly: true }
+      volumes:
+        - { name: runbooks, configMap: { name: {{ $n }}-files } }
+---
+{{ include "kc.service" (list . "runbook") }}
+{{- end }}

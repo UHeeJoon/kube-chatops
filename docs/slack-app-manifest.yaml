@@ -1,0 +1,20 @@
+# https://api.slack.com/apps → Create New App → From a manifest 에 붙여 넣는다.
+# 만든 뒤: Basic Information 에서 앱 토큰(connections:write, xapp-)을 만들고, Install App 에서 봇 토큰(xoxb-)을 받는다.
+display_information:
+  name: kube-chatops
+features:
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: kube-chatops
+    always_online: true
+oauth_config:
+  scopes:
+    bot: [app_mentions:read, chat:write, reactions:write, channels:history, groups:history, im:history]
+settings:
+  event_subscriptions:
+    bot_events: [app_mention, message.im]
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true

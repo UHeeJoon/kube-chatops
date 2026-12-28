@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ := . }}
+{{- $mon := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .Values.networkPolicy.monitoringNamespace)) }}
+{{- /* 부품: 부르는 부품들 */}}
+{{- $callers := dict "observe" (list) }}
+{{- if .Values.chatops.enabled }}
+{{- $callers = dict "observe" (list "agent") "agent" (list "n8n") "gateway" (list "n8n" "agent") "n8n" (list "gateway" "agent") }}
+{{- if .Values.runbook.enabled }}{{ $_ := set $callers "runbook" (list "agent") }}{{ end }}
+{{- if .Values.postgresql.enabled }}{{ $_ := set $callers "postgres" (list "n8n" "agent" "runbook") }}{{ end }}
+{{- end }}
+{{- $ports := dict "n8n" "http" "postgres" "postgres" }}
+{{- range $c, $from := $callers }}
+{{- $peers := list }}
+{{- range $from }}{{ $peers = append $peers (include "kc.from" (list $ .) | fromJson) }}{{ end }}
+{{- if eq $c "observe" }}{{ $peers = concat $peers $.Values.networkPolicy.mcpClients }}{{ end }}
+{{- if has $c (list "n8n" "gateway") }}{{ $peers = append $peers $mon }}{{ end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kc.name" (list $ $c) }}
+  namespace: {{ $.Release.Namespace }}
+  labels: {{ include "kc.labels" (list $ $c) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{ include "kc.selector" (list $ $c) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if $peers }}
+    - from: {{ toYaml $peers | nindent 8 }}
+      ports: [{ port: {{ index $ports $c | default "http" }} }]
+    {{- end }}
+    {{- if not (hasKey $ports $c) }}
+    - from: {{ toYaml (list $mon) | nindent 8 }}
+      ports: [{ port: metrics }]
+    {{- end }}
+{{- end }}
+{{- end }}

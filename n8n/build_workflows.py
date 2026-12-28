@@ -334,7 +334,9 @@ W = WF["investigate"]
 ALERT_PREP = FMT + r"""
 // Alertmanager webhook (그룹 하나 = 요청 하나). firing 알림만 조사한다.
 const g = $json.body ?? {};
-const firing = (g.alerts ?? []).filter(a => a.status === 'firing');
+// 받을 네임스페이스를 정한 설치에서는 그 밖의 알림을 버린다. namespace 라벨이 없는 알림(노드 등)은 받는다
+const ALERT_NS = '__KC_ALERT_NAMESPACES__'.split(',').filter(Boolean);
+const firing = (g.alerts ?? []).filter(a => a.status === 'firing' && (!ALERT_NS.length || !a.labels?.namespace || ALERT_NS.includes(a.labels.namespace)));
 if (!firing.length) return [];
 const a = firing[0];
 // 알림의 라벨·주석에는 공격자가 만든 글이 들어올 수 있다 (요청 경로, 파드 이름). Slack 이 해석하는 표기(<!channel>, <@U..>, <주소|글자>)를 뺀다
