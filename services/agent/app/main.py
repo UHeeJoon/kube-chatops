@@ -127,7 +127,7 @@ async def lifespan(app: FastAPI):
     # 워커보다 먼저 정해 둔다: 워커는 시작하자마자 미뤄 둔 수정 작업을 꺼낸다
     app.state.fix_tools, app.state.fix_blocked, app.state.fix_pending = None, "바깥 수단을 아직 확인하지 못했습니다", True
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
-    fixes.start(_deliver_fix_event)
+    fixes.start(_deliver_fix_event, paused=lambda: settings.fix_enabled and app.state.fix_pending)
     # 바깥 수단(Argo CD·gateway 토큰, dry-run 계정)은 꺼져 있어도 확인해 로그로 남긴다 (켜기 전에 연결을 확인할 수 있게)
     first = asyncio.Event()
     fix_setup = asyncio.create_task(_fix_setup_loop(app.state, first))

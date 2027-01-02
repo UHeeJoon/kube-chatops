@@ -177,3 +177,36 @@ async def test_revise_keeps_the_draft_and_comes_back_when_it_takes_too_long(f, p
     row = await f.get(a["id"])
     assert row["branch"] == f"fix/{a['id']}" and row["patch"] == "+old" and row["work"] == {"commit": "c0", "app": "x", "revisions": 1}
     assert "앞 초안" in row["error"] and row["notified_state"] is None  # 알린 적 있는 준비됨이어도 다시 알린다
+
+
+@with_fixes
+async def test_time_nobody_watched_does_not_count(f, pool):
+    a = await f.create(incident_id=21, kind="config", handoff=H, place=PLACE, user="U1")
+    age = "select extract(epoch from now() - state_at)::int / 60 as m from fix_runs"
+    await sql(pool, "update fix_runs set state_at = now() - interval '130 minutes', updated_at = now() - interval '120 minutes'")
+    assert await f.skip_unwatched() == 1 and (await sql(pool, age))[0]["m"] == 10  # 처음 뜬 때: 마지막 변경 뒤로는 세지 않는다
+    assert await f.overdue() == []
+    await sql(pool, "update fix_watch set at = now() - interval '3 days'")
+    await sql(pool, "update fix_runs set state_at = now() - interval '3 days 20 minutes'")
+    assert await f.skip_unwatched() == 1 and (await sql(pool, age))[0]["m"] == 20
+    assert await f.skip_unwatched() == 0 and (await sql(pool, age))[0]["m"] == 20  # 지켜보는 동안은 그대로 센다
+    await sql(pool, "update fix_runs set state_at = now() - interval '61 minutes'")
+    assert await f.skip_unwatched() == 0 and [m["id"] for m in await f.overdue()] == [a["id"]]
+
+
+@with_fixes
+async def test_limits_wait_while_tools_are_unknown(f, pool):
+    a = await f.create(incident_id=22, kind="config", handoff=H, place=PLACE, user="U1")
+    await sql(pool, "update fix_runs set state_at = now() - interval '5 hours', updated_at = now()")
+    hold = [True]
+
+    async def deliver(_):
+        return True
+
+    f.start(deliver, every=0.01, paused=lambda: hold[0])
+    await asyncio.sleep(0.1)
+    assert (await f.get(a["id"]))["state"] == "queued"
+    hold[0] = False
+    await asyncio.sleep(0.2)
+    await f.stop()
+    assert (await f.get(a["id"]))["state"] == "expired"

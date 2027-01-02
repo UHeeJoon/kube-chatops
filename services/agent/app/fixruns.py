@@ -80,7 +80,10 @@ SCHEMA = (
     "create index if not exists fix_runs_unnotified on fix_runs (id) where notified_state is distinct from state",
     # 수정안 만들기의 진행 정보 (앱·소스, 기준·수정 커밋, 이유, 바뀌는 칸, 영향, 비용)
     "alter table fix_runs add column if not exists work jsonb not null default '{}'",
+    # 진행기가 마지막으로 제한 시간을 본 때 (한 줄). 아무도 보지 못한 사이는 제한 시간에 넣지 않는다 (skip_unwatched)
+    "create table if not exists fix_watch (one boolean primary key default true check (one), at timestamptz not null default now())",
 )
+UNWATCHED_SECONDS = 120  # 이보다 오래 비었으면 멈춰 있던 것으로 본다 (점검은 15초마다, 배포 교체는 이보다 짧다)
 
 COLUMNS = ("id, incident_id, kind, state, state_at, handoff, place, created_by, connection, repo, path, base_sha, branch, attempts, "
            "patch, content_hash, ci_run_id, pr_number, error, history, notified_state, created_at, work")
@@ -272,6 +275,19 @@ class FixRuns:
         MOVES.labels("queued").inc()
         return 201, row
 
+    async def skip_unwatched(self) -> int:
+        """에이전트가 내려가 있었거나 바깥 수단에 닿지 못해 보지 못한 시간만큼 머문 시간을 늦춘다. 늦춘 수정안 수.
+        그대로 세면 클러스터를 껐다 켰을 때 반영을 기다리던 수정안이 모두 시간 초과로 끝난다."""
+        async with self.pool.connection() as conn, conn.transaction():
+            # 처음이면 마지막으로 바뀐 때부터 보지 못한 것으로 친다
+            await conn.execute(f"insert into fix_watch (at) select coalesce(max(updated_at), now()) from fix_runs where state not in {_TERMINAL_SQL} on conflict do nothing")
+            row = await (await conn.execute("select extract(epoch from now() - at)::float as gap from fix_watch for update")).fetchone()
+            await conn.execute("update fix_watch set at = now()")
+            if row["gap"] <= UNWATCHED_SECONDS:
+                return 0
+            cur = await conn.execute(f"update fix_runs set state_at = least(now(), state_at + make_interval(secs => %s)) where state not in {_TERMINAL_SQL}", (row["gap"],))
+            return cur.rowcount
+
     async def overdue(self) -> list[dict[str, Any]]:
         """제한 시간을 넘긴 진행 중 수정안을 다음 상태(만료·실패)로 옮기고 옮긴 것을 돌려준다."""
         async with self.pool.connection() as conn:
@@ -335,11 +351,14 @@ class FixRuns:
             cur = await conn.execute(f"delete from fix_runs where state in {_TERMINAL_SQL} and updated_at < now() - make_interval(days => %s)", (RETENTION_DAYS,))
             return cur.rowcount
 
-    async def _loop(self, deliver: Deliver, every: float) -> None:
+    async def _loop(self, deliver: Deliver, every: float, paused: Callable[[], bool]) -> None:
         tick = 0
         while True:
             try:
-                await self.overdue()
+                if not paused():
+                    if n := await self.skip_unwatched():
+                        log.info("보지 못한 시간을 제한 시간에서 뺌: 수정안 %d개", n)
+                    await self.overdue()
                 await self.notify(deliver)
                 if tick % 240 == 0:
                     await self.purge()
@@ -348,8 +367,9 @@ class FixRuns:
             tick += 1
             await asyncio.sleep(every)
 
-    def start(self, deliver: Deliver, every: float = 15) -> None:
-        self._task = asyncio.create_task(self._loop(deliver, every))
+    def start(self, deliver: Deliver, every: float = 15, paused: Callable[[], bool] = lambda: False) -> None:
+        """paused: 바깥 수단을 아직 확인하지 못해 수정 작업을 미루는 중인가. 그동안은 제한 시간을 보지 않는다."""
+        self._task = asyncio.create_task(self._loop(deliver, every, paused))
 
     async def stop(self) -> None:
         if self._task:
