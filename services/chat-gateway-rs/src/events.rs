@@ -67,10 +67,14 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
         }
         return;
     }
-    // 묻는 사람의 KubeScope 권한 (계정을 연결한 사람만). 없으면 n8n·agent 가 봇 권한으로 조회한다.
-    let delegation = app.chat_delegation(team, user, &text).await.unwrap_or(Value::Null);
-    // 스레드 안에서 부르면 앞 글을 함께 넘긴다 (에이전트가 기억하지 못하는 알림·결과 카드·사람의 글).
-    let history = if thread_ts != ts { thread_history(app, channel, thread_ts, ts).await } else { None };
+    // 셋은 서로 기다릴 것이 없어 함께 한다.
+    // - 받았다는 표시. 권한(reactions:write)이 없어도 흐름은 계속
+    // - 묻는 사람의 KubeScope 권한 (계정을 연결한 사람만). 없으면 n8n·agent 가 봇 권한으로 조회한다
+    // - 스레드 안에서 부르면 앞 글 (에이전트가 기억하지 못하는 알림·결과 카드·사람의 글)
+    let (_, delegation, history) =
+        tokio::join!(app.slack.reactions_add(channel, ts, "eyes"), app.chat_delegation(team, user, &text), async {
+            if thread_ts != ts { thread_history(app, channel, thread_ts, ts).await } else { None }
+        });
     let payload = json!({
         "platform": "slack",
         "type": "message",
@@ -80,11 +84,9 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
         "thread_id": thread_ts,
         "message_ts": ts,
         "text": text,
-        "delegation": delegation,
+        "delegation": delegation.unwrap_or(Value::Null),
         "thread_history": history,
     });
-    // 받았다는 표시. 권한(reactions:write)이 없어도 흐름은 계속
-    let _ = app.slack.reactions_add(channel, ts, "eyes").await;
     if !forward(app, &payload).await
         && let Err(e) = app.slack.post_message(json!({"channel": channel, "thread_ts": thread_ts, "text": BUSY})).await
     {
