@@ -321,11 +321,12 @@ class Incidents:
         async with self.pool.connection() as conn:
             await conn.execute("delete from incident_inflight where id = %s", (claim_id,))
 
-    async def list(self, limit: int) -> list[dict[str, Any]]:
+    async def list(self, limit: int, namespaces: list[str] | None = None) -> list[dict[str, Any]]:
+        """최근 사건. namespaces 를 주면 그 안의 것만 (빈 목록이면 없음)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "select id, opened_at, last_at, namespace, source, severity, title, alert_names, report_count, cost_usd "
-                "from incidents order by last_at desc limit %s", (limit,))
+                "from incidents where %s::text[] is null or namespace = any(%s::text[]) order by last_at desc limit %s", (namespaces, namespaces, limit))
             return [_plain(r) for r in await cur.fetchall()]
 
     async def get(self, incident_id: int) -> dict[str, Any] | None:

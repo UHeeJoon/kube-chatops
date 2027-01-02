@@ -260,7 +260,8 @@ return [{ json: { flow: 'wf-01-intake', result: $('답장 정리').item.json.res
   role: $('답장 정리').item.json.role, channel_id: $('답장 정리').item.json.channel_id, thread_id: $('답장 정리').item.json.thread_id,
   intent: $('답장 정리').item.json.intent ?? null, slack_status: $json.statusCode, execution_id: $execution.id } }];
 """
-INCIDENT_URL = """={{ (() => { const m = String($json.text ?? '').match(/\\d+/); return 'AGENT_BASE/incidents' + (m ? '/' + m[0] : '?limit=10'); })() }}"""
+# 묻는 사람의 권한을 알면(KubeScope 질문, 계정을 이은 Slack) 그 네임스페이스의 사건만. KubeScope 인데 범위가 없으면 아무것도 보이지 않는다
+INCIDENT_URL = """={{ (() => { const m = String($json.text ?? '').match(/\\d+/); const scope = $json.delegation?.scope; const ns = scope || $json.platform === 'kubescope' ? 'namespaces=' + encodeURIComponent((Array.isArray(scope?.namespaces) ? scope.namespaces : []).join(',')) : ''; return 'AGENT_BASE/incidents' + (m ? '/' + m[0] + (ns && '?' + ns) : '?limit=10' + (ns && '&' + ns)); })() }}"""
 INCIDENT_REPLY = """
 // 사건 목록 또는 사건 하나(마크다운)를 Slack 글로
 const ev = $('준비').item.json;
