@@ -119,6 +119,7 @@ async def enable_handoff() -> str | None:
 class State(TypedDict, total=False):
     messages: Annotated[list[dict[str, Any]], operator.add]
     question: str
+    scope_note: str | None  # 이번 요청에서 볼 수 있는 범위. 질문과 섞지 않는다 (분류기와 스레드 글 대조가 질문만 읽는다)
     mode: str  # investigate | answer
     answer: str | None
     alert: dict[str, Any] | None
@@ -133,7 +134,7 @@ class State(TypedDict, total=False):
     # 이 스레드가 읽은 글 가운데 지시처럼 보이는 문장이 있던 곳 (알림, 도구 이름). 요청이 바뀌어도 지우지 않는다:
     # 그 글은 대화에 남아 다음 턴의 모델도 읽으므로, 후속 조사의 조치 제안에도 승인 버튼을 붙이면 안 된다.
     tainted: Annotated[list[str], operator.add]
-    model: str  # 이 스레드가 쓰는 모델과 effort. 첫 턴에 정하고 바꾸지 않는다 (thinking 블록, 대화 캐시)
+    model: str  # 이 스레드가 쓰는 모델과 effort. 첫 턴에 정하고, 더 무거운 일이 올 때만 올린다 (models.sticky)
     effort: str
 
 
@@ -168,8 +169,19 @@ async def _llm(ctx: Ctx, endpoint: str, *, model: str, effort: str, system: Any,
         return resp
 
 
+CUT = "답이 길이 한도에서 끊겼습니다. 범위를 좁혀 다시 물어 주세요."
+
+
 def _content(resp) -> list[dict[str, Any]]:
-    return [b.to_dict() for b in resp.content]
+    """응답을 대화에 넣을 모양으로. 길이 한도에서 끊긴 응답의 마지막 도구 호출은 인자가 덜 쓰인 것이라 버린다 (반쪽 보고서가 나가지 않게)."""
+    blocks = [b.to_dict() for b in resp.content]
+    if resp.stop_reason == "max_tokens":
+        log.warning("응답이 길이 한도에서 끊김")
+        if blocks and blocks[-1].get("type") == "tool_use":
+            blocks.pop()
+        if not any(b.get("type") in ("text", "tool_use") for b in blocks):
+            blocks.append({"type": "text", "text": CUT})
+    return blocks
 
 
 def _text(resp) -> str:
@@ -209,6 +221,8 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
     now = datetime.now(ZoneInfo(settings.budget_timezone)).strftime("%Y-%m-%d %H:%M %Z")
     kind = "질문 (짧게 답하기)" if _is_answer(state) else "조사 (원인을 찾아 submit_report 로 보고)"
     parts = [f"요청 종류: {kind}", f"현재 시각: {now}", f"질문: {state['question']}"]
+    if state.get("scope_note"):
+        parts.insert(2, str(state["scope_note"]))
     if _is_answer(state):  # "오늘 비용 얼마 썼어" 에 답할 수단이 없어 제공자 콘솔을 보라고 답했다 (11-28)
         try:
             parts.insert(2, f"오늘 LLM 비용: ${await runtime.context.ledger.spent_today():.2f} (하루 한도 ${settings.daily_budget_usd:.2f})")

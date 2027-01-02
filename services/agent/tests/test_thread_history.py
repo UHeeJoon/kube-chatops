@@ -70,3 +70,9 @@ def test_classifier_sees_saved_dialog_and_slack_posts():
     got = thread_block("앞의 요청: 왜 느려?\n앞의 응답 (조사 보고): DB 지연", HISTORY)
     assert got.index("앞의 요청") < got.index("스레드의 앞 글") and "OOM 같은데" in got
     assert thread_block(None, HISTORY).startswith("스레드의 앞 글")
+
+
+def test_scope_note_is_kept_apart_from_the_question():
+    out = _intake({"scope_note": "[조회 범위 — 봇 권한]"})
+    text = out["messages"][0]["content"]
+    assert "[조회 범위 — 봇 권한]\n\n질문: 그럼 한도 올리면 돼?" in text and "question" not in out

@@ -25,3 +25,13 @@ def test_last_handoff_stops_at_previous_turn():
             {"role": "assistant", "content": [{"type": "text", "text": "보고를 마쳤습니다."}]},
             {"role": "user", "content": "다시 조사"}, _a(_use("submit_report", {}, "3"))]
     assert graph._last_handoff(msgs) is None
+
+
+def test_cut_response_drops_the_half_written_call():
+    from types import SimpleNamespace as N
+
+    block = lambda **k: N(to_dict=lambda: k)  # noqa: E731
+    half = block(type="tool_use", id="1", name="submit_report", input={"status": "ok"})
+    assert graph._content(N(content=[half], stop_reason="max_tokens")) == [{"type": "text", "text": graph.CUT}]
+    assert len(graph._content(N(content=[block(type="text", text="a"), half], stop_reason="max_tokens"))) == 1
+    assert graph._content(N(content=[half], stop_reason="tool_use"))[0]["name"] == "submit_report"
