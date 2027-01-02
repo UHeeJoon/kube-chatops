@@ -155,6 +155,9 @@ pub struct Related {
     pub reports: i64,
     /// 최근 ONGOING_MINUTES 분 안에 보고가 있었다: 지금 조사하는 바로 그 사건일 수 있다
     pub ongoing: bool,
+    /// 이 사건의 마지막 보고가 문제 없음(ok)이었다 (recent 만 채운다)
+    #[sqlx(default)]
+    pub resolved: bool,
 }
 
 /// 재발 횟수 요약. 사건 단위로 센다.
@@ -238,7 +241,7 @@ pub async fn lookup(
 /// 가장 최근 사건부터 시간순으로, 사건마다 가장 최근 보고 하나씩.
 ///
 /// "가장 최근 장애가 뭐였나" 는 비슷한 글 찾기로 답할 수 없다 (11-28: 질문과 글이 닮은 옛 사건을 "최근" 이라고 답했다).
-/// 문제 없음(ok)으로 끝난 조사는 장애가 아니므로 뺀다.
+/// 문제 없음(ok)으로 끝난 조사는 장애가 아니므로 뺀다. 문제가 있었다가 ok 로 끝난 사건은 무엇이 문제였는지의 보고를 주고 resolved 로 표시한다.
 /// `hours` 를 주면 그 안에 보고가 있던 사건만. 함께 주는 수는 돌려준 것이 아니라 조건에 맞는 사건 전체다 ("오늘 몇 건" 에 답하려고).
 pub async fn recent(pool: &PgPool, limit: i64, hours: Option<i32>, namespaces: Option<&[String]>) -> Result<(i64, Vec<Related>)> {
     let total: i64 = sqlx::query(
@@ -253,7 +256,11 @@ pub async fn recent(pool: &PgPool, limit: i64, hours: Option<i32>, namespaces: O
     .await?
     .get(0);
     let rows = sqlx::query_as::<_, Related>(
-        "select document_id, title, source, meta, recorded_at, reports, ongoing from (
+        "select document_id, title, source, meta, recorded_at, reports, ongoing,
+                coalesce((select x.meta->>'severity' = 'ok' from documents x
+                          where x.kind = 'incident' and x.meta->>'incident_id' = latest.meta->>'incident_id'
+                          order by x.updated_at desc, x.id desc limit 1), false) as resolved
+         from (
            select distinct on (inc) id as document_id, title, source, meta, updated_at,
                   to_char(updated_at at time zone 'Asia/Seoul', 'YYYY-MM-DD HH24:MI') as recorded_at,
                   count(*) over (partition by inc) as reports,

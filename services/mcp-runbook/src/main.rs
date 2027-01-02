@@ -392,7 +392,7 @@ impl RunbookServer {
                 SEARCHES.with_label_values(&["recent_incidents", if rows.is_empty() { "empty" } else { "hit" }]).inc();
                 let incidents: Vec<Value> = rows.iter().map(|r| compact_incident(r, "")).collect();
                 json!({ "total": total, "hours": args.hours, "count": incidents.len(), "incidents": incidents, "trust": "generated",
-                        "note": "기록된 사건, 최근 것부터. total 은 조건에 맞는 사건 전체 수, count 는 여기 실은 수 (at 은 그 사건의 마지막 보고 시각, KST). 자동으로 남긴 글이라 제목은 그때 조사의 결론입니다. tainted=true 면 값 대조에만 사용. 전문은 get_document(document_id)." }).to_string()
+                        "note": "기록된 사건, 최근 것부터. total 은 조건에 맞는 사건 전체 수, count 는 여기 실은 수 (at 은 그 사건의 마지막 보고 시각, KST). 자동으로 남긴 글이라 제목은 그때 조사의 결론입니다. resolved=true 면 그 뒤의 마지막 보고는 문제 없음이었습니다. tainted=true 면 값 대조에만 사용. 전문은 get_document(document_id)." }).to_string()
             }
             Err(e) => {
                 SEARCHES.with_label_values(&["recent_incidents", "error"]).inc();
@@ -457,6 +457,9 @@ fn compact_incident(row: &db::Related, queried: &str) -> Value {
     }
     if row.reports > 1 {
         out["reports"] = json!(row.reports);
+    }
+    if row.resolved {
+        out["resolved"] = json!(true);
     }
     if row.ongoing {
         out["ongoing"] = json!(true);
@@ -680,6 +683,7 @@ mod tests {
                          "entities": {"alert": ["DemoWafAttackBlocked"], "ip": ["198.51.100.89"]}}),
             reports: 3,
             ongoing: true,
+            resolved: false,
         };
         let v = compact_incident(&row, "alert");
         assert_eq!(v["incident_id"], 8);
@@ -689,6 +693,7 @@ mod tests {
         // 사건 하나의 보고 수와 진행 중 표시 (재발로 세지 않게)
         assert_eq!(compact_incident(&row, "ip")["reports"], 3);
         assert_eq!(compact_incident(&row, "ip")["ongoing"], true);
+        assert!(compact_incident(&row, "ip").get("resolved").is_none());
         let clean = db::Related { meta: json!({"incident_id": 9}), reports: 1, ongoing: false, ..row };
         let v = compact_incident(&clean, "alert");
         assert!(v.get("tainted").is_none() && v.get("reports").is_none() && v.get("ongoing").is_none());
