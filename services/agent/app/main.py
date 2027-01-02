@@ -869,6 +869,7 @@ async def _investigate(state: Any, body: InvestigateIn) -> dict:
             STOPS.labels("repeat").inc()
             REQUESTS.labels("investigate", "200").inc()
             log.info("investigate thread=%s repeat of incident=%s alert=%s age=%ss", body.thread_id, prior["incident_id"], name, prior["age_seconds"])
+            await _link_thread(state, body, prior["incident_id"])
             return {"thread_id": body.thread_id, "mode": body.mode, "answer": repeat_answer(name, prior, settings.repeat_alert_minutes), "report": None,
                     "stopped_by": "repeat", "tool_calls": 0, "usage": _usage(usage), "model": None, "effort": None,
                     "incident": {"incident_id": prior["incident_id"], "report_no": None}, "injection_suspected": []}
@@ -884,6 +885,7 @@ async def _investigate(state: Any, body: InvestigateIn) -> dict:
             STOPS.labels("repeat").inc()
             REQUESTS.labels("investigate", "200").inc()
             log.info("investigate thread=%s busy in thread=%s age=%ss", body.thread_id, busy["thread_id"], busy["age_seconds"])
+            await _link_thread(state, body, None)
             return {"thread_id": body.thread_id, "mode": body.mode, "answer": busy_answer(alert_name(body.alert), busy["age_seconds"]), "report": None,
                     "stopped_by": "repeat", "tool_calls": 0, "usage": _usage(usage), "model": None, "effort": None,
                     "incident": None, "injection_suspected": []}
@@ -894,6 +896,14 @@ async def _investigate(state: Any, body: InvestigateIn) -> dict:
             await state.incidents.release(claim)
         except Exception:  # noqa: BLE001 — 남은 표시는 15분 뒤 무시된다
             log.exception("조사 중 표시 지우기 실패 thread=%s", body.thread_id)
+
+
+async def _link_thread(state: Any, body: InvestigateIn, incident_id: int | None) -> None:
+    """새로 조사하지 않은 스레드에서 이어 물을 때 앞의 사건으로 이어지게 한다. 실패해도 답은 그대로 나간다."""
+    try:
+        await state.incidents.link_thread(body.thread_id, body.alert or {}, incident_id)
+    except Exception:  # noqa: BLE001
+        log.exception("스레드를 사건에 잇기 실패 thread=%s", body.thread_id)
 
 
 async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) -> dict:
