@@ -42,7 +42,7 @@ async def prefetch(toolbox: Any, alert: dict[str, Any]) -> list[str]:
             if not covers(body, str(labels.get("alertname") or "")):
                 # 검색은 맞는 런북이 없어도 가장 가까운 것을 준다. 이 알림을 적어 둔 런북이 아니면 확인 조회를 실행하지 않고, 맞지 않을 수 있다고 알린다
                 title, checks = "가장 비슷한 런북 (이 알림을 맡은 런북은 없음. 맞지 않을 수 있으니 증상이 같은지 먼저 확인)", []
-        parts.append(f"{title}:\n<{tag}>\n{body[:4000]}\n</{tag}>")
+        parts.append(f"{title}:\n<{tag}>\n{clip(body, RUNBOOK_CHARS, '뒤는 잘림. 필요하면 get_document 로 읽음')}\n</{tag}>")
         if checks:
             parts.append(await _run_checks(toolbox, [(t, with_namespace(t, a, labels)) for t, a in checks]))
     return parts
@@ -65,7 +65,13 @@ def covers(body: str, alertname: str) -> bool:
 
 CHECKS_BLOCK = re.compile(r"(?:\n[^\n]*미리 실행하는 조회[^\n]*\n+)?(?:## [^\n]*\n)?```checks\n(.*?)```\n?", re.S)
 MAX_CHECKS = 5
-CHECK_RESULT_CHARS = 1500
+CHECK_RESULT_CHARS = 3000
+RUNBOOK_CHARS = 8000
+
+
+def clip(text: str, limit: int, note: str) -> str:
+    """자르면 잘랐다고 적는다. 표시가 없으면 모델은 뒤가 없었다고 읽는다."""
+    return text if len(text) <= limit else f"{text[:limit]}\n...[{note}]"
 
 
 def parse_checks(text: str) -> list[tuple[str, dict]]:
@@ -119,9 +125,9 @@ async def _run_checks(toolbox: Any, checks: list[tuple[str, dict]]) -> str:
     results = await asyncio.gather(*(toolbox.call(t, a) for t, a in checks), return_exceptions=True)
     rows = []
     for (tool, args), res in zip(checks, results):
-        text = f"조회 실패: {type(res).__name__}" if isinstance(res, BaseException) else _unwrap(res[0])[:CHECK_RESULT_CHARS]
+        text = f"조회 실패: {type(res).__name__}" if isinstance(res, BaseException) else clip(_unwrap(res[0]), CHECK_RESULT_CHARS, "잘림. 뒤가 필요하면 범위를 좁혀 다시 조회")
         rows.append(f"[{tool} {json.dumps(args, ensure_ascii=False)}]\n{text}")
-    return ("런북의 확인 항목을 방금 실행한 결과 (지금 상태의 조회 결과. 같은 조회를 다시 부르지 않습니다):\n<checks>\n"
+    return ("런북의 확인 항목을 방금 실행한 결과 (지금 상태의 조회 결과. 잘렸다고 적힌 것 말고는 같은 조회를 다시 부르지 않습니다):\n<checks>\n"
             + "\n\n".join(rows) + "\n</checks>")
 
 

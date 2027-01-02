@@ -22,6 +22,7 @@ import json
 import logging
 import time
 import weakref
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -142,6 +143,8 @@ async def lifespan(app: FastAPI):
         backfill.cancel()
     await fixes.stop()
     await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
+    if _background:
+        await asyncio.wait(_background, timeout=10)
     await pool.close()
     if _provider:
         _provider.shutdown()
@@ -927,7 +930,8 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                             trace=tool_trace(out.get("messages") or [], out.get("tool_calls", 0) + 1),
                             timeline=(timeline := await snapshot(toolbox, body.alert)), stopped_by=stopped,
                             tool_calls=out.get("tool_calls", 0), cost_usd=usage.cost_usd)
-                        await _index_incident(incident, body, out.get("report"), timeline, suspicious=len(suspicious))
+                        # 색인(임베딩)은 다음 조사를 위한 것이라 이 보고가 기다리지 않는다
+                        _later(_index_incident(incident, body, out.get("report"), timeline, suspicious=len(suspicious)))
                     except Exception:  # noqa: BLE001
                         log.exception("사건 기록 실패 thread=%s", body.thread_id)
     STOPS.labels(stopped).inc()
@@ -936,6 +940,16 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
     return {"thread_id": body.thread_id, "mode": body.mode, "answer": out.get("answer"), "report": out.get("report"), "stopped_by": stopped, "tool_calls": out.get("tool_calls", 0), "usage": _usage(usage), "model": out.get("model"), "effort": out.get("effort"),
             "incident": incident, "injection_suspected": suspicious, "denied_tools": toolbox.denied,
             "trace": toolbox.calls[-50:], "seconds": round(time.time() - inp["started"], 1)}
+
+
+_background: set[asyncio.Task[None]] = set()
+
+
+def _later(work: Coroutine[Any, Any, None]) -> None:
+    """답을 보낸 뒤 이어서 할 일. 참조를 쥐고 있어야 도중에 사라지지 않는다. 내려갈 때 lifespan 이 잠깐 기다린다."""
+    task = asyncio.create_task(work)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
 
 async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:

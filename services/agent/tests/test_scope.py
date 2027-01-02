@@ -184,3 +184,12 @@ def test_note_names_bound_namespaces():
     bound = note(AgentScope(namespaces=["demo", "demo-2"], limit="demo,demo-2"))
     assert "demo, demo-2 네임스페이스에 묶여" in bound and "넓힐지" in bound
     assert "묶여" not in note(AgentScope(namespaces=["demo"]))
+
+def test_timeline_is_ordered_by_instant_not_by_text():
+    """알림은 UTC(Z), 도구 결과는 현지 시각(+09:00)으로 적힌다."""
+    from app.incidents import timeline_rows
+
+    inc = {"reports": [{"id": 1, "at": "2026-12-11T16:10:00+00:00", "report": {"headline": "보고"}, "timeline": {
+        "alerts": [{"alertname": "A", "started_at": "2026-12-11T16:05:00Z"}],
+        "kernel_events": {"by_pod": [{"pod": "p", "count": 1, "first": "2026-12-12T01:00:00+09:00", "last": "2026-12-12T01:00:00+09:00"}]}}}]}
+    assert [t.split()[0] for _, t in timeline_rows(inc)] == ["파드", "알림", "에이전트"]
