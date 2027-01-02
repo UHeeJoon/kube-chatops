@@ -46,9 +46,13 @@ class Gateway:
         return bool((data or {}).get("sent"))
 
     async def connections(self) -> dict[str, dict[str, Any]]:
-        """agent 가 쓸 수 있는 연결 (role 있고 usable)."""
+        """agent 가 쓸 수 있는 연결 (role 있고 usable). gateway 가 아직 확인하지 못한 연결이 있으면 Unavailable:
+        빼고 답하면 "이 저장소는 연결이 없다" 로 읽혀 수정안이 끝난다."""
         data = await self._req("GET", "/repos")
         conns = (data or {}).get("connections") or {}
+        waiting = [f"{k}: {v['agent'].get('reason')}" for k, v in conns.items() if v.get("role") and (v.get("agent") or {}).get("retry")]
+        if waiting:
+            raise Unavailable("저장소 연결을 아직 확인하지 못했습니다 · " + ", ".join(waiting)[:300])
         return {k: v for k, v in conns.items() if v.get("role") and (v.get("agent") or {}).get("usable")}
 
     async def github(self, method: str, conn: str, rest: str, params: dict[str, str] | None = None, body: dict[str, Any] | None = None) -> Any:

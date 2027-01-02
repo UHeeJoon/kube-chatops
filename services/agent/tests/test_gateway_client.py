@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx2
+import pytest
 
 from app import gateway
 
@@ -34,3 +35,16 @@ def test_kubescope_fix_posts_the_snapshot(monkeypatch):
     monkeypatch.setattr(gateway.httpx2, "AsyncClient", lambda **kw: real(transport=httpx2.MockTransport(handler), **kw))
     assert asyncio.run(gateway.Gateway("http://gw", "t").kubescope_fix({"id": "0123456789ab"})) is True
     assert seen == [("POST", "/kubescope/fixes", {"id": "0123456789ab"}, "Bearer t")]
+
+
+def test_connection_not_checked_yet_is_waited_for(monkeypatch):
+    conns = {"a": {"role": "manifests", "agent": {"usable": True, "retry": False, "reason": None}},
+             "b": {"role": "code", "agent": {"usable": False, "retry": False, "reason": "권한 없음"}}, "c": {}}
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(gateway.httpx2, "AsyncClient", lambda **kw: real(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, json={"connections": conns})), **kw))
+    gw = gateway.Gateway("http://gw", "t")
+    assert list(asyncio.run(gw.connections())) == ["a"]  # 막힌 이유가 정해진 연결만 뺀다
+    conns["b"]["agent"] = {"usable": False, "retry": True, "reason": "GitHub 에 닿지 못했습니다"}
+    with pytest.raises(gateway.Unavailable, match="b: GitHub"):
+        asyncio.run(gw.connections())

@@ -24,6 +24,33 @@ pub type Reply = (u16, Value);
 /// GitHub 에 닿지 못했다 (연결·시간 초과).
 pub struct Unreachable(pub String);
 
+/// agent 가 연결을 쓸 수 없는 이유. retry 는 지금 확인하지 못했을 뿐이라 곧 풀릴 수 있는 것 (규칙·권한 문제가 아님).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub reason: String,
+    pub retry: bool,
+}
+
+impl Block {
+    pub fn fixed(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), retry: false }
+    }
+    pub fn retry(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), retry: true }
+    }
+}
+
+/// 막힌 연결이 있으면 다음 확인까지 기다릴 초. 닿지 못한 것은 1분마다, 규칙·권한 문제는 1분에서 1시간까지 늘려 가며.
+pub fn next_check(blocks: &[Block], last: u64) -> u64 {
+    if blocks.iter().any(|b| b.retry) {
+        60
+    } else if blocks.is_empty() {
+        3600
+    } else {
+        (last * 2).clamp(60, 3600)
+    }
+}
+
 pub struct Broker {
     pub connections: Vec<Connection>,
     app: Option<(String, RsaKeyPair)>,
@@ -251,23 +278,26 @@ impl Broker {
     }
 
     /// agent 가 이 연결을 써도 되는 상태인가: 기본 브랜치 규칙과 앱 권한(Checks·Actions 읽기). 되면 None, 아니면 이유.
-    pub async fn agent_problem(&self, conn: &Connection) -> Option<String> {
+    pub async fn agent_problem(&self, conn: &Connection) -> Option<Block> {
         if self.app.is_none() {
-            return Some("GitHub App 이 설정되지 않았습니다".into());
+            return Some(Block::fixed("GitHub App 이 설정되지 않았습니다"));
         }
         match self.call(conn, "GET", &format!("rules/branches/{}", conn.branch), &Map::new(), None).await {
             Ok((200, rules)) => {
                 if let Some(why) = rule_problem(conn, &rules) {
-                    return Some(why);
+                    return Some(Block::fixed(why));
                 }
             }
-            Ok((status, _)) => return Some(format!("{} 의 브랜치 규칙을 읽지 못했습니다 (GitHub {status})", conn.repo)),
-            Err(e) => return Some(format!("GitHub 에 닿지 못했습니다: {}", e.0)),
+            Ok((status, _)) => {
+                let reason = format!("{} 의 브랜치 규칙을 읽지 못했습니다 (GitHub {status})", conn.repo);
+                return Some(Block { reason, retry: status >= 500 || status == 429 });
+            }
+            Err(e) => return Some(Block::retry(format!("GitHub 에 닿지 못했습니다: {}", e.0))),
         }
         match self.app_token(conn, &json!({"checks": "read", "actions": "read"})).await {
             Ok(Ok(_)) => None,
-            Ok(Err(_)) => Some(format!("앱이 {} 의 CI 결과를 읽을 권한(Checks·Actions 읽기)이 없습니다", conn.repo)),
-            Err(e) => Some(format!("GitHub 에 닿지 못했습니다: {}", e.0)),
+            Ok(Err(_)) => Some(Block::fixed(format!("앱이 {} 의 CI 결과를 읽을 권한(Checks·Actions 읽기)이 없습니다", conn.repo))),
+            Err(e) => Some(Block::retry(format!("GitHub 에 닿지 못했습니다: {}", e.0))),
         }
     }
 
@@ -297,7 +327,18 @@ fn log_host_ok(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::log_host_ok;
+    use super::{Block, log_host_ok, next_check};
+
+    #[test]
+    fn a_blocked_connection_is_checked_again_soon() {
+        assert_eq!(next_check(&[], 60), 3600);
+        assert_eq!(next_check(&[Block::retry("닿지 못함"), Block::fixed("권한")], 3600), 60);
+        let fixed = [Block::fixed("권한")];
+        assert_eq!(next_check(&fixed, 0), 60);
+        assert_eq!(next_check(&fixed, 60), 120);
+        assert_eq!(next_check(&fixed, 1920), 3600);
+        assert_eq!(next_check(&fixed, 3600), 3600);
+    }
 
     #[test]
     fn job_logs_are_fetched_only_from_github_storage() {

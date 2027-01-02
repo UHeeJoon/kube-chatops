@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use chat_gateway::app::App;
 use chat_gateway::config::Config;
 use chat_gateway::metrics::Metrics;
-use chat_gateway::repos::broker::Broker;
+use chat_gateway::repos::broker::{Block, Broker, next_check};
 use chat_gateway::repos::check as repos;
 use chat_gateway::slack::socket;
 use chat_gateway::{events, http, log};
@@ -112,25 +112,33 @@ async fn load_repos(app: Arc<App>) {
 
 /// 수정안 루프가 쓰는 연결(role 있음)의 전제를 뜰 때와 1시간마다 확인한다: 기본 브랜치 규칙, 앱 권한(Checks·Actions 읽기).
 /// 모자라면 그 연결은 agent 에게 닫히고(이유는 /repos 와 403 에), 지표와 경고 로그가 남는다. 고쳐지면 다음 확인에서 열린다.
+/// 막힌 연결이 있으면 한 시간을 기다리지 않는다 (next_check): 뜰 때 GitHub 에 잠깐 닿지 못한 것으로 한 시간 닫히지 않게.
 async fn agent_checks(app: Arc<App>, broker: Arc<Broker>) {
+    let mut wait = 0;
     loop {
+        let mut blocks = vec![];
         for c in broker.connections.iter().filter(|c| c.role.is_some()) {
-            let why = if c.enabled { broker.agent_problem(c).await } else { Some("연결이 꺼져 있습니다 (enabled false)".into()) };
+            let why =
+                if c.enabled { broker.agent_problem(c).await } else { Some(Block::fixed("연결이 꺼져 있습니다 (enabled false)")) };
             if let Ok(g) = app.metrics.repo_agent.get_metric_with_label_values(&[c.name.as_str()]) {
                 g.set(i64::from(why.is_none()));
+            }
+            if c.enabled {
+                blocks.extend(why.clone());
             }
             let changed = app.repo_agent.read().map(|m| m.get(&c.name) != Some(&why)).unwrap_or(true);
             if changed {
                 match &why {
                     None => log::info("repo agent usable", json!({"connection": c.name})),
-                    Some(w) => log::warn("repo agent blocked", json!({"connection": c.name, "reason": w})),
+                    Some(w) => log::warn("repo agent blocked", json!({"connection": c.name, "reason": w.reason, "retry": w.retry})),
                 }
             }
             if let Ok(mut m) = app.repo_agent.write() {
                 m.insert(c.name.clone(), why);
             }
         }
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        wait = next_check(&blocks, wait);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
