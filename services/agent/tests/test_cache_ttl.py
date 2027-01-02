@@ -1,6 +1,5 @@
-import pytest
 
-graph = pytest.importorskip("app.graph")
+from app import graph
 
 TOOLS = [{"name": "k8s__get"}, {"name": "submit_report"}]
 

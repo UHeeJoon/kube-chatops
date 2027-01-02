@@ -112,25 +112,11 @@ def test_promql_hubble():
     assert promql_outside('hubble_drop_total{source_namespace="demo", destination_namespace="kube-system"}', ["demo", "kube-system"]) is None
 
 
-def test_toolbox_blocks_before_calling(monkeypatch):
+def test_toolbox_blocks_before_calling():
     import asyncio
 
-    import pytest
-
-    for mod in ("mcp", "httpx2", "opentelemetry", "pydantic_settings"):  # CI 의 가벼운 환경에는 없다 (범위 검사 자체는 위에서 본다)
-        pytest.importorskip(mod)
-    for k in ("API_TOKEN", "ANTHROPIC_API_KEY", "PG_PASSWORD"):
-        monkeypatch.setenv(k, "x" * 40)
-
     from app.scope import Delegation
-    import importlib.util
-    import pathlib
-
-    # test_safety 가 app.toolbox 를 빈 모듈로 바꿔 두므로 실제 파일을 다른 이름으로 읽는다
-    spec = importlib.util.spec_from_file_location("app.toolbox_real", pathlib.Path(__file__).parent.parent / "app" / "toolbox.py")
-    real = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(real)
-    Toolbox = real.Toolbox
+    from app.toolbox import Toolbox
 
     class Boom:
         async def call_tool(self, *a, **k):  # 범위 밖이면 여기까지 오면 안 된다

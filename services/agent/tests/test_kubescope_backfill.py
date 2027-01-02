@@ -1,8 +1,7 @@
 import asyncio
 
-import pytest
 
-main = pytest.importorskip("app.main")
+from app import main
 
 
 class _Runs:
