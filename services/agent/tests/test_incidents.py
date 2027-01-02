@@ -59,6 +59,20 @@ def test_milder_report_keeps_the_title():
 
 
 @pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_thread_state_remembers_security_incidents():
+    attack = {"alerts": [{"labels": {"alertname": "Waf", "namespace": "shop", "category": "security"}}]}
+
+    async def go(inc):
+        await _save(inc, "ops", "warning", "오류", ALERT)
+        await _save(inc, "sec", "critical", "공격", attack)
+        async with inc.pool.connection() as conn:
+            await conn.execute("update incident_reports set at = now() - interval '3 days' where thread_id = 'sec'")
+        return [await inc.thread_state(t) for t in ("ops", "sec", "none")]
+
+    assert _run(go) == [{"recent": True, "security": False}, {"recent": False, "security": True}, {"recent": False, "security": False}]
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
 def test_list_keeps_to_the_given_namespaces():
     async def go(inc):
         await _save(inc, "t1", "warning", "오류", ALERT)

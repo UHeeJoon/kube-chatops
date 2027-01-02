@@ -683,6 +683,11 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
       actions: [{ type: 'none', target: '', reason: '코드 수정 필요', risk: 'low' }], ...(cat ? { handoff: { category: cat } } : {}) } });
   const fixBtn = o => (o.blocks ?? []).some(b => (b.elements ?? []).some(e => e.action_id === 'fix_make' && e.value === '90'));
   for (const cat of ['config', 'backend', 'frontend']) assert(fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(cat) })[0].json), `수정안 버튼: ${cat}`);
+  // 보안 사건의 스레드에서 이어 물은 조사: 요청에는 알림이 없지만 agent 가 security 로 알린다
+  const again = { ...bodyE('config'), report: { ...bodyE('config').report, actions: [{ type: 'restart', target: 'demo/deployment/demo-app', reason: 'r', risk: 'low' }] } };
+  const acted = b => JSON.stringify(run(rep7, { req: { ...reqE, alert: null, source: 'chat' }, ts: '1.1', statusCode: 200, body: b })[0].json.blocks);
+  assert(/act_restart/.test(acted(again)) && /fix_make/.test(acted(again)), '이어 물은 조사: 장애면 버튼이 붙는다');
+  assert(!/act_restart|fix_make/.test(acted({ ...again, security: true })), '이어 물은 조사: 보안 사건의 스레드면 버튼이 없다');
   assert(!fixBtn(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE(null) })[0].json), '인계서 없으면 수정안 버튼 없음');
   assert(/재현 테스트/.test(JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 200, body: bodyE('backend') })[0].json.blocks)), '코드 수정안 확인 글');
   const lim = JSON.stringify(run(rep7, { req: reqE, ts: '1.1', statusCode: 503, body: { error: 'api_usage_limit' } })[0].json);

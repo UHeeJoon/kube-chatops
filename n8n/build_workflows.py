@@ -614,7 +614,8 @@ if (res.statusCode === 200 && res.body?.answer && !res.body?.report) {  // 질�
   const tgt = a => String(a.target ?? '').replace(/\/deployments?\//, '/').replace(/\/pod\//, '/');
   // 보안 알림의 조사는 공격자가 만든 글(요청 경로, User-Agent, 페이로드)을 읽고 낸 결론이다. 지시문 탐지는 패턴이라 피할 수 있으므로
   // (닮은 글자, 뜻만 같은 바꿔 말하기) 보안 조사의 조치 제안은 버튼 하나로 실행되게 두지 않는다. 격리 파드 삭제 버튼은 고정 조치라 그대로 둔다.
-  const security = (req.alert?.alerts ?? []).some(x => x.labels?.category === 'security');
+  // 같은 스레드에서 이어 물은 것도 마찬가지다 (agent 가 그 스레드의 사건을 보고 security 로 알린다).
+  const security = res.body?.security === true || (req.alert?.alerts ?? []).some(x => x.labels?.category === 'security');
   // KubeScope 채널의 질문에는 버튼을 붙이지 않는다 (누를 곳이 없고, 조치는 Slack 의 승인으로만)
   const viaKubescope = req.channel_id === 'kubescope';
   const noButtons = sus.length || security || viaKubescope;

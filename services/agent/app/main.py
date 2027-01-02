@@ -917,11 +917,19 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                 # 사건 기록: 조사(보고서가 나온 것)만. 저장이 실패해도 보고는 그대로 돌려준다.
                 incident = None
                 # Slack 질문으로 시작해 "문제 없음" 으로 끝난 조사는 사건이 아니다 (과거를 묻는 질문이 사건 #22 로 기록돼 사건 목록에 섞였다, 11-28)
-                asked_and_fine = not body.alert and (out.get("report") or {}).get("status") == "ok"
+                # 사건이 있는 스레드에서 다시 확인해 "문제 없음" 이면 그 사건이 끝났다는 기록이므로 남긴다
+                try:
+                    thread = await state.incidents.thread_state(body.thread_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("스레드의 사건 조회 실패 thread=%s", body.thread_id)
+                    thread = {"recent": False, "security": True}  # 모르면 승인 버튼을 붙이지 않는 쪽으로
+                # 보안 사건을 조사한 스레드에서 이어 묻는 것도 보안 조사다: 공격자가 만든 글을 읽은 대화가 그대로 이어진다
+                security = job_priority(body.alert) == 0 or thread["security"]
+                asked_and_fine = not body.alert and not thread["recent"] and (out.get("report") or {}).get("status") == "ok"
                 # 인계서: 모델이 쓴 것을 검사·가림 뒤 보고서에 둔다. 보안 사건이거나 주입이 의심되면 만들지 않는다
                 rep = out.get("report")
                 if isinstance(rep, dict) and "handoff" in rep:
-                    rep["handoff"] = fixhandoff.build(rep.get("handoff"), security=job_priority(body.alert) == 0 or bool(suspicious))
+                    rep["handoff"] = fixhandoff.build(rep.get("handoff"), security=security or bool(suspicious))
                 if body.mode == "investigate" and (out.get("report") or body.alert) and not asked_and_fine:
                     try:
                         incident = await state.incidents.record(
@@ -937,7 +945,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
     REQUESTS.labels("investigate", "200").inc()
     log.info("investigate thread=%s mode=%s model=%s/%s stopped_by=%s tools=%s cost=%.4f", body.thread_id, body.mode, out.get("model"), out.get("effort"), stopped, out.get("tool_calls"), usage.cost_usd)
     return {"thread_id": body.thread_id, "mode": body.mode, "answer": out.get("answer"), "report": out.get("report"), "stopped_by": stopped, "tool_calls": out.get("tool_calls", 0), "usage": _usage(usage), "model": out.get("model"), "effort": out.get("effort"),
-            "incident": incident, "injection_suspected": suspicious, "denied_tools": toolbox.denied,
+            "incident": incident, "security": security, "injection_suspected": suspicious, "denied_tools": toolbox.denied,
             "trace": toolbox.calls[-50:], "seconds": round(time.time() - inp["started"], 1)}
 
 
