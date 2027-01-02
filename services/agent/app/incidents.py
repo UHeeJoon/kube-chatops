@@ -71,6 +71,7 @@ SCHEMA = (
     )
     """,
     "create index if not exists incident_reports_incident on incident_reports (incident_id, at)",
+    "create index if not exists incident_reports_thread on incident_reports (thread_id, at)",
     # 묶는 기준 (11-27 추가): 보안 알림끼리, 또는 같은 알림·같은 파드의 장애 알림끼리
     "alter table incidents add column if not exists category text not null default 'ops'",
     "alter table incidents add column if not exists pods text[] not null default '{}'",
@@ -268,6 +269,15 @@ class Incidents:
             saved = await cur.fetchone()
         return {"incident_id": incident_id, "report_no": saved["report_count"], "namespace": saved["namespace"], "category": saved["category"]}
 
+    async def thread_state(self, thread_id: str) -> dict[str, bool]:
+        """이 스레드에 기록된 사건: recent 는 이어 시킨 조사를 묶을 만큼 최근인지, security 는 보안 사건이 있었는지 (기간과 상관없이)."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "select coalesce(bool_or(r.at > now() - make_interval(hours => %s)), false) as recent, "
+                "coalesce(bool_or(i.category = 'security'), false) as security "
+                "from incident_reports r join incidents i on i.id = r.incident_id where r.thread_id = %s", (THREAD_HOURS, thread_id))
+            return dict(await cur.fetchone())
+
     async def recent_report(self, alert: dict[str, Any], minutes: int) -> dict[str, Any] | None:
         """같은 알림을 같은 대상에 대해 최근에 조사한 보고가 있으면 돌려준다 (반복 조사 억제용)."""
         labels = (alert.get("alerts") or [{}])[0].get("labels") or {}
@@ -444,8 +454,11 @@ def timeline_rows(inc: dict[str, Any]) -> list[tuple[str, str]]:
 
     for r in inc["reports"]:
         tl = r.get("timeline") or {}
-        for a in tl.get("alerts") or []:
+        fired = tl.get("alerts") or []
+        for a in fired[:3]:
             add(a.get("started_at"), f"알림 `{a.get('alertname')}` 시작: {a.get('summary') or ''}")
+        if len(fired) > 3:  # 파드 여럿이 함께 울린 알림이 시간순을 다 차지하지 않게
+            add(fired[3].get("started_at"), f"알림 `{fired[3].get('alertname')}` 이 다른 대상 {len(fired) - 3}개에서도 울림")
         blocked = tl.get("blocked_requests")
         if isinstance(blocked, dict):
             for ip in blocked.get("by_ip") or blocked.get("ips") or []:

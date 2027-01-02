@@ -40,3 +40,17 @@ def test_short_and_plain_text():
 def test_one_long_document_keeps_most_of_its_text():
     out = fit(json.dumps({"title": "런북", "content": "가" * 15000}, ensure_ascii=False), 12000)
     assert out.count("가") == 8000 and "7000자 생략" in out
+
+
+def test_alert_text_counts_every_target_and_says_common_things_once():
+    from app.results import alert_text
+
+    common = {"alertname": "PodDown", "namespace": "shop"}
+    alert = {"status": "firing", "total": 42, "commonLabels": common, "commonAnnotations": {"summary": "파드가 죽음"},
+             "alerts": [{"labels": {**common, "pod": f"web-{i}"}, "annotations": {"summary": "파드가 죽음"}, "startsAt": "2027-01-02T05:00:00Z"} for i in range(30)]}
+    got = json.loads(alert_text(alert, ZoneInfo("Asia/Seoul")))
+    assert got["total"] == 42 and len(got["alerts"]) == 30
+    assert got["alerts"][0] == {"startsAt": "2027-01-02T14:00:00+09:00", "labels": {"pod": "web-0"}}
+    short = alert_text(alert, ZoneInfo("Asia/Seoul"), limit=900)
+    assert len(short) <= 900 and '"status":"firing","total":42' in short
+    assert json.loads(alert_text({}, ZoneInfo("Asia/Seoul")))["total"] == 0

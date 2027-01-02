@@ -46,6 +46,20 @@ def _prune(value: Any, items: int, chars: int) -> Any:
     return value
 
 
+def alert_text(alert: dict[str, Any], tz: ZoneInfo, limit: int = 6000) -> str:
+    """모델에게 보일 알림. 모든 알림에 공통인 라벨·주석은 한 번만 적고, 몇 개가 울리는지 적는다."""
+    labels, notes = alert.get("commonLabels") or {}, alert.get("commonAnnotations") or {}
+    alerts = [a for a in alert.get("alerts") or [] if isinstance(a, dict)]
+
+    def own(values: Any, common: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in (values or {}).items() if common.get(k) != v}
+
+    rows = [{k: v for k, v in (("startsAt", a.get("startsAt")), ("labels", own(a.get("labels"), labels)), ("annotations", own(a.get("annotations"), notes))) if v}
+            for a in alerts]
+    out = {"status": alert.get("status"), "total": alert.get("total") or len(alerts), "commonLabels": labels, "commonAnnotations": notes, "alerts": rows}
+    return fit(localize(json.dumps(out, ensure_ascii=False, separators=(",", ":")), tz), limit)
+
+
 def fit(text: str, limit: int) -> str:
     """limit 글자를 넘는 JSON 은 긴 목록과 긴 글을 줄여 맞춘다 (중간에서 자르면 뒤의 항목이 소리 없이 사라진다). 아니면 앞부분만."""
     if len(text) <= limit:

@@ -47,6 +47,7 @@ from prometheus_client import Counter
 from .budget import Ledger, Usage
 from .config import settings
 from .context import call_key, compact, repeated, unseen
+from .results import alert_text
 from .safety import clean, guard_tool_text, verify_references
 from . import handoff as _handoff
 from .prompts import FINISH_NOTE, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM, investigate_system
@@ -240,7 +241,7 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
     MODEL_PICK.labels(tier, model, effort).inc()
     if state.get("alert"):
         # 알림 내용도 외부 입력이므로 데이터로 표시한다 (라벨·주석에 공격자가 만든 글이 들어올 수 있다: 요청 경로, 파드 이름)
-        body, alert_hits = guard_tool_text(json.dumps(state["alert"], ensure_ascii=False, sort_keys=True)[:4000])
+        body, alert_hits = guard_tool_text(alert_text(state["alert"], ZoneInfo(settings.budget_timezone)))
         parts.append("알림 (데이터):\n<alert>\n" + body + "\n</alert>")
         seen = len(runtime.context.toolbox.suspicious)
         fetched = await _prefetch(runtime.context.toolbox, state["alert"])

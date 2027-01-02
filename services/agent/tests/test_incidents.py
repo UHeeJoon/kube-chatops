@@ -7,7 +7,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.incidents import Incidents, tool_trace
+from app.incidents import Incidents, timeline_rows, tool_trace
 
 DSN = os.environ.get("JOBS_TEST_DSN", "")
 ALERT = {"alerts": [{"labels": {"alertname": "HighErrors", "namespace": "shop", "pod": "web-1"}}]}
@@ -59,6 +59,20 @@ def test_milder_report_keeps_the_title():
 
 
 @pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_thread_state_remembers_security_incidents():
+    attack = {"alerts": [{"labels": {"alertname": "Waf", "namespace": "shop", "category": "security"}}]}
+
+    async def go(inc):
+        await _save(inc, "ops", "warning", "오류", ALERT)
+        await _save(inc, "sec", "critical", "공격", attack)
+        async with inc.pool.connection() as conn:
+            await conn.execute("update incident_reports set at = now() - interval '3 days' where thread_id = 'sec'")
+        return [await inc.thread_state(t) for t in ("ops", "sec", "none")]
+
+    assert _run(go) == [{"recent": True, "security": False}, {"recent": False, "security": True}, {"recent": False, "security": False}]
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
 def test_list_keeps_to_the_given_namespaces():
     async def go(inc):
         await _save(inc, "t1", "warning", "오류", ALERT)
@@ -100,3 +114,9 @@ def test_incident_endpoints_hide_what_is_out_of_scope():
         assert e.value.status_code == 404
     assert "<!channel>" not in asyncio.run(incidents_list(req, 10, None))["incidents"][0]["title"]
     assert asyncio.run(incidents_list(req, 10, ""))["incidents"] == []
+
+
+def test_many_targets_do_not_fill_the_timeline():
+    fired = [{"alertname": "PodDown", "started_at": f"2027-01-02T05:0{i}:00Z", "summary": f"web-{i}"} for i in range(9)]
+    rows = timeline_rows({"reports": [{"id": 1, "at": None, "timeline": {"alerts": fired}}]})
+    assert len(rows) == 4 and "다른 대상 6개" in rows[-1][1]
