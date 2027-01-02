@@ -16,7 +16,6 @@ import math
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 
 import httpx2
 from mcp.server.mcpserver import MCPServer
@@ -26,13 +25,13 @@ from mcp_common import ToolInputError, instrumented, serve, to_json
 
 from .features import FEATURE_QUERIES
 from .pods import DISPLAY, POD_QUERIES, pod_findings, pod_rows
+from .spans import STEP, fill_missing_requests, kst, segments
 
 PROM_URL = os.environ.get("PROMETHEUS_URL", "http://kube-prometheus-kube-prome-prometheus.monitoring.svc:9090")
 MODEL_URL = os.environ.get(
     "MODEL_URL", "http://demo-anomaly-predictor.mlops.svc.cluster.local/v1/models/demo-anomaly:predict"
 )
 MAX_MINUTES = int(os.environ.get("MCP_MAX_RANGE_MINUTES", "360"))
-STEP = 60
 MONITOR_INTERVAL = int(os.environ.get("MONITOR_INTERVAL_SECONDS", "60"))  # 0 이면 모니터를 끈다
 log = logging.getLogger("mcp-anomaly")
 logging.getLogger("httpx2").setLevel(logging.WARNING)  # 모니터가 1분에 5번 부른다. 요청마다 로그를 남기지 않는다
@@ -93,47 +92,6 @@ async def _pods_now(at: int) -> dict | None:
         return None
 
 
-KST = timezone(timedelta(hours=9))
-
-
-def _kst(ts: int) -> str:
-    return datetime.fromtimestamp(ts, tz=KST).strftime("%m-%d %H:%M")
-
-
-def segments(rows: list[dict], preds: list[dict]) -> list[dict]:
-    """연속된 이상 분을 구간으로 묶는다. 구간마다 시작·끝, 가장 자주 벗어난 지표, 최대 z, 그 구간 지표 최댓값."""
-    out: list[dict] = []
-    cur: dict | None = None
-    for row, p in zip(rows, preds):
-        if p["is_anomaly"]:
-            if cur is None:
-                cur = {"start": row["ts"], "end": row["ts"], "minutes": 0, "features": {}, "max_z": 0.0, "peak": {}}
-            cur["end"] = row["ts"]
-            cur["minutes"] += 1
-            cur["features"][p["top_feature"]] = cur["features"].get(p["top_feature"], 0) + 1
-            cur["max_z"] = max(cur["max_z"], p["top_z"])
-            for k in ("error_ratio", "p95_seconds", "mem_ratio"):
-                v = row.get(k)
-                if v is not None:
-                    cur["peak"][k] = max(cur["peak"].get(k, v), v)
-        elif cur is not None:
-            out.append(cur)
-            cur = None
-    if cur is not None:
-        out.append(cur)
-    return [
-        {
-            "start": _kst(s["start"]),
-            "end": _kst(s["end"]),
-            "minutes": s["minutes"],
-            "main_signal": max(s["features"], key=s["features"].get),
-            "max_z": round(s["max_z"], 1),
-            "peak": {k: round(v, 4) for k, v in s["peak"].items()},
-        }
-        for s in out
-    ]
-
-
 @server.tool()
 @instrumented
 async def detect_anomalies(minutes: int = 60) -> str:
@@ -148,22 +106,24 @@ async def detect_anomalies(minutes: int = 60) -> str:
     end = int(time.time()) // STEP * STEP
     start = end - minutes * STEP
     series = dict(zip(FEATURE_QUERIES, await asyncio.gather(*(_range(q, start, end) for q in FEATURE_QUERIES.values()))))
+    missing = fill_missing_requests(series["rps"], end)
     stamps = sorted(series["rps"])
     if not stamps:
         return to_json({"status": "no_data", "message": "최근 demo 요청 지표가 없다 (수집 중단 또는 트래픽 없음)"})
     rows = [{"ts": ts, **{name: series[name].get(ts) for name in FEATURE_QUERIES}} for ts in stamps]
-    resp = await model.post(MODEL_URL, json={"instances": [{k: r[k] for k in FEATURE_QUERIES} for r in rows]})
+    resp, pods = await asyncio.gather(
+        model.post(MODEL_URL, json={"instances": [{k: r[k] for k in FEATURE_QUERIES} for r in rows]}), _pods_now(stamps[-1]))
     if resp.status_code != 200:
         raise ToolInputError(f"모델 서버 오류 {resp.status_code}: {resp.text[:300]}")
     body = resp.json()
     preds = body["predictions"]
     segs = segments(rows, preds)
     last, last_p = rows[-1], preds[-1]
-    pods = await _pods_now(stamps[-1])
     return to_json(
         {
+            **({"note": f"마지막 {missing}분은 요청 지표가 없어 요청 0 으로 보고 판정했다 (파드가 모두 사라졌거나 수집이 끊김)"} if missing else {}),
             **({"pods": pods} if pods else {}),
-            "window": f"{_kst(stamps[0])} ~ {_kst(stamps[-1])} (KST, 1분 단위 {len(rows)}개)",
+            "window": f"{kst(stamps[0])} ~ {kst(stamps[-1])} (KST, 1분 단위 {len(rows)}개)",
             "anomalous_minutes": sum(1 for p in preds if p["is_anomaly"]),
             "segments": segs[-10:],
             "now": {
