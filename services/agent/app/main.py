@@ -909,8 +909,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                 # 실행마다 상한 카운터와 결과를 초기화한다 (messages 는 체크포인트에서 이어 붙는다)
                 # 범위 안내: 위임이면 묻는 사람의 권한, Slack 질문이면 봇 권한 (알림 조사는 묻는 사람이 없으므로 붙이지 않는다)
                 scope_note = note(body.delegation.scope) if body.delegation is not None else (None if body.alert else note_bot(toolbox.scope, kubescope="kubescope" in settings.mcp_targets()))
-                question = f"{scope_note}\n{body.question}" if scope_note else body.question
-                inp = {"question": question, "mode": body.mode, "answer": None, "alert": body.alert, "history": body.history, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
+                inp = {"question": body.question, "scope_note": scope_note, "mode": body.mode, "answer": None, "alert": body.alert, "history": body.history, "started": time.time(), "llm_calls": 0, "tool_calls": 0, "cost_usd": 0.0, "stopped_by": None, "report": None, "finishing": False}
                 out = await state.graph.ainvoke(inp, config={"configurable": {"thread_id": body.thread_id}, "recursion_limit": 60}, context=ctx)
                 stopped = out.get("stopped_by") or "done"
                 # 이번 요청만이 아니라 이 스레드가 지금까지 읽은 것 전부 (대화에 남아 있으므로)
@@ -927,7 +926,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                     try:
                         incident = await state.incidents.record(
                             thread_id=body.thread_id, question=body.question, alert=body.alert, report=out.get("report"),
-                            trace=tool_trace(out.get("messages") or [], out.get("tool_calls", 0) + 1),
+                            trace=tool_trace(out.get("messages") or []),
                             timeline=(timeline := await snapshot(toolbox, body.alert)), stopped_by=stopped,
                             tool_calls=out.get("tool_calls", 0), cost_usd=usage.cost_usd)
                         # 색인(임베딩)은 다음 조사를 위한 것이라 이 보고가 기다리지 않는다
@@ -958,8 +957,8 @@ async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report:
     if not settings.runbook_ingest_url or token is None:
         return
     labels = ((body.alert or {}).get("alerts") or [{}])[0].get("labels") or {}
-    doc = search_document(incident["incident_id"], incident["report_no"], labels.get("alertname"), labels.get("namespace") or "-", report, body.question, timeline,
-                          pod=labels.get("pod"), suspicious=suspicious, security=labels.get("category") == "security")
+    doc = search_document(incident["incident_id"], incident["report_no"], labels.get("alertname"), incident["namespace"], report, body.question, timeline,
+                          pod=labels.get("pod"), suspicious=suspicious, security=incident["category"] == "security")
     try:
         async with httpx2.AsyncClient(timeout=20) as client:
             r = await client.post(settings.runbook_ingest_url, json=doc, headers={"Authorization": f"Bearer {token.get_secret_value()}"})

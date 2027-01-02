@@ -76,3 +76,8 @@ def test_short_threads_are_left_alone():
 def test_repeated_calls_count_only_this_turn_and_only_successes():
     msgs = [_user("앞"), *_call("a", args={"x": 1}), _user("지금"), *_call("b", args={"y": 2, "x": 1}), *_call("c", args={"z": 1}, error=True)]
     assert repeated(msgs) == {call_key("loki__search_logs", {"x": 1, "y": 2})}
+
+
+def test_question_stored_with_a_scope_note_is_still_recognised():
+    thread = [{"role": "user", "content": "요청 종류: 질문\n\n질문: [조회 범위 — 봇 권한. 리소스: demo.]\n파드 몇 개야?"}]
+    assert unseen("사람(01-02 14:01): 파드 몇 개야?", thread) is None

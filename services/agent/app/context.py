@@ -63,7 +63,12 @@ def _said(messages: list[dict[str, Any]]) -> tuple[set[tuple[str, str]], list[st
 
 def _asked(body: str, questions: list[str]) -> bool:
     """앞의 질문인가. 짧은 말("응", "재시작")은 다른 질문의 앞부분일 수 있어 통째로 같아야 한다."""
-    return any(body == _norm(q.split("\n\n")[0]) or (len(body) >= 12 and _norm(q).startswith(body)) for q in questions)
+    for q in questions:
+        if q.startswith("[조회 범위"):  # 전에는 범위 안내를 질문 앞줄에 붙여 저장했다
+            q = q.partition("\n")[2]
+        if body == _norm(q.split("\n\n")[0]) or (len(body) >= 12 and _norm(q).startswith(body)):
+            return True
+    return False
 
 
 def unseen(history: str | None, messages: list[dict[str, Any]]) -> str | None:
