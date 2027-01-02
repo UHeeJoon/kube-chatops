@@ -239,7 +239,19 @@ pub async fn lookup(
 ///
 /// "가장 최근 장애가 뭐였나" 는 비슷한 글 찾기로 답할 수 없다 (11-28: 질문과 글이 닮은 옛 사건을 "최근" 이라고 답했다).
 /// 문제 없음(ok)으로 끝난 조사는 장애가 아니므로 뺀다.
-pub async fn recent(pool: &PgPool, limit: i64, namespaces: Option<&[String]>) -> Result<Vec<Related>> {
+/// `hours` 를 주면 그 안에 보고가 있던 사건만. 함께 주는 수는 돌려준 것이 아니라 조건에 맞는 사건 전체다 ("오늘 몇 건" 에 답하려고).
+pub async fn recent(pool: &PgPool, limit: i64, hours: Option<i32>, namespaces: Option<&[String]>) -> Result<(i64, Vec<Related>)> {
+    let total: i64 = sqlx::query(
+        "select count(distinct coalesce(d.meta->>'incident_id', 'doc-' || d.id)) from documents d
+         where d.kind = 'incident' and coalesce(d.meta->>'severity', '') <> 'ok'
+           and ($1::text[] is null or d.meta->>'namespace' = any($1))
+           and ($2::int is null or d.updated_at > now() - make_interval(hours => $2))",
+    )
+    .bind(namespaces)
+    .bind(hours)
+    .fetch_one(pool)
+    .await?
+    .get(0);
     let rows = sqlx::query_as::<_, Related>(
         "select document_id, title, source, meta, recorded_at, reports, ongoing from (
            select distinct on (inc) id as document_id, title, source, meta, updated_at,
@@ -248,7 +260,8 @@ pub async fn recent(pool: &PgPool, limit: i64, namespaces: Option<&[String]>) ->
                   max(updated_at) over (partition by inc) > now() - make_interval(mins => $2) as ongoing
            from (select d.*, coalesce(d.meta->>'incident_id', 'doc-' || d.id) as inc from documents d
                  where d.kind = 'incident' and coalesce(d.meta->>'severity', '') <> 'ok'
-                   and ($3::text[] is null or d.meta->>'namespace' = any($3))) m
+                   and ($3::text[] is null or d.meta->>'namespace' = any($3))
+                   and ($4::int is null or d.updated_at > now() - make_interval(hours => $4))) m
            order by inc, updated_at desc
          ) latest
          order by updated_at desc limit $1",
@@ -256,9 +269,10 @@ pub async fn recent(pool: &PgPool, limit: i64, namespaces: Option<&[String]>) ->
     .bind(limit)
     .bind(ONGOING_MINUTES)
     .bind(namespaces)
+    .bind(hours)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok((total, rows))
 }
 
 /// 폴더에서 사라진 런북을 지운다. 남길 source 목록을 받는다.

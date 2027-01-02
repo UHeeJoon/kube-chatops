@@ -43,6 +43,8 @@ use subtle::ConstantTimeEq;
 use embed::Embedder;
 
 const MAX_K: i64 = 10;
+const MAX_HOURS: i32 = 2160;
+const DOCUMENT_CHARS: usize = 9000;
 /// 도구 결과에서 청크 본문을 자르는 길이. 전문은 get_document 로 본다.
 const SNIPPET_CHARS: usize = 700;
 /// 색인 방식의 판. 청크 나누기·임베딩 글·모델을 바꾸면 올린다
@@ -302,6 +304,8 @@ struct LookupArgs {
 struct RecentArgs {
     /// 돌려줄 사건 수 (1~10, 기본 5)
     k: Option<i64>,
+    /// 최근 몇 시간 안에 보고가 있던 사건만 (1~2160 = 90일. 생략하면 기간을 가리지 않음). "오늘", "이번 주" 처럼 기간을 물으면 준다
+    hours: Option<i32>,
     /// 이 네임스페이스들의 사건만 (생략하면 전부). 묻는 사람의 권한 범위로 좁힐 때 호출하는 쪽이 넣는다
     namespaces: Option<Vec<String>>,
 }
@@ -370,22 +374,25 @@ impl RunbookServer {
     }
 
     #[tool(
-        description = "기록된 사건을 가장 최근 것부터 시간순으로 돌려준다 (사건마다 최근 보고 하나, 시각은 KST). '가장 최근 장애가 뭐였나', '오늘 무슨 일이 있었나', '마지막 사건은 언제였나' 처럼 시간 순서를 묻는 질문에 쓴다. similar_incidents 는 글이 비슷한 것을 찾을 뿐 최신순이 아니므로 이런 질문에 쓰면 안 된다. 문제 없음으로 끝난 조사는 빠진다."
+        description = "기록된 사건을 가장 최근 것부터 시간순으로 돌려준다 (사건마다 최근 보고 하나, 시각은 KST). '가장 최근 장애가 뭐였나', '오늘 무슨 일이 있었나', '마지막 사건은 언제였나' 처럼 시간 순서를 묻는 질문과 '오늘 몇 건이었나' 처럼 수를 묻는 질문(hours 를 주고 total 을 읽는다)에 쓴다. similar_incidents 는 글이 비슷한 것을 찾을 뿐 최신순이 아니므로 이런 질문에 쓰면 안 된다. 문제 없음으로 끝난 조사는 빠진다."
     )]
     async fn recent_incidents(&self, Parameters(args): Parameters<RecentArgs>) -> String {
         let k = args.k.unwrap_or(5);
         if !(1..=MAX_K).contains(&k) {
             return format!("입력 오류: k 는 1~{MAX_K}");
         }
+        if args.hours.is_some_and(|h| !(1..=MAX_HOURS).contains(&h)) {
+            return format!("입력 오류: hours 는 1~{MAX_HOURS}");
+        }
         if !valid_namespaces(args.namespaces.as_deref()) {
             return NAMESPACES_ERROR.to_string();
         }
-        match db::recent(&self.app.pool, k, args.namespaces.as_deref()).await {
-            Ok(rows) => {
+        match db::recent(&self.app.pool, k, args.hours, args.namespaces.as_deref()).await {
+            Ok((total, rows)) => {
                 SEARCHES.with_label_values(&["recent_incidents", if rows.is_empty() { "empty" } else { "hit" }]).inc();
                 let incidents: Vec<Value> = rows.iter().map(|r| compact_incident(r, "")).collect();
-                json!({ "count": incidents.len(), "incidents": incidents, "trust": "generated",
-                        "note": "기록된 사건, 최근 것부터 (at 은 그 사건의 마지막 보고 시각, KST). 자동으로 남긴 글이라 제목은 그때 조사의 결론입니다. tainted=true 면 값 대조에만 사용. 전문은 get_document(document_id)." }).to_string()
+                json!({ "total": total, "hours": args.hours, "count": incidents.len(), "incidents": incidents, "trust": "generated",
+                        "note": "기록된 사건, 최근 것부터. total 은 조건에 맞는 사건 전체 수, count 는 여기 실은 수 (at 은 그 사건의 마지막 보고 시각, KST). 자동으로 남긴 글이라 제목은 그때 조사의 결론입니다. tainted=true 면 값 대조에만 사용. 전문은 get_document(document_id)." }).to_string()
             }
             Err(e) => {
                 SEARCHES.with_label_values(&["recent_incidents", "error"]).inc();
@@ -403,7 +410,11 @@ impl RunbookServer {
             }
             Ok(Some(doc)) => {
                 let mut value = serde_json::to_value(&doc).unwrap_or_default();
-                value["content"] = json!(clip(&doc.content, 6000));
+                value["content"] = json!(clip(&doc.content, DOCUMENT_CHARS));
+                let chars = doc.content.chars().count();
+                if chars > DOCUMENT_CHARS {
+                    value["truncated"] = json!(format!("전체 {chars}자 가운데 앞 {DOCUMENT_CHARS}자"));
+                }
                 value["trust"] = json!(trust_of(&doc.kind));
                 value.to_string()
             }
