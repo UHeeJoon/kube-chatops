@@ -120,9 +120,12 @@ impl Slack {
         self.call("conversations.history", &self.bot_token, Body::Form(form)).await
     }
 
-    /// 스레드 하나의 글 (처음 글 포함, 오래된 순). 권한은 history 와 같다 (channels:history, groups:history).
-    pub async fn replies(&self, channel: &str, thread_ts: &str, limit: u32) -> Result<Value, SlackError> {
-        let form = vec![("channel", channel.to_string()), ("ts", thread_ts.to_string()), ("limit", limit.to_string())];
+    /// 스레드 하나의 글 한 쪽 (처음 글 포함, 오래된 순. 다음 쪽은 응답의 `response_metadata.next_cursor`). 권한은 history 와 같다 (channels:history, groups:history).
+    pub async fn replies(&self, channel: &str, thread_ts: &str, limit: u32, cursor: Option<&str>) -> Result<Value, SlackError> {
+        let mut form = vec![("channel", channel.to_string()), ("ts", thread_ts.to_string()), ("limit", limit.to_string())];
+        if let Some(c) = cursor {
+            form.push(("cursor", c.to_string()));
+        }
         self.call("conversations.replies", &self.bot_token, Body::Form(form)).await
     }
 }

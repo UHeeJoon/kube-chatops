@@ -6,6 +6,8 @@
 
 use std::sync::LazyLock;
 
+use jiff::Timestamp;
+use jiff::tz::{Offset, TimeZone};
 use regex::Regex;
 use serde_json::Value;
 
@@ -81,7 +83,7 @@ pub fn message_text(msg: &Value) -> String {
     py::take(py::strip(&py::collapse_spaces(&joined)), MAX_ONE)
 }
 
-/// `conversations.replies` 의 글들 → `봇: …` / `사람: …` 줄. 지금 글(current_ts)과 그 뒤 글은 뺀다. 앞 글이 없으면 None.
+/// `conversations.replies` 의 글들 → `봇(01-02 14:03): …` / `사람(…): …` 줄 (한국 시각. 어느 일이 먼저였는지, 조회 시각과 견주려면 있어야 한다). 지금 글(current_ts)과 그 뒤 글은 뺀다. 앞 글이 없으면 None.
 pub fn history_text(messages: &[Value], current_ts: &str) -> Option<String> {
     let lines: Vec<String> = messages
         .iter()
@@ -96,13 +98,22 @@ pub fn history_text(messages: &[Value], current_ts: &str) -> Option<String> {
             } else {
                 "사람"
             };
-            Some(format!("{who}: {text}"))
+            Some(format!("{who}{}: {text}", posted_at(m)))
         })
         .collect();
     if lines.is_empty() {
         return None;
     }
     Some(fit(&lines, MAX_CHARS))
+}
+
+/// 글을 올린 시각 `(01-02 14:03)`. 읽지 못하면 빈 글.
+fn posted_at(m: &Value) -> String {
+    let secs = m.get("ts").and_then(Value::as_str).and_then(|ts| ts.split('.').next()).and_then(|s| s.parse::<i64>().ok());
+    match secs.and_then(|s| Timestamp::from_second(s).ok()) {
+        Some(t) => t.to_zoned_datetime(TimeZone::fixed(Offset::constant(9))).strftime("(%m-%d %H:%M)").to_string(),
+        None => String::new(),
+    }
 }
 
 /// Slack ts("1797516107.956069")끼리 비교. 숫자로 읽지 못하면 글자 비교.
@@ -158,9 +169,9 @@ mod tests {
             json!({"ts": "100.3", "user": "U123", "text": "<@UBOT> 그럼 한도 올리면 돼?"}),
         ];
         let Some(h) = history_text(&msgs, "100.3") else { panic!("앞 글이 있어야 한다") };
-        assert!(h.starts_with("봇: "), "{h}");
+        assert!(h.starts_with("봇(01-01 09:01): "), "{h}");
         assert!(h.contains("재시작:* 5회") && h.contains("demo/demo-app"), "{h}");
-        assert!(h.contains("사람: OOM 같은데"), "{h}");
+        assert!(h.contains("사람(01-01 09:01): OOM 같은데"), "{h}");
         assert!(!h.contains("한도 올리면"), "지금 글은 빠진다: {h}");
         assert!(!h.contains("U123") && !h.contains("U999"), "사람 ID 는 넣지 않는다: {h}");
     }
@@ -179,7 +190,7 @@ mod tests {
         }
         let Some(h) = history_text(&msgs, "999.0") else { panic!("앞 글이 있어야 한다") };
         assert!(py::char_len(&h) <= MAX_CHARS, "{}", py::char_len(&h));
-        assert!(h.starts_with("봇: 알림 첫 글"));
+        assert!(h.starts_with("봇(01-01 09:00): 알림 첫 글"));
         assert!(h.contains("글 199"));
         assert!(h.contains("생략"));
     }

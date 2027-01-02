@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -78,10 +79,8 @@ def _parse_by_pod(body: dict) -> dict[str, float | None]:
 async def _pods_now(at: int) -> dict | None:
     """마지막 분의 파드별 값을 모델로 채점한다. 실패해도 도구 전체를 실패시키지 않는다 (서비스 합계 판정이 본래의 답이다)."""
     try:
-        series = {}
-        for name, q in POD_QUERIES.items():
-            resp = await prom.get("/api/v1/query", params={"query": q, "time": at, "timeout": "20s"})
-            series[name] = _parse_by_pod(resp.json())
+        found = await asyncio.gather(*(prom.get("/api/v1/query", params={"query": q, "time": at, "timeout": "20s"}) for q in POD_QUERIES.values()))
+        series = {name: _parse_by_pod(resp.json()) for name, resp in zip(POD_QUERIES, found)}
         rows = pod_rows(series)
         if len(rows) < 2:
             return None
@@ -148,7 +147,7 @@ async def detect_anomalies(minutes: int = 60) -> str:
         raise ToolInputError(f"minutes 는 5~{MAX_MINUTES} 사이여야 합니다")
     end = int(time.time()) // STEP * STEP
     start = end - minutes * STEP
-    series = {name: await _range(q, start, end) for name, q in FEATURE_QUERIES.items()}
+    series = dict(zip(FEATURE_QUERIES, await asyncio.gather(*(_range(q, start, end) for q in FEATURE_QUERIES.values()))))
     stamps = sorted(series["rps"])
     if not stamps:
         return to_json({"status": "no_data", "message": "최근 demo 요청 지표가 없다 (수집 중단 또는 트래픽 없음)"})

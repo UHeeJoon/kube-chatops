@@ -271,3 +271,34 @@ async fn socket_mode_acks_forwards_and_reconnects() {
     assert!(calls.iter().filter(|(m, _)| m == "apps.connections.open").count() >= 2, "{calls:?}");
     assert!(calls.iter().any(|(m, b)| m == "reactions.add" && b.contains("eyes")), "{calls:?}");
 }
+
+/// 쪽마다 글 하나씩, 세 쪽짜리 스레드를 주는 가짜 Slack. 네 번째 쪽부터는 오류.
+async fn paged_replies(axum::extract::Path(method): axum::extract::Path<String>, body: Bytes) -> axum::Json<Value> {
+    let body = String::from_utf8_lossy(&body).to_string();
+    axum::Json(match (method.as_str(), body.contains("cursor=p2"), body.contains("cursor=p3")) {
+        ("conversations.replies", false, false) => {
+            json!({"ok": true, "messages": [{"ts": "1.0", "bot_id": "B", "text": "알림 첫 글"}], "response_metadata": {"next_cursor": "p2"}})
+        }
+        ("conversations.replies", true, _) => {
+            json!({"ok": true, "messages": [{"ts": "2.0", "user": "U", "text": "가운데 글"}], "response_metadata": {"next_cursor": "p3"}})
+        }
+        ("conversations.replies", _, true) => {
+            json!({"ok": true, "messages": [{"ts": "3.0", "bot_id": "B", "text": "승인되어 재시작함"}], "response_metadata": {"next_cursor": ""}})
+        }
+        _ => json!({"ok": true}),
+    })
+}
+
+#[tokio::test]
+async fn long_thread_is_read_to_the_latest_message() {
+    let (n8n_url, n8n) = fake_n8n(&[], Duration::ZERO).await;
+    let api = serve(Router::new().route("/api/{method}", post(paged_replies))).await;
+    let app = app(config(&n8n_url, &format!("{api}/api")));
+    let event =
+        json!({"type": "app_mention", "channel": "C1", "ts": "4.0", "thread_ts": "1.0", "user": "U1", "text": "<@UBOT> 이제 됐어?"});
+    chat_gateway::events::on_event(app, event).await;
+    let hits = n8n.hits.lock().unwrap().clone();
+    let history = hits[0]["thread_history"].as_str().unwrap();
+    let at = |s: &str| history.find(s).unwrap_or_else(|| panic!("{s} 가 없다: {history}"));
+    assert!(at("알림 첫 글") < at("가운데 글") && at("가운데 글") < at("승인되어 재시작함"), "{history}");
+}
