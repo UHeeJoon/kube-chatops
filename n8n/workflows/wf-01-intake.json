@@ -119,7 +119,7 @@
       ],
       "parameters": {
         "method": "GET",
-        "url": "={{ (() => { const m = String($json.text ?? '').match(/\\d+/); return '__KC_AGENT_URL__/incidents' + (m ? '/' + m[0] : '?limit=10'); })() }}",
+        "url": "={{ (() => { const m = String($json.text ?? '').match(/\\d+/); const scope = $json.delegation?.scope; const ns = scope || $json.platform === 'kubescope' ? 'namespaces=' + encodeURIComponent((Array.isArray(scope?.namespaces) ? scope.namespaces : []).join(',')) : ''; return '__KC_AGENT_URL__/incidents' + (m ? '/' + m[0] + (ns && '?' + ns) : '?limit=10' + (ns && '&' + ns)); })() }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {

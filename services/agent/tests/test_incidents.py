@@ -58,6 +58,15 @@ def test_milder_report_keeps_the_title():
     assert (saved["title"], saved["severity"], saved["report_count"]) == ("주문의 30% 실패", "critical", 2)
 
 
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_list_keeps_to_the_given_namespaces():
+    async def go(inc):
+        await _save(inc, "t1", "warning", "오류", ALERT)
+        return [len(await inc.list(10, ns)) for ns in (None, ["shop"], ["other"], [])]
+
+    assert _run(go) == [1, 1, 0, 0]
+
+
 def test_trace_covers_only_this_request():
     def turn(i, name):
         return [{"role": "user", "content": f"요청 종류: 조사\n\n질문: {i}"},
@@ -67,3 +76,27 @@ def test_trace_covers_only_this_request():
     got = tool_trace([*turn("1", "k8s__get_events"), *turn("2", "loki__search_logs"), {"role": "assistant", "content": [
         {"type": "tool_use", "id": "9", "name": "submit_report", "input": {}}, {"type": "tool_use", "id": "8", "name": "submit_handoff", "input": {}}]}])
     assert got == [{"tool": "loki__search_logs", "args": {}, "result": "ok"}]
+
+
+def test_incident_endpoints_hide_what_is_out_of_scope():
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.main import incidents_get, incidents_list
+
+    class Fake:
+        async def get(self, _id):
+            return {"id": 1, "namespace": "shop", "title": "t", "opened_at": None, "last_at": None, "source": "alert", "report_count": 0, "cost_usd": 0.0, "reports": []}
+
+        async def list(self, limit, namespaces):
+            return [{"id": 1, "title": "<!channel> 확인"}] if namespaces is None else []
+
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(incidents=Fake())))
+    assert asyncio.run(incidents_get(1, req, None))["incident"]["id"] == asyncio.run(incidents_get(1, req, "pay,shop"))["incident"]["id"] == 1
+    for ns in ("pay", ""):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(incidents_get(1, req, ns))
+        assert e.value.status_code == 404
+    assert "<!channel>" not in asyncio.run(incidents_list(req, 10, None))["incidents"][0]["title"]
+    assert asyncio.run(incidents_list(req, 10, ""))["incidents"] == []

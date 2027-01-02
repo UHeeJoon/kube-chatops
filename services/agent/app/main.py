@@ -967,15 +967,22 @@ async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report:
         log.warning("사건 색인 실패 incident=%s: %s: %s", incident["incident_id"], type(e).__name__, e)
 
 
+def split_namespaces(value: str | None) -> list[str] | None:
+    """사건 조회의 범위. 묻는 사람의 권한을 아는 쪽(n8n)이 쉼표로 이어 보낸다. 없으면 거르지 않고, 빈 값이면 아무것도 보이지 않는다."""
+    return None if value is None else [n.strip() for n in value.split(",") if n.strip()]
+
+
 @app.get("/incidents", dependencies=[Depends(require_token)])
-async def incidents_list(request: Request, limit: int = 10) -> dict:
-    return {"incidents": await request.app.state.incidents.list(max(1, min(limit, 50)))}
+async def incidents_list(request: Request, limit: int = 10, namespaces: str | None = None) -> dict:
+    rows = await request.app.state.incidents.list(max(1, min(limit, 50)), split_namespaces(namespaces))
+    return {"incidents": [{**r, "title": clean_text(r["title"])} for r in rows]}
 
 
 @app.get("/incidents/{incident_id}", dependencies=[Depends(require_token)])
-async def incidents_get(incident_id: int, request: Request) -> dict:
+async def incidents_get(incident_id: int, request: Request, namespaces: str | None = None) -> dict:
     inc = await request.app.state.incidents.get(incident_id)
-    if inc is None:
+    allowed = split_namespaces(namespaces)
+    if inc is None or (allowed is not None and inc["namespace"] not in allowed):  # 범위 밖은 있다는 것도 알리지 않는다
         raise HTTPException(404, f"사건 #{incident_id} 이 없습니다")
     # Slack 으로 나가는 글이다. 사건 기록에는 요청 주소 같은 공격자가 만든 글이 원문으로 들어 있으므로 조사 보고와 같은 정리를 거친다
     return {"incident": inc, "markdown": clean_text(to_markdown(inc))}

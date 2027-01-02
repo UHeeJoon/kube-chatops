@@ -296,6 +296,13 @@ assert(run(prep, other)[0].json.quarantine === null, '네임스페이스 형식�
   const ks = { platform: 'kubescope', type: 'message', user_id: 'kubescope:u1', channel_id: 'kubescope', thread_id: '12', text: 'demo-app 왜 재시작해?' };
   let o = run(codeOf(intake, '준비'), { body: ks })[0].json;
   assert(o.role === 'viewer' && o.mode === 'route', 'KubeScope 질문: viewer 로 받아 분류');
+  // 사건 조회는 LLM 을 거치지 않으므로 묻는 사람의 네임스페이스를 주소에 붙여 agent 가 거르게 한다
+  const url = j => new Function('$json', `return ${intake.nodes.find(n => n.name === '사건 기록').parameters.url.slice(3, -2)}`)(j);
+  assert(run(codeOf(intake, '준비'), { body: { ...ks, text: '사건 12' } })[0].json.mode === 'incident', 'KubeScope 사건 조회');
+  assert(url({ ...ks, text: '사건 12', delegation: { scope: { namespaces: ['shop', 'pay'] } } }).endsWith('/incidents/12?namespaces=shop%2Cpay'), '사건 하나: 볼 수 있는 네임스페이스만');
+  assert(url({ ...ks, text: '사건 목록' }).endsWith('/incidents?limit=10&namespaces='), 'KubeScope 인데 범위가 없으면 아무것도 보이지 않음');
+  assert(url({ platform: 'slack', text: '사건 목록', delegation: { scope: { namespaces: ['shop'] } } }).endsWith('?limit=10&namespaces=shop'), '계정을 이은 Slack: 그 사람의 범위');
+  assert(url({ platform: 'slack', text: '사건 12', delegation: null }).endsWith('/incidents/12'), 'Slack: 봇의 사건 기록 그대로');
   o = run(codeOf(intake, '준비'), { body: { ...ks, platform: 'slack', user_id: 'U_UNKNOWN' } })[0].json;
   assert(o.role === 'none', 'Slack 의 모르는 사람은 그대로 거절');
   o = run(codeOf(intake, '다음 단계'), { statusCode: 200, body: { intent: 'investigate' } }, { '준비': { ...ks, role: 'viewer' } })[0].json;
