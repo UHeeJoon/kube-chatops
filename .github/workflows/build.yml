@@ -31,6 +31,9 @@ jobs:
 
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # 마지막으로 성공한 빌드 찾기
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       any: ${{ steps.find.outputs.any }}
@@ -40,9 +43,15 @@ jobs:
           fetch-depth: 0
       - id: find
         env:
-          BEFORE: ${{ github.event.before }}
+          PUSHED_FROM: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
           ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.all }}
         run: |
+          # 바로 앞 push 가 아니라 마지막으로 성공한 빌드와 비교한다. 연달아 병합하면 기다리던 빌드는 취소되는데,
+          # 앞 push 와만 비교하면 그 사이에 바뀐 서비스의 이미지가 만들어지지 않는다 (실패한 빌드도 마찬가지)
+          BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?branch=$GITHUB_REF_NAME&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
+          BEFORE=${BEFORE:-$PUSHED_FROM}
+          echo "비교 기준: $BEFORE"
           all=$(for d in services/*/ demo/*/ ml/*/; do d=${d%/}; if [ -f "$d/Dockerfile" ]; then echo "$d"; fi; done)
           if [ "$ALL" = "true" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
              || git diff --name-only "$BEFORE" HEAD | grep -q '^.github/workflows/build.yml$'; then
