@@ -22,8 +22,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::common::{
-    Counts, MAX_BODY_BYTES, Metrics, Scope, Text, ToolError, ToolResult, cut, cut_cow, default_namespace, instrumented, now_nanos, opt_str,
-    parse, read_capped, to_json,
+    Counts, MAX_BODY_BYTES, Metrics, Scope, Text, ToolError, ToolResult, cut, default_namespace, end_time, instrumented, opt_str, parse,
+    read_capped, to_json_rows, utc_millis,
 };
 
 pub const TOOLS: [&str; 5] = ["search_logs", "error_summary", "security_events", "waf_blocks", "runtime_judgements"];
@@ -32,6 +32,9 @@ const MAX_LINE_CHARS: usize = 600;
 /// 보안 도구가 한 번에 읽는 최대 줄 수 (집계는 이 안에서)
 const SECURITY_SCAN_LINES: usize = 2000;
 const MAX_GROUPS: usize = 20;
+/// 로그 검색이 묶음을 세려고 읽는 줄 수. 돌려줄 줄 수만 읽으면 횟수가 그 안에서만 세져 실제보다 적게 나온다
+const SEARCH_SCAN_LINES: usize = 500;
+const MAX_PODS: usize = 20;
 /// 점수 합산·결과 규칙 (공격 종류가 아니다)
 const CORAZA_SKIP_RULES: [&str; 4] = ["949110", "980170", "959100", "980140"];
 
@@ -95,10 +98,13 @@ pub struct SearchArgs {
     #[serde(default = "thirty", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub minutes: i64,
-    /// 최대 줄 수 (최대 100)
+    /// 돌려줄 묶음 수 (최대 20, 더 크게 줘도 20)
     #[serde(default = "fifty", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub limit: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -110,6 +116,9 @@ pub struct SummaryArgs {
     #[serde(default = "thirty", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub minutes: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -128,6 +137,9 @@ pub struct SecurityArgs {
     #[serde(default = "twenty", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub limit: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -140,6 +152,9 @@ pub struct WafArgs {
     #[serde(default = "ten", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub limit: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -158,6 +173,9 @@ pub struct JudgeArgs {
     #[serde(default = "ten", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub limit: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 fn thirty() -> i64 {
@@ -280,7 +298,7 @@ struct Group<'a> {
 ///
 /// 로그 50줄은 대개 같은 오류의 반복이다 (11-28 측정: 한 번에 최대 8,800자). 모델에게 필요한 것은
 /// "어떤 줄이 몇 번, 언제부터 언제까지, 어느 파드에서" 다. rows 는 최근 것부터 정렬돼 있다.
-fn group_lines<'a>(digits: &Regex, rows: &[Row<'a>], max_groups: usize) -> Vec<Group<'a>> {
+fn group_lines<'a>(digits: &Regex, rows: &[Row<'a>]) -> Vec<Group<'a>> {
     let mut index: HashMap<Cow<'a, str>, usize> = HashMap::new();
     let mut groups: Vec<Group<'a>> = Vec::new();
     for r in rows {
@@ -296,7 +314,6 @@ fn group_lines<'a>(digits: &Regex, rows: &[Row<'a>], max_groups: usize) -> Vec<G
         index.insert(key, groups.len());
         groups.push(Group { line: r.line, count: 1, last_ts: r.ts, first_ts: None, pods: vec![r.pod] });
     }
-    groups.truncate(max_groups);
     groups
 }
 
@@ -462,7 +479,7 @@ fn attempts<'a>(s: &'a Streams<'a>, namespace: &str, pod: Option<&str>) -> Vec<A
             ev.process.pod.unwrap_or(PodInfo { namespace: None, name: None, workload: None, container: None });
         index.insert(key, out.len());
         out.push(Attempt {
-            time: cut_cow(take(doc.time).unwrap_or_default(), 23),
+            time: utc_millis(opt_str(&doc.time).unwrap_or("")).into(),
             pod: take(name),
             workload: take(workload),
             container: container.and_then(|c| take(c.name)),
@@ -698,10 +715,14 @@ fn waf_json(coraza_rule: &Regex, blocked: &Streams<'_>, limited: &Streams<'_>, m
         v.rules.top(12);
         v.user_agents.top(3);
     }
-    to_json(&serde_json::json!({
-        "minutes": minutes, "total_blocked": total, "total_rate_limited": total_limited, "distinct_ips": distinct,
-        "truncated": total >= SECURITY_SCAN_LINES || total_limited >= SECURITY_SCAN_LINES, "by_ip": by_ip,
-    }))
+    to_json_rows(
+        serde_json::json!({
+            "minutes": minutes, "total_blocked": total, "total_rate_limited": total_limited, "distinct_ips": distinct,
+            "truncated": blocked.scanned() >= SECURITY_SCAN_LINES || limited.scanned() >= SECURITY_SCAN_LINES,
+        }),
+        "by_ip",
+        &by_ip,
+    )
 }
 
 // ---------- 런타임 판단 ----------
@@ -781,15 +802,15 @@ fn judgements(s: &Streams<'_>, namespace: &str, pod: Option<&str>) -> Vec<Judgem
             .unwrap_or_default();
         let get = |k: &str| doc.get(k).cloned().unwrap_or(Value::Null);
         let row = Judgement {
-            updated_at: cut(&vstr(updated), 23).to_owned(),
-            flagged_at: cut(&vstr(doc.get("flaggedAt")), 23).to_owned(),
+            updated_at: utc_millis(&vstr(updated)),
+            flagged_at: utc_millis(&vstr(doc.get("flaggedAt"))),
             level: get("level"),
             score: get("score"),
             pod: get("pod"),
             workload: get("workload"),
             entry: get("entry"),
             session: cut(&vstr(doc.get("id")), 80).to_owned(),
-            started: cut(&vstr(doc.get("started")), 23).to_owned(),
+            started: utc_millis(&vstr(doc.get("started"))),
             security_test: truthy(doc.get("securityTest")),
             reasons,
             commands,
@@ -878,6 +899,25 @@ fn limit_in(limit: i64, most: i64, name: &str) -> Result<usize, ToolError> {
     }
 }
 
+/// 묶음으로 센 검색 결과. 다 읽지 못했으면(truncated) 횟수는 최근 줄만의 것이라고 적는다.
+fn search_json(digits: &Regex, body: &[u8], minutes: i64, limit: usize) -> ToolResult {
+    let streams: Streams = parse(body, "Loki")?;
+    let rows = rows(&streams, SEARCH_SCAN_LINES);
+    let mut groups = group_lines(digits, &rows);
+    let distinct = groups.len();
+    groups.truncate(limit.min(MAX_GROUPS));
+    let mut head = serde_json::json!({ "minutes": minutes, "scanned_lines": rows.len(), "distinct": distinct, "shown": groups.len() });
+    if streams.scanned() >= SEARCH_SCAN_LINES
+        && let Some(o) = head.as_object_mut()
+    {
+        o.insert("truncated".into(), true.into());
+        // 줄은 최신순이라 마지막 것이 읽은 범위의 시작이다
+        o.insert("first_ts".into(), rows.last().map(|r| r.ts).into());
+        o.insert("note".into(), "줄이 많아 first_ts 뒤의 것만 셈. 전체 횟수는 error_summary 로".into());
+    }
+    to_json_rows(head, "lines", &groups)
+}
+
 #[tool_router]
 impl Loki {
     pub fn new(http: reqwest::Client, config: LokiConfig, scope: Scope, metrics: Arc<Metrics>) -> Result<Self, regex::Error> {
@@ -930,11 +970,11 @@ impl Loki {
         }
     }
 
-    fn window(&self, minutes: i64, most: i64) -> Result<(String, String), ToolError> {
+    fn window(&self, minutes: i64, most: i64, end: Option<&str>) -> Result<(String, String), ToolError> {
         if !(1..=most).contains(&minutes) {
             return Err(ToolError::input(format!("minutes 는 1~{most} 사이여야 합니다")));
         }
-        let end = now_nanos();
+        let end = end_time(end)?.timestamp_nanos_opt().unwrap_or(0);
         Ok((end.saturating_sub(minutes.saturating_mul(60_000_000_000)).to_string(), end.to_string()))
     }
 
@@ -973,16 +1013,13 @@ impl Loki {
         if a.errors_only {
             query.push_str(&format!(" |~ {}", quote(ERROR_PATTERN)));
         }
-        let (start, end) = self.window(a.minutes, self.inner.config.max_range_minutes)?;
-        let body = self.range(&query, &start, &end, limit).await?;
-        let streams: Streams = parse(&body, "Loki")?;
-        let rows = rows(&streams, limit);
-        let groups = group_lines(&self.inner.re.digits, &rows, MAX_GROUPS);
-        to_json(&serde_json::json!({ "scanned_lines": rows.len(), "distinct": groups.len(), "lines": groups }))
+        let (start, end) = self.window(a.minutes, self.inner.config.max_range_minutes, a.end.as_deref())?;
+        let body = self.range(&query, &start, &end, SEARCH_SCAN_LINES).await?;
+        search_json(&self.inner.re.digits, &body, a.minutes, limit)
     }
 
     async fn summary(&self, a: &SummaryArgs) -> ToolResult {
-        let (start, end) = self.window(a.minutes, self.inner.config.max_range_minutes)?;
+        let (start, end) = self.window(a.minutes, self.inner.config.max_range_minutes, a.end.as_deref())?;
         let selector = self.selector(&a.namespace, None)?;
         let counts_query = format!("sum by (pod) (count_over_time({selector} |~ {} [{}m]))", quote(ERROR_PATTERN), a.minutes);
         let body = self.get("query", &[("query", &counts_query), ("time", &end)]).await?;
@@ -998,6 +1035,7 @@ impl Loki {
             }
         }
         per_service.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let total = per_service.len();
         per_service.truncate(10);
         // 서비스별 예시는 동시에 묻는다 (최대 10개)
         let (start, end) = (&start, &end);
@@ -1019,7 +1057,11 @@ impl Loki {
                 serde_json::json!({ "service": svc, "error_lines": n, "examples": examples })
             })
             .collect();
-        to_json(&serde_json::json!({ "namespace": a.namespace, "minutes": a.minutes, "services": services }))
+        to_json_rows(
+            serde_json::json!({ "namespace": a.namespace, "minutes": a.minutes, "services_with_errors": total }),
+            "services",
+            &services,
+        )
     }
 
     async fn security(&self, a: &SecurityArgs) -> ToolResult {
@@ -1031,20 +1073,23 @@ impl Loki {
         if let Some(p) = pod {
             query.push_str(&format!(" |= {}", quote(&format!(r#""name":"{p}""#))));
         }
-        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes)?;
+        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes, a.end.as_deref())?;
         let body = self.range(&query, &start, &end, SECURITY_SCAN_LINES).await?;
         let streams: Streams = parse(&body, "Loki")?;
         let events = attempts(&streams, ns, pod);
-        let by_pod = attempts_by_pod(&events);
+        let mut by_pod = attempts_by_pod(&events);
+        let pods = by_pod.len();
+        by_pod.truncate(MAX_PODS);
         let recent: Vec<&Attempt> = events.iter().take(limit).collect();
-        to_json(&serde_json::json!({
-            "minutes": a.minutes, "total": events.len(), "truncated": streams.scanned() >= SECURITY_SCAN_LINES, "by_pod": by_pod, "recent": recent,
-        }))
+        let head = serde_json::json!({
+            "minutes": a.minutes, "total": events.len(), "truncated": streams.scanned() >= SECURITY_SCAN_LINES, "pods": pods, "by_pod": by_pod,
+        });
+        to_json_rows(head, "recent", &recent)
     }
 
     async fn waf(&self, a: &WafArgs) -> ToolResult {
         let limit = limit_in(a.limit, 30, "limit")?;
-        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes)?;
+        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes, a.end.as_deref())?;
         let waf = &self.inner.config.waf_selector;
         // Coraza 감사 로그: 막은 요청 하나 = JSON 한 줄 (실제 IP, 요청, 걸린 규칙 전부). 요청 수 제한(429)은 caddy-ratelimit 이 남기는 줄
         let blocked_q = format!(r#"{waf} |= "\"transaction\"""#);
@@ -1063,24 +1108,31 @@ impl Loki {
         let limit = limit_in(a.limit, 30, "limit")?;
         let pod = self.check_pod(a.pod.as_deref())?;
         let ns = self.inner.scope.check(&a.namespace)?;
-        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes)?;
+        let (start, end) = self.window(a.minutes, self.inner.config.security_max_range_minutes, a.end.as_deref())?;
         let query = judge_query(&self.inner.config.judge_selector, ns, pod);
         let body = self.range(&query, &start, &end, SECURITY_SCAN_LINES).await?;
         let streams: Streams = parse(&body, "Loki")?;
         let rows = judgements(&streams, ns, pod);
         let by_pod = judge_by_pod(&rows);
         let recent: Vec<&Judgement> = rows.iter().take(limit).collect();
-        to_json(&serde_json::json!({ "minutes": a.minutes, "total": rows.len(), "by_pod": by_pod, "recent": recent }))
+        let truncated = streams.scanned() >= SECURITY_SCAN_LINES;
+        to_json_rows(
+            serde_json::json!({ "minutes": a.minutes, "total": rows.len(), "truncated": truncated, "by_pod": by_pod }),
+            "recent",
+            &recent,
+        )
     }
 
     #[tool(
-        description = "로그를 최신순으로 검색한다.\n\n- service: Deployment 이름 (예: web). 그 Deployment 의 파드 로그만 본다\n- contains: 이 문자열이 들어간 줄만 (대소문자 구분)\n- errors_only: 오류로 보이는 줄만 (level error/critical, exception, traceback)\n- minutes: 최근 몇 분 (최대 1440 = 24시간), limit: 최대 줄 수 (최대 100)\nts 는 epoch 밀리초다. 숫자만 다른 줄은 한 묶음으로 (count, first_ts~last_ts, pods)."
+        description = "로그를 최신순으로 검색한다.\n\n- service: Deployment 이름 (예: web). 그 Deployment 의 파드 로그만 본다\n- contains: 이 문자열이 들어간 줄만 (대소문자 구분)\n- errors_only: 오류로 보이는 줄만 (level error/critical, exception, traceback)\n- minutes: 최근 몇 분 (최대 1440 = 24시간), end: 지난 일을 볼 때 그 시각, limit: 돌려줄 묶음 수 (최대 20)\n최근 500줄을 읽어 숫자만 다른 줄을 한 묶음으로 센다 (count, first_ts~last_ts, pods). distinct 는 묶음 전체 수. truncated 면 count 는 읽은 줄 안에서만 센 것이다."
     )]
     async fn search_logs(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         instrumented(&self.inner.metrics, "search_logs", &a, self.limited(1, self.search(&a))).await
     }
 
-    #[tool(description = "서비스별 오류 로그 줄 수와 최근 오류 예시(서비스당 최대 3줄)를 돌려준다. 어디서 오류가 나는지 먼저 볼 때 쓴다.")]
+    #[tool(
+        description = "서비스별 오류 로그 줄 수(기간 전체를 센 것)와 최근 오류 예시(서비스당 최대 3줄)를 돌려준다. 어디서 오류가 나는지 먼저 볼 때 쓴다. 지난 일은 end 에 그 시각을 준다."
+    )]
     async fn error_summary(&self, Parameters(a): Parameters<SummaryArgs>) -> String {
         instrumented(&self.inner.metrics, "error_summary", &a, self.limited(1, self.summary(&a))).await
     }
@@ -1157,6 +1209,27 @@ mod tests {
     }
 
     #[test]
+    fn counts_cover_more_than_the_lines_shown() {
+        let digits = Regex::new(r"\d+").unwrap();
+        let lines: Vec<(String, String)> =
+            (0..300).map(|i| (format!("{}000000", 1_700_000_000_000i64 + i), format!("timeout after {i}ms"))).collect();
+        let borrowed: Vec<(&str, &str)> = lines.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let out: Value = serde_json::from_str(&search_json(&digits, streams_body(&borrowed).as_bytes(), 30, 5).unwrap()).unwrap();
+        assert_eq!((&out["lines"][0]["count"], &out["distinct"]), (&Value::from(300), &Value::from(1)));
+        assert!(out.get("truncated").is_none());
+        let many: Vec<(&str, &str)> = borrowed.iter().chain(borrowed.iter()).copied().collect();
+        let out: Value = serde_json::from_str(&search_json(&digits, streams_body(&many).as_bytes(), 30, 5).unwrap()).unwrap();
+        assert!(out["truncated"] == true && out["first_ts"].is_i64(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn end_without_offset_is_rejected_before_loki() {
+        let a = WafArgs { minutes: 60, limit: 10, end: Some("2026-12-11T18:30:00".into()) };
+        let out = server().waf_blocks(Parameters(a)).await;
+        assert!(out.starts_with("입력 오류") && out.contains("RFC 3339"), "{out}");
+    }
+
+    #[test]
     fn tools_are_scoped_or_reviewed() {
         let unscoped = [("waf_blocks", "네임스페이스를 받지 않는다. WAF_LOKI_SELECTOR(배포가 정하는 WAF 컨테이너 하나) 고정")];
         let scoped = ["error_summary", "runtime_judgements", "search_logs", "security_events"];
@@ -1180,23 +1253,25 @@ mod tests {
         let s = server();
         for ns in OUTSIDE {
             let n = ns.to_owned();
-            let search = SearchArgs { namespace: n.clone(), service: None, contains: None, errors_only: false, minutes: 30, limit: 50 };
+            let search =
+                SearchArgs { namespace: n.clone(), service: None, contains: None, errors_only: false, minutes: 30, limit: 50, end: None };
             assert_scope_rejected("search_logs", ns, &s.search_logs(Parameters(search)).await);
             assert_scope_rejected(
                 "error_summary",
                 ns,
-                &s.error_summary(Parameters(SummaryArgs { namespace: n.clone(), minutes: 30 })).await,
+                &s.error_summary(Parameters(SummaryArgs { namespace: n.clone(), minutes: 30, end: None })).await,
             );
-            let sec = SecurityArgs { namespace: n.clone(), minutes: 60, pod: None, limit: 20 };
+            let sec = SecurityArgs { namespace: n.clone(), minutes: 60, pod: None, limit: 20, end: None };
             assert_scope_rejected("security_events", ns, &s.security_events(Parameters(sec)).await);
-            let judge = JudgeArgs { namespace: n.clone(), minutes: 60, pod: None, limit: 10 };
+            let judge = JudgeArgs { namespace: n.clone(), minutes: 60, pod: None, limit: 10, end: None };
             assert_scope_rejected("runtime_judgements", ns, &s.runtime_judgements(Parameters(judge)).await);
         }
     }
 
     #[tokio::test]
     async fn allowed_namespace_reaches_backend() {
-        let search = SearchArgs { namespace: "demo".into(), service: None, contains: None, errors_only: false, minutes: 30, limit: 50 };
+        let search =
+            SearchArgs { namespace: "demo".into(), service: None, contains: None, errors_only: false, minutes: 30, limit: 50, end: None };
         let out = server().search_logs(Parameters(search)).await;
         assert!(out.starts_with("도구 실행 실패"), "{out}");
     }
@@ -1234,8 +1309,8 @@ mod tests {
     async fn pods_are_validated() {
         let s = server();
         for pod in [r#"x"} |= ""#, "a b", "Pod", r#"x","namespace":"kube-system"#] {
-            let sec = SecurityArgs { namespace: "demo".into(), minutes: 60, pod: Some(pod.into()), limit: 20 };
-            let judge = JudgeArgs { namespace: "demo".into(), minutes: 60, pod: Some(pod.into()), limit: 10 };
+            let sec = SecurityArgs { namespace: "demo".into(), minutes: 60, pod: Some(pod.into()), limit: 20, end: None };
+            let judge = JudgeArgs { namespace: "demo".into(), minutes: 60, pod: Some(pod.into()), limit: 10, end: None };
             for out in [s.security_events(Parameters(sec)).await, s.runtime_judgements(Parameters(judge)).await] {
                 assert!(out.starts_with("입력 오류"), "{pod:?}: {out}");
             }
@@ -1263,7 +1338,7 @@ mod tests {
             row(100, "a", "GET /api/orders/99 500 in 40ms"),
         ];
         let digits = Regex::new(r"\d+").unwrap();
-        let out = group_lines(&digits, &rows, MAX_GROUPS);
+        let out = group_lines(&digits, &rows);
         assert_eq!(out.iter().map(|g| g.count).collect::<Vec<_>>(), [3, 1]);
         assert_eq!(
             out[0],
@@ -1278,7 +1353,7 @@ mod tests {
         let lines: Vec<String> = (1..=30).rev().map(|i| format!("line {}", "x".repeat(i))).collect();
         let rows: Vec<Row> =
             lines.iter().enumerate().map(|(i, l)| Row { ts: i as i64, pod: Some("a"), container: None, line: l }).collect();
-        assert_eq!(group_lines(&Regex::new(r"\d+").unwrap(), &rows, MAX_GROUPS).len(), 20);
+        assert_eq!(group_lines(&Regex::new(r"\d+").unwrap(), &rows).len(), rows.len());
     }
 
     #[test]
@@ -1315,7 +1390,7 @@ mod tests {
         let e = &events[0];
         assert_eq!(e.policy, "webshell-audit,webshell-block");
         assert_eq!(e.action, "SIGKILL");
-        assert_eq!(e.time, "2026-12-11T01:02:03.123");
+        assert_eq!(e.time, "2026-12-11T01:02:03.123Z");
         assert_eq!(e.target, "/bin/sh");
         assert_eq!(e.parent, "/usr/sbin/apache2 -k");
         assert_eq!(e.uid.map(|u| u.get()), Some("33"));

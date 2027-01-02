@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::common::{
-    MAX_BODY_BYTES, Metrics, Scope, Text, ToolError, ToolResult, instrumented, opt_str, parse, parse_str, read_capped, to_json,
+    MAX_BODY_BYTES, MAX_RESULT_CHARS, Metrics, Scope, Text, ToolError, ToolResult, end_time, instrumented, opt_str, parse, parse_str,
+    read_capped, to_json, to_json_rows,
 };
 use crate::promql::check_query;
 
@@ -51,6 +52,9 @@ pub struct Prom {
 pub struct InstantArgs {
     /// PromQL. 지표 선택마다 namespace(또는 exported_namespace, source_namespace, destination_namespace) 를 `=` 로
     pub query: String,
+    /// 이 시각의 값 (RFC 3339, 시차 포함. 생략하면 지금)
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -61,6 +65,9 @@ pub struct RangeArgs {
     #[serde(default = "sixty", deserialize_with = "crate::common::lax_i64")]
     #[schemars(with = "i64")]
     pub minutes: i64,
+    /// 이 시각까지의 기간을 본다 (RFC 3339, 시차 포함. 생략하면 지금). 지난 일은 기간을 넓히는 대신 그 시각을 준다
+    #[serde(default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -130,9 +137,14 @@ struct SeriesOut<'a> {
     labels: &'a RawValue,
     first_ts: Option<i64>,
     min: Option<f64>,
+    min_ts: Option<i64>,
     max: Option<f64>,
+    max_ts: Option<i64>,
     avg: Option<f64>,
     last: Option<f64>,
+    last_ts: Option<i64>,
+    /// `first_ts` 부터 `value_step_seconds` 간격. 값이 없던 때는 null
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     values: Vec<Option<f64>>,
 }
 
@@ -197,6 +209,29 @@ fn round6(f: f64) -> f64 {
     if r.is_finite() { r } else { f }
 }
 
+/// 유효숫자 4자리. 추세를 보는 값 목록용 (정확한 값은 min·max·avg·last 에 있다).
+fn sig4(f: f64) -> f64 {
+    if f == 0.0 {
+        return f;
+    }
+    let scale = 10f64.powf(3.0 - f.abs().log10().floor());
+    let r = (f * scale).round() / scale;
+    if r.is_finite() { r } else { f }
+}
+
+/// 표본을 일정한 간격에 놓는다. Prometheus 는 값이 없던 때를 빼고 주므로, 그대로 이으면 뒤의 값이 실제보다 앞선 시각으로 읽힌다.
+fn on_grid(values: &[(f64, &str)], step: i64) -> Vec<Option<f64>> {
+    let Some((first, _)) = values.first() else { return Vec::new() };
+    let mut out = Vec::with_capacity(values.len());
+    for (ts, v) in values {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = ((ts - first) / step.max(1) as f64).round().clamp(0.0, 2000.0) as usize;
+        out.resize(i.max(out.len()), None);
+        out.push(num(v).map(sig4));
+    }
+    out
+}
+
 /// Prometheus 응답 봉투에서 data 를 꺼낸다. status 가 success 가 아니면 PromQL 오류를 모델에게 돌려준다.
 fn data(body: &[u8]) -> Result<&RawValue, ToolError> {
     let env: Envelope = parse(body, "Prometheus")?;
@@ -224,7 +259,7 @@ fn instant_json(body: &[u8], max_series: usize) -> ToolResult {
                 .take(max_series)
                 .map(|r| parse_str::<Sample>(r.get(), "Prometheus").map(|s| SampleOut { labels: s.metric, value: num(s.value.1) }))
                 .collect::<Result<Vec<_>, _>>()?;
-            to_json(&serde_json::json!({ "type": "vector", "total_series": all.len(), "shown": series.len(), "series": series }))
+            to_json_rows(serde_json::json!({ "type": "vector", "total_series": all.len(), "shown": series.len() }), "series", &series)
         }
         "matrix" => Err(ToolError::input(
             "범위 선택(예: x[5m])은 시계열 목록이라 query_instant 로 볼 수 없습니다. rate()·avg_over_time() 으로 감싸거나 query_range 를 쓰세요",
@@ -233,30 +268,55 @@ fn instant_json(body: &[u8], max_series: usize) -> ToolResult {
     }
 }
 
+/// 값 목록을 성기게 해서라도 모든 시계열을 보인다: 길이 한도에 들 때까지 2, 4, 8칸마다 하나, 그래도 넘치면 목록 없이 요약만.
 fn range_json(body: &[u8], step: i64, minutes: i64, max_series: usize) -> ToolResult {
     let d: Result_ = parse_str(data(body)?.get(), "Prometheus")?;
     let all: Vec<&RawValue> = parse_str(d.result.get(), "Prometheus")?;
     let mut series = Vec::with_capacity(all.len().min(max_series));
     for raw in all.iter().take(max_series) {
         let s: Series = parse_str(raw.get(), "Prometheus")?;
-        let values: Vec<Option<f64>> = s.values.iter().map(|(_, v)| num(v)).collect();
-        let nums: Vec<f64> = values.iter().flatten().copied().collect();
         // 타임스탬프는 초 단위 실수. 정수로 자른다 (Python 판과 같다)
-        let first_ts = s.values.first().map(|(ts, _)| *ts as i64);
+        let points: Vec<(i64, f64)> = s.values.iter().filter_map(|(ts, v)| Some((*ts as i64, num(v)?))).collect();
+        let nums: Vec<f64> = points.iter().map(|p| p.1).collect();
+        let (min, max) = (
+            points.iter().copied().reduce(|a, b| if b.1 < a.1 { b } else { a }),
+            points.iter().copied().reduce(|a, b| if b.1 > a.1 { b } else { a }),
+        );
         let avg = (!nums.is_empty()).then(|| round6(nums.iter().sum::<f64>() / nums.len() as f64));
         series.push(SeriesOut {
             labels: s.metric,
-            first_ts,
-            min: nums.iter().copied().reduce(f64::min),
-            max: nums.iter().copied().reduce(f64::max),
+            first_ts: s.values.first().map(|(ts, _)| *ts as i64),
+            min: min.map(|p| p.1),
+            min_ts: min.map(|p| p.0),
+            max: max.map(|p| p.1),
+            max_ts: max.map(|p| p.0),
             avg,
-            last: values.last().copied().flatten(),
-            values,
+            last: s.values.last().and_then(|(_, v)| num(v)),
+            last_ts: s.values.last().map(|(ts, _)| *ts as i64),
+            values: on_grid(&s.values, step),
         });
     }
-    to_json(&serde_json::json!({
-        "step_seconds": step, "minutes": minutes, "total_series": all.len(), "shown": series.len(), "series": series,
-    }))
+    let shown = series.len();
+    let head = |stride: i64| {
+        serde_json::json!({
+            "step_seconds": step, "value_step_seconds": step * stride, "minutes": minutes, "total_series": all.len(), "shown": shown,
+        })
+    };
+    for stride in [1i64, 2, 4, 8] {
+        if stride > 1 {
+            for s in &mut series {
+                s.values = s.values.iter().copied().step_by(2).collect();
+            }
+        }
+        let rows = serde_json::to_string(&series).map_err(ToolError::backend)?;
+        if rows.chars().count() + 200 <= MAX_RESULT_CHARS {
+            return to_json_rows(head(stride), "series", &series);
+        }
+    }
+    for s in &mut series {
+        s.values.clear();
+    }
+    to_json_rows(head(1), "series", &series)
 }
 
 fn alerts_json(body: &[u8], visible: &[String], only: Option<&str>) -> ToolResult {
@@ -286,7 +346,7 @@ fn alerts_json(body: &[u8], visible: &[String], only: Option<&str>) -> ToolResul
     out.sort_by(|x, y| (x.state != "firing", x.active_at.unwrap_or("")).cmp(&(y.state != "firing", y.active_at.unwrap_or(""))));
     let count = out.len();
     out.truncate(MAX_ALERTS);
-    to_json(&serde_json::json!({ "count": count, "alerts": out }))
+    to_json_rows(serde_json::json!({ "count": count }), "alerts", &out)
 }
 
 const MAX_RULE_ALERTS: usize = 10;
@@ -401,7 +461,8 @@ impl Prom {
 
     async fn instant(&self, a: &InstantArgs) -> ToolResult {
         self.check(&a.query)?;
-        let body = self.api("query", &[("query", &a.query), ("timeout", "15s")]).await?;
+        let time = format!("{:.3}", end_time(a.at.as_deref())?.timestamp_millis() as f64 / 1000.0);
+        let body = self.api("query", &[("query", &a.query), ("time", &time), ("timeout", "15s")]).await?;
         instant_json(&body, self.inner.config.max_series)
     }
 
@@ -413,7 +474,7 @@ impl Prom {
         self.check(&a.query)?;
         // 점 개수는 그대로(최대 60개)라 기간이 길수록 간격이 넓어진다
         let step = ((a.minutes * 60 + max_points - 1) / max_points).max(15);
-        let end = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let end = end_time(a.end.as_deref())?.timestamp_millis() as f64 / 1000.0;
         let start = end - (a.minutes * 60) as f64;
         let (start, end, step_s) = (format!("{start:.3}"), format!("{end:.3}"), step.to_string());
         let body = self
@@ -460,14 +521,14 @@ impl Prom {
     }
 
     #[tool(
-        description = "PromQL 을 현재 시점으로 조회한다.\n\n예: sum by (path, status) (rate(http_requests_total{namespace=\"shop\"}[5m]))\n결과는 최대 20개 시계열의 라벨과 값이다. 많으면 sum by / topk 로 줄여서 다시 조회한다.\n지표 선택마다 네임스페이스 조건(namespace, source_namespace, destination_namespace 를 `=` 로)이 있어야 한다. 노드 지표(node_, kube_node_)와 서버 설정에서 허용한 접두어는 예외."
+        description = "PromQL 을 현재 시점(또는 at 의 시각)으로 조회한다.\n\n예: sum by (path, status) (rate(http_requests_total{namespace=\"shop\"}[5m]))\n결과는 최대 20개 시계열의 라벨과 값이다. 많으면 sum by / topk 로 줄여서 다시 조회한다.\n지표 선택마다 네임스페이스 조건(namespace, source_namespace, destination_namespace 를 `=` 로)이 있어야 한다. 노드 지표(node_, kube_node_)와 서버 설정에서 허용한 접두어는 예외."
     )]
     async fn query_instant(&self, Parameters(a): Parameters<InstantArgs>) -> String {
         instrumented(&self.inner.metrics, "query_instant", &a, self.instant(&a)).await
     }
 
     #[tool(
-        description = "PromQL 을 최근 `minutes` 분(최대 1440 = 24시간, 점 개수는 그대로라 길수록 간격이 넓어진다) 동안 조회한다. 추세, 변화 시점 확인용.\n\n각 시계열마다 최소, 최대, 평균, 마지막 값과 일정 간격으로 줄인 값 목록(최대 60개)을 돌려준다."
+        description = "PromQL 을 최근 `minutes` 분(최대 1440 = 24시간, 점 개수는 그대로라 길수록 간격이 넓어진다) 동안 조회한다. 추세, 변화 시점 확인용.\n\n각 시계열마다 최소·최대(와 그 시각 min_ts·max_ts), 평균, 마지막 값과 일정 간격의 값 목록(최대 60개)을 돌려준다. values 는 first_ts 부터 value_step_seconds 간격이고 null 은 값이 없던 때다. 시계열이 많으면 간격을 넓히거나 목록을 뺀다.\n지난 일을 볼 때는 minutes 를 늘리지 말고 end 에 그 시각을 준다 (간격이 좁아 변화 시점이 보인다)."
     )]
     async fn query_range(&self, Parameters(a): Parameters<RangeArgs>) -> String {
         instrumented(&self.inner.metrics, "query_range", &a, self.range(&a)).await
@@ -596,15 +657,15 @@ mod tests {
     async fn queries_rejected_before_backend() {
         let s = server();
         for q in ["kube_pod_info", r#"kube_pod_info{namespace="sapari"}"#, r#"kube_pod_info{namespace=~"demo"}"#] {
-            let a = s.query_instant(Parameters(InstantArgs { query: q.into() })).await;
-            let b = s.query_range(Parameters(RangeArgs { query: q.into(), minutes: 60 })).await;
+            let a = s.query_instant(Parameters(InstantArgs { query: q.into(), at: None })).await;
+            let b = s.query_range(Parameters(RangeArgs { query: q.into(), minutes: 60, end: None })).await;
             assert!(a.starts_with("입력 오류") && b.starts_with("입력 오류"), "{q}: {a} / {b}");
         }
     }
 
     #[tokio::test]
     async fn allowed_query_reaches_backend() {
-        let out = server().query_instant(Parameters(InstantArgs { query: r#"up{namespace="demo"}"#.into() })).await;
+        let out = server().query_instant(Parameters(InstantArgs { query: r#"up{namespace="demo"}"#.into(), at: None })).await;
         assert!(out.starts_with("도구 실행 실패"), "{out}");
     }
 
@@ -629,13 +690,37 @@ mod tests {
     #[test]
     fn nan_and_error_envelope() {
         let body =
-            br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1,"NaN"],[2,"2"],[3,"+Inf"]]}]}}"#;
+            br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1,"NaN"],[16,"2"],[31,"+Inf"]]}]}}"#;
         let out: serde_json::Value = serde_json::from_str(&range_json(body, 15, 1, 20).unwrap()).unwrap();
         assert_eq!(out["series"][0]["values"], serde_json::json!([null, 2.0, null]));
         assert_eq!(out["series"][0]["first_ts"], 1);
         assert_eq!(out["series"][0]["last"], serde_json::Value::Null);
+        assert_eq!((&out["series"][0]["max"], &out["series"][0]["max_ts"]), (&serde_json::json!(2.0), &serde_json::json!(16)));
         let err = br#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
         assert!(matches!(instant_json(err, 20), Err(ToolError::Input(m)) if m.contains("bad_data")));
+    }
+
+    #[test]
+    fn missing_samples_keep_their_place() {
+        let body = br#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[100,"1.23456"],[160,"9"],[190,"123456"]]}]}}"#;
+        let out: serde_json::Value = serde_json::from_str(&range_json(body, 30, 5, 20).unwrap()).unwrap();
+        assert_eq!(out["series"][0]["values"], serde_json::json!([1.235, null, 9.0, 123500.0]));
+        assert_eq!((&out["series"][0]["last"], &out["series"][0]["last_ts"]), (&serde_json::json!(123456.0), &serde_json::json!(190)));
+    }
+
+    #[test]
+    fn every_series_survives_the_length_limit() {
+        let values: Vec<String> = (0..60).map(|i| format!(r#"[{},"{}.123456"]"#, 1000 + i * 60, 1000 + i)).collect();
+        let series: Vec<String> = (0..20)
+            .map(|i| {
+                format!(r#"{{"metric":{{"pod":"web-5cffff9675-{i:05}","path":"{}"}},"values":[{}]}}"#, "x".repeat(150), values.join(","))
+            })
+            .collect();
+        let body = format!(r#"{{"status":"success","data":{{"resultType":"matrix","result":[{}]}}}}"#, series.join(","));
+        let out: serde_json::Value = serde_json::from_str(&range_json(body.as_bytes(), 60, 60, 20).unwrap()).unwrap();
+        assert_eq!(out["series"].as_array().unwrap().len(), 20);
+        assert!(out["value_step_seconds"].as_i64().unwrap() > 60 && out.get("omitted").is_none());
+        assert_eq!(out["series"][19]["max"], 1059.123456);
     }
 
     #[test]

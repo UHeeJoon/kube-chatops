@@ -58,14 +58,6 @@ pub fn cut(s: &str, n: usize) -> &str {
     }
 }
 
-/// `cut` 의 Cow 판: 빌린 값이면 빌린 채로 자른다.
-pub fn cut_cow(c: Cow<'_, str>, n: usize) -> Cow<'_, str> {
-    match c {
-        Cow::Borrowed(s) => Cow::Borrowed(cut(s, n)),
-        Cow::Owned(s) => Cow::Owned(cut(&s, n).to_owned()),
-    }
-}
-
 pub fn clip(text: String, limit: usize) -> String {
     let total = text.chars().count();
     if total <= limit {
@@ -76,6 +68,54 @@ pub fn clip(text: String, limit: usize) -> String {
 
 pub fn to_json<T: Serialize + ?Sized>(value: &T) -> ToolResult {
     serde_json::to_string(value).map(|s| clip(s, MAX_RESULT_CHARS)).map_err(ToolError::backend)
+}
+
+/// `head` 의 항목 뒤에 `key: [행…]` 을 붙인 JSON. 길이 한도에 드는 만큼만 행을 넣고, 뺀 수를 `omitted` 에 적는다.
+/// 글자 수로 중간을 자르면 JSON 이 깨지고 뒤의 행이 소리 없이 사라진다. 행은 중요한 것부터 정렬해 넘긴다.
+pub fn to_json_rows<T: Serialize>(mut head: serde_json::Value, key: &str, rows: &[T]) -> ToolResult {
+    let text = |v: &serde_json::Value| serde_json::to_string(v).map_err(ToolError::backend);
+    let mut left = MAX_RESULT_CHARS.saturating_sub(text(&head)?.chars().count() + key.len() + 120);
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = serde_json::to_string(row).map_err(ToolError::backend)?;
+        let n = row.chars().count() + 1;
+        if n > left && !kept.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(n);
+        kept.push(row);
+    }
+    if kept.len() < rows.len()
+        && let Some(o) = head.as_object_mut()
+    {
+        o.insert("omitted".into(), format!("길이 한도로 뒤 {}개를 뺌. 범위를 좁히면 모두 보임", rows.len() - kept.len()).into());
+    }
+    let head = text(&head)?;
+    let open = head.strip_suffix('}').unwrap_or(&head);
+    let comma = if open.len() > 1 { "," } else { "" };
+    Ok(clip(format!("{open}{comma}{}:[{}]}}", quote_key(key), kept.join(",")), MAX_RESULT_CHARS))
+}
+
+fn quote_key(key: &str) -> String {
+    format!("\"{key}\"")
+}
+
+/// 조회 끝 시각. 생략하면 지금. 지난 일을 그때의 간격으로 보려고 받는다 (없으면 기간을 넓혀야 해서 간격이 벌어진다).
+pub fn end_time(end: Option<&str>) -> Result<chrono::DateTime<chrono::Utc>, ToolError> {
+    let now = chrono::Utc::now();
+    match end.map(str::trim).filter(|e| !e.is_empty()) {
+        None => Ok(now),
+        Some(e) => chrono::DateTime::parse_from_rfc3339(e)
+            .map(|t| t.to_utc().min(now))
+            .map_err(|_| ToolError::input("end 는 시차가 붙은 RFC 3339 시각이어야 합니다 (예: 2026-12-11T18:30:00+09:00)")),
+    }
+}
+
+/// 백엔드의 시각을 밀리초까지의 UTC(`…Z`)로. 글자 수로 자르면 시차가 떨어져 어느 시간대인지 알 수 없게 된다.
+pub fn utc_millis(t: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(t)
+        .map(|t| t.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|_| cut(t, 30).to_owned())
 }
 
 /// 백엔드 응답을 빌려 읽는다. 모양이 다르면 백엔드 오류.
@@ -249,10 +289,6 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-pub fn now_nanos() -> i64 {
-    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-}
-
 static DEFAULT_NAMESPACE: OnceLock<String> = OnceLock::new();
 
 /// 도구가 namespace 없이 불렸을 때 쓸 값을 뜰 때 한 번 정한다.
@@ -295,7 +331,6 @@ pub mod tests {
     fn cut_counts_characters_not_bytes() {
         assert_eq!(cut("가나다라", 2), "가나");
         assert_eq!(cut("ab", 5), "ab");
-        assert_eq!(cut_cow(Cow::Owned("가나다".into()), 1), "가");
     }
 
     #[test]
@@ -304,6 +339,35 @@ pub mod tests {
         assert!(out.starts_with(&"가".repeat(10)));
         assert!(out.ends_with("[5자 생략. 범위를 좁혀 다시 조회하세요]"));
         assert_eq!(clip("짧다".into(), 10), "짧다");
+    }
+
+    #[test]
+    fn rows_are_dropped_whole_and_counted() {
+        let rows: Vec<String> = (0..100).map(|i| format!("{i}-{}", "가".repeat(500))).collect();
+        let text = to_json_rows(serde_json::json!({"count": 100}), "rows", &rows).unwrap();
+        assert!(text.chars().count() <= MAX_RESULT_CHARS);
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let kept = v["rows"].as_array().unwrap().len();
+        assert!(kept > 10 && kept < 100 && v["omitted"].as_str().unwrap().contains(&format!("뒤 {}개", 100 - kept)), "{text}");
+        assert_eq!(to_json_rows(serde_json::json!({}), "rows", &[1, 2]).unwrap(), r#"{"rows":[1,2]}"#);
+        assert_eq!(to_json_rows::<i32>(serde_json::json!({"n": 0}), "rows", &[]).unwrap(), r#"{"n":0,"rows":[]}"#);
+    }
+
+    #[test]
+    fn end_time_needs_an_offset_and_never_looks_ahead() {
+        assert_eq!(end_time(Some("2026-12-11T18:30:00+09:00")).unwrap().to_rfc3339(), "2026-12-11T09:30:00+00:00");
+        assert!(end_time(Some("2999-01-01T00:00:00Z")).unwrap() <= chrono::Utc::now());
+        assert!(end_time(None).is_ok() && end_time(Some(" ")).is_ok());
+        for bad in ["2026-12-11T18:30:00", "어제", "1797000000"] {
+            assert!(matches!(end_time(Some(bad)), Err(ToolError::Input(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn times_keep_their_zone_when_shortened() {
+        assert_eq!(utc_millis("2026-12-11T09:55:00.123456789Z"), "2026-12-11T09:55:00.123Z");
+        assert_eq!(utc_millis("2026-12-11T18:55:00+09:00"), "2026-12-11T09:55:00.000Z");
+        assert_eq!(utc_millis(""), "");
     }
 
     #[test]
