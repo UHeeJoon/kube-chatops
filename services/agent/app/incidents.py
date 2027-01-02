@@ -444,8 +444,11 @@ def timeline_rows(inc: dict[str, Any]) -> list[tuple[str, str]]:
 
     for r in inc["reports"]:
         tl = r.get("timeline") or {}
-        for a in tl.get("alerts") or []:
+        fired = tl.get("alerts") or []
+        for a in fired[:3]:
             add(a.get("started_at"), f"알림 `{a.get('alertname')}` 시작: {a.get('summary') or ''}")
+        if len(fired) > 3:  # 파드 여럿이 함께 울린 알림이 시간순을 다 차지하지 않게
+            add(fired[3].get("started_at"), f"알림 `{fired[3].get('alertname')}` 이 다른 대상 {len(fired) - 3}개에서도 울림")
         blocked = tl.get("blocked_requests")
         if isinstance(blocked, dict):
             for ip in blocked.get("by_ip") or blocked.get("ips") or []:

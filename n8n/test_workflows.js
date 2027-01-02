@@ -891,6 +891,8 @@ if (process.env.POLICY_YAML_OUT) fs.writeFileSync(process.env.POLICY_YAML_OUT, p
   const alerts = (...ns) => ({ body: { alerts: ns.map(n => ({ status: 'firing', labels: { alertname: 'A', ...(n && { namespace: n }) }, annotations: {} })) } });
   const kept = (code, ...ns) => (run(code, alerts(...ns))[0]?.json.alert.alerts ?? []).map(x => x.labels.namespace ?? '-').join();
   assert(kept(only, 'demo', 'shop', 'payments') === 'shop,payments' && kept(only, 'demo') === '', '알림: 목록에 적은 여러 네임스페이스만 받는다');
+  const many = run(prep, alerts(...Array(40).fill('shop')))[0].json.alert;
+  assert(many.total === 40 && many.alerts.length === 30, '알림: 함께 울린 수와 대상을 agent 에 넘긴다');
   assert(kept(only, null) === '-' && kept(prep, 'demo') === 'demo', '알림: 라벨이 없는 알림과, 목록이 빈 설치에서는 모두 받는다');
 }
 {

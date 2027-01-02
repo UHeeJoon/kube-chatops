@@ -7,7 +7,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.incidents import Incidents, tool_trace
+from app.incidents import Incidents, timeline_rows, tool_trace
 
 DSN = os.environ.get("JOBS_TEST_DSN", "")
 ALERT = {"alerts": [{"labels": {"alertname": "HighErrors", "namespace": "shop", "pod": "web-1"}}]}
@@ -100,3 +100,9 @@ def test_incident_endpoints_hide_what_is_out_of_scope():
         assert e.value.status_code == 404
     assert "<!channel>" not in asyncio.run(incidents_list(req, 10, None))["incidents"][0]["title"]
     assert asyncio.run(incidents_list(req, 10, ""))["incidents"] == []
+
+
+def test_many_targets_do_not_fill_the_timeline():
+    fired = [{"alertname": "PodDown", "started_at": f"2027-01-02T05:0{i}:00Z", "summary": f"web-{i}"} for i in range(9)]
+    rows = timeline_rows({"reports": [{"id": 1, "at": None, "timeline": {"alerts": fired}}]})
+    assert len(rows) == 4 and "다른 대상 6개" in rows[-1][1]

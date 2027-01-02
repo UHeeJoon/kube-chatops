@@ -411,7 +411,9 @@ return [{ json: {
   // agent 가 검사하고 <alert> 데이터로 감싸 넘기는 alert 쪽에만 둔다.
   question: `알림 '${name}' 이(가) 발생했다. 알림 내용은 함께 넘기는 알림 데이터에 있다. 원인을 조사해줘.`,
   alert: { status: g.status, commonLabels: g.commonLabels, commonAnnotations: g.commonAnnotations,
-           alerts: firing.slice(0, 5).map(x => ({ labels: x.labels, annotations: x.annotations, startsAt: x.startsAt })) },
+           // 함께 울린 대상을 모두 넘긴다 (agent 가 반복 조사인지 대상으로 가리고, 모델에는 줄여서 보인다). total 은 자르기 전의 수
+           total: firing.length,
+           alerts: firing.slice(0, 30).map(x => ({ labels: x.labels, annotations: x.annotations, startsAt: x.startsAt })) },
 } }];
 """.replace("__KS__", KUBESCOPE_UI)
 QUARANTINE_PLAN = """
