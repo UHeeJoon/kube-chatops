@@ -566,7 +566,8 @@ async def _fix_open_pr(state: Any, gw: Gateway, run: dict[str, Any], user: str) 
 
 
 async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: str) -> dict[str, Any]:
-    """reverting 을 잡은 뒤: 병합한 파일이 그대로일 때만 수정 전 내용으로 되돌리는 PR (fix/<id>-revert → 기본 브랜치)."""
+    """reverting 을 잡은 뒤: 병합한 파일이 그대로일 때만 수정 전 내용으로 되돌리는 PR (fix/<id>-revert → 기본 브랜치).
+    PR 을 만들기 전에 저장소에 닿지 못했으면 not_improved 로 돌려놓는다 (커밋은 다시 해도 같은 브랜치에 같은 내용이다)."""
     fixes: FixRuns = state.fixes
     w = run.get("work") or {}
     branch = f"{run['branch']}-revert"
@@ -574,6 +575,7 @@ async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: s
         what = "새 리소스" if w.get("create") else "코드 수정"
         await _fix_fail(state, run, f"{what}는 자동으로 되돌리지 않습니다. GitHub 에서 PR #{run.get('pr_number')} 를 Revert 해 주세요")
         return await fixes.get(run["id"]) or run
+    asked = False
     try:
         cur = await gw.read(run["connection"], run["path"], w.get("base_branch"))
         if not cur or hashlib.sha256(cur[0].encode()).hexdigest() != run.get("content_hash"):
@@ -584,11 +586,14 @@ async def _fix_open_revert(state: Any, gw: Gateway, run: dict[str, Any], user: s
             await _fix_fail(state, run, "수정 전 파일을 읽지 못해 되돌리기 PR 을 만들지 않았습니다")
             return await fixes.get(run["id"]) or run
         await fixwork.commit(gw, run["connection"], w["base_branch"], branch, run["path"], old[0], f"revert: kube-chatops 수정안 {run['id']} 되돌리기")
+        asked = True
         pr = await gw.github("POST", run["connection"], "pulls", body={
             "title": f"되돌리기: {fixwork.pr_title(run)}"[:120], "head": branch, "base": w.get("base_branch"),
             "body": f"kube-chatops 수정안 `{run['id']}` (PR #{run.get('pr_number')}) 를 되돌립니다.\n\n"
                     f"반영 확인: {w.get('verify_result') or '-'}\n\n승인: {user or '-'}"})
     except (GatewayUnavailable, GatewayDenied) as e:
+        if isinstance(e, GatewayUnavailable) and not asked:
+            return await fixes.move(run["id"], "not_improved", expect="reverting", note=f"저장소에 닿지 못해 되돌리기 PR 을 올리지 않음: {e}") or run
         await _fix_fail(state, run, f"되돌리기 PR 을 올리지 못했습니다: {e}")
         return await fixes.get(run["id"]) or run
     return await fixes.update(run["id"], expect="reverting", work={**w, "revert_branch": branch,
@@ -1192,6 +1197,8 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
                 return JSONResponse({"error": "저장소에 닿지 못해 PR 을 올리지 않았습니다. 잠시 뒤 다시 눌러 주세요", "state": "ready"}, status_code=503)
         elif out["state"] == "reverting":
             out = await _fix_open_revert(request.app.state, gw, out, str(body.get("user_id") or ""))
+            if out["state"] == "not_improved":
+                return JSONResponse({"error": "저장소에 닿지 못해 되돌리기 PR 을 올리지 않았습니다. 잠시 뒤 다시 눌러 주세요", "state": "not_improved"}, status_code=503)
         elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다
             await fixwork.discard_branch(gw, out["connection"], out["branch"])
             for b in revise.leftovers(out):  # 다시 쓴 적이 있으면 앞 초안의 브랜치도

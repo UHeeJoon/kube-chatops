@@ -60,7 +60,7 @@ STATES: dict[str, State] = {
     # [다시 확인]: 판정 뒤 자료가 더 쌓였거나 판정이 반영 전 값을 봤을 때, 지금 자료로 다시 판정한다
     "not_improved": _s("반영했지만 나아지지 않음", "reverting reworked discarded expired verifying", limit=7 * 24 * 60,
                        buttons=("act_fix_reverify", "act_fix_rework", "act_fix_revert", "act_fix_discard")),
-    "reverting": _s("되돌리기 PR 을 올림 · 병합을 기다리는 중", "reverted" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
+    "reverting": _s("되돌리기 PR 을 올림 · 병합을 기다리는 중", "reverted not_improved" + _END, limit=7 * 24 * 60, poll=600, notify_once=True),
     "verified": _s("반영 확인 · 나아짐"),
     "reverted": _s("되돌림"),
     "reworked": _s("다시 고침 · 새 수정안으로 이어감"),

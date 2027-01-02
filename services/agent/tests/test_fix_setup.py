@@ -102,9 +102,9 @@ def test_waiting_fix_is_put_off_while_tools_are_unknown(monkeypatch):
     assert runs.run["state"] == "deploying"
 
 
-def _press(runs, tools):
+def _press(runs, tools, action="act_fix_pr"):
     async def body():
-        return {"action_id": "act_fix_pr", "user_id": "U1234"}
+        return {"action_id": action, "user_id": "U1234"}
 
     req = NS(json=body, app=NS(state=NS(fixes=runs, fix_tools=tools, fix_blocked="Argo CD 에 닿지 못했습니다")))
     r = asyncio.run(main.fixes_use(runs.run["id"], req))
@@ -117,10 +117,11 @@ def test_button_without_tools_changes_nothing():
     assert code == 503 and "Argo CD" in out["error"] and runs.pressed == [] and runs.run["state"] == "ready"
 
 
-def test_unreachable_repository_keeps_the_draft_ready():
+@pytest.mark.parametrize("before, action", [("ready", "act_fix_pr"), ("not_improved", "act_fix_revert")])
+def test_unreachable_repository_keeps_the_button(before, action):
     async def read(*_):
         raise Unavailable("chat-gateway 에 닿지 못했습니다")
 
-    runs = Runs("ready")
-    code, out = _press(runs, (None, NS(read=read), None))
-    assert code == 503 and "다시 눌러" in out["error"] and runs.run["state"] == "ready"
+    runs = Runs(before)
+    code, out = _press(runs, (None, NS(read=read), None), action)
+    assert code == 503 and "다시 눌러" in out["error"] and runs.run["state"] == before
