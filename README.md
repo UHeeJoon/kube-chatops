@@ -137,7 +137,7 @@ flowchart LR
 | `services/chat-gateway` | 예전 Python 게이트웨이. 배포하지 않고, GitHub App 을 만드는 `tools/github_app_setup.py` 만 씁니다 | Python |
 | `services/agent` | LangGraph 에이전트. `/route`(의도 분류), `/jobs`(작업 대기열), `/investigate`, `/incidents`(사건 기록), `/proposals`(승인 제안), `/fixes`(수정안 루프) | Python |
 | `services/mcp-observe` | 쿠버네티스(파드·이벤트·롤아웃), Prometheus(PromQL 범위 검사, 최근 24시간까지), Loki(로그 24시간, Tetragon 보안 이벤트·WAF 차단 7일까지) 조회 MCP 서버. 엔드포인트 `/k8s/mcp`·`/prometheus/mcp`·`/loki/mcp` | Rust |
-| `services/mcp-anomaly` | 이상 탐지 모델(KServe) 호출 MCP 서버, 1분마다 판정 지표 | Python |
+| `services/mcp-anomaly` | 이상 탐지 모델(KServe) 호출 MCP 서버, 1분마다 판정 지표. 대상 앱은 `ANOMALY_NAMESPACE`·`ANOMALY_CONTAINER` 로 정한다 (기본 demo 앱) | Python |
 | `services/mcp-runbook` | 런북과 과거 사건 검색 (RAG, pgvector) | Rust |
 | `services/mcp-runbook/runbooks` | 장애 대응 런북 20개. 이미지에 들어가고 서버가 뜰 때 색인한다 | Markdown |
 | `services/mcp-common` | Python MCP 서버(mcp-anomaly)가 함께 쓰는 패키지 (인증, Host 검사, 결과 자르기, 범위 시험 도구). 이미지는 아니다 | Python |
@@ -145,7 +145,7 @@ flowchart LR
 | `demo/demo-app` | 장애 주입용 앱 (`/chaos/*`) | Python |
 | `demo/load-gen` | 부하 생성기 | Python |
 | `demo/waf` | demo 앞단 웹 방화벽 이미지 (Caddy + Coraza, 요청 수 제한) | Caddyfile |
-| `ml/anomaly-train` | 이상 탐지 학습 파이프라인 단계 (extract → train → evaluate → register) | Python |
+| `ml/anomaly-train` | 이상 탐지 학습 파이프라인 단계 (extract → train → evaluate → register). 대상 앱 설정은 `mcp-anomaly` 와 같은 값을 쓴다. 정답은 장애 주입 지표 `demo_chaos_active` 에서 읽는다 | Python |
 | `ml/anomaly-serve` | KServe 커스텀 예측 서버 (MLflow pyfunc 모델) | Python |
 | `ml/policy-learn` | Tetragon 기록에서 공격과 평소 실행을 나눠 런타임 차단 정책을 제안 (`python -m policylearn run`), 런타임 이상 판단 서비스 (`python -m policylearn judge`) | Python |
 | `n8n/build_workflows.py` | n8n 워크플로 생성기. `n8n/workflows/*.json` 은 이 파일이 만든 결과다 (손으로 고치지 않는다) | Python |

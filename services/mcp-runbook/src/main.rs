@@ -531,7 +531,8 @@ async fn ingest(State(app): State<App>, Json(body): Json<IngestBody>) -> Respons
         Err(e) => {
             INGESTED.with_label_values(&[kind, "error"]).inc();
             tracing::error!(source = body.source, error = %e, "수집 실패");
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response()
+            // 400 은 "다시 보내도 같다" 는 뜻이다. DB·임베딩 오류는 에이전트가 나중에 다시 보낸다
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response()
         }
     }
 }

@@ -138,12 +138,15 @@ async def lifespan(app: FastAPI):
     # KubeScope 의 수정안 화면 채우기: 그 화면이 생기기 전에 만든 것과, KubeScope 가 꺼져 있던 사이에 바뀐 것을 다시 보낸다.
     # 같은 id 면 KubeScope 가 고치므로 뜰 때마다 보내도 된다. 기다리지 않는다 (뜨는 것을 늦추지 않게)
     backfill = asyncio.create_task(_kubescope_backfill(fixes)) if settings.agent_repo_token else None
+    indexing = asyncio.create_task(_index_loop(incidents)) if settings.runbook_ingest_url and settings.mcp_token_runbook else None
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
     if backfill and not backfill.done():
         backfill.cancel()
     fix_setup.cancel()
+    if indexing:
+        indexing.cancel()
     await fixes.stop()
     await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
     if _background:
@@ -215,7 +218,7 @@ async def investigate(body: InvestigateIn, request: Request) -> dict:
 @app.post("/jobs", status_code=202, dependencies=[Depends(require_token), Depends(check_budget)])
 async def jobs_enqueue(body: JobIn, request: Request) -> dict:
     req = body.model_dump(include={"thread_id", "question", "alert", "mode", "history"})
-    if body.delegation is not None:  # 토큰은 작업 표에 평문으로 남는다: 15분짜리이고 작업은 그 안에 끝난다 (만료 뒤엔 쓸모없다)
+    if body.delegation is not None:  # 토큰은 작업이 끝날 때까지 작업 표에 있다 (15분짜리. 끝나면 jobs.finish 가 지운다)
         req["delegation"] = {"token": body.delegation.token.get_secret_value() if body.delegation.token else None, "scope": body.delegation.scope.model_dump()}
     out = await request.app.state.jobs.enqueue(thread_id=body.thread_id, priority=job_priority(body.alert), request=req, context=body.context, key=body.key)
     REQUESTS.labels("jobs", "202").inc()
@@ -987,7 +990,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                             timeline=(timeline := await snapshot(toolbox, body.alert)), stopped_by=stopped,
                             tool_calls=out.get("tool_calls", 0), cost_usd=usage.cost_usd)
                         # 색인(임베딩)은 다음 조사를 위한 것이라 이 보고가 기다리지 않는다
-                        _later(_index_incident(incident, body, out.get("report"), timeline, suspicious=len(suspicious)))
+                        _later(_index_incident(state.incidents, incident, body, out.get("report"), timeline, suspicious=len(suspicious)))
                     except Exception:  # noqa: BLE001
                         log.exception("사건 기록 실패 thread=%s", body.thread_id)
     STOPS.labels(stopped).inc()
@@ -1008,20 +1011,47 @@ def _later(work: Coroutine[Any, Any, None]) -> None:
     task.add_done_callback(_background.discard)
 
 
-async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:
-    """사건 보고를 런북 검색 서버에 넣는다 (다음 조사의 similar_incidents 가 찾을 수 있게). 실패해도 조사 결과에는 영향이 없다."""
-    token = settings.mcp_token_runbook
-    if not settings.runbook_ingest_url or token is None:
+async def _index_incident(incidents: Incidents, incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:
+    """사건 보고를 런북 검색 서버에 넣는다 (다음 조사의 similar_incidents 가 찾을 수 있게). 실패해도 조사 결과에는 영향이 없다.
+    넣을 글을 먼저 DB 에 두고 성공하면 지운다: 그 서버가 내려가 있으면 _index_loop 가 나중에 넣는다."""
+    if not settings.runbook_ingest_url or settings.mcp_token_runbook is None:
         return
     labels = ((body.alert or {}).get("alerts") or [{}])[0].get("labels") or {}
     doc = search_document(incident["incident_id"], incident["report_no"], labels.get("alertname"), incident["namespace"], report, body.question, timeline,
                           pod=labels.get("pod"), suspicious=suspicious, security=incident["category"] == "security")
     try:
+        await incidents.index_later(doc)
+    except Exception:  # noqa: BLE001 — 적어 두지 못해도 지금 한 번은 보낸다
+        log.exception("색인할 사건을 적어 두지 못함 incident=%s", incident["incident_id"])
+    await _index(incidents, doc)
+
+
+async def _index(incidents: Incidents, doc: dict[str, Any]) -> bool:
+    """한 건을 보낸다. 끝난 일(넣음, 받지 않는 모양이라 거절됨)이면 True, 나중에 다시 보낼 것이면 False."""
+    try:
         async with httpx2.AsyncClient(timeout=20) as client:
-            r = await client.post(settings.runbook_ingest_url, json=doc, headers={"Authorization": f"Bearer {token.get_secret_value()}"})
+            r = await client.post(settings.runbook_ingest_url, json=doc, headers={"Authorization": f"Bearer {settings.mcp_token_runbook.get_secret_value()}"})
+        if r.status_code == 400:
+            log.error("사건 색인 거절 %s: %s", doc["source"], r.text[:200])
+        else:
             r.raise_for_status()
+        await incidents.index_done(doc["source"])
+        return True
     except Exception as e:  # noqa: BLE001
-        log.warning("사건 색인 실패 incident=%s: %s: %s", incident["incident_id"], type(e).__name__, e)
+        log.warning("사건 색인 실패, 나중에 다시 %s: %s: %s", doc["source"], type(e).__name__, e)
+        return False
+
+
+async def _index_loop(incidents: Incidents, every: float = 300) -> None:
+    """넣지 못한 사건 보고를 다시 넣는다. 하나가 실패하면 서버가 아직 없는 것이니 다음 번에."""
+    while True:
+        try:
+            for doc in await incidents.index_waiting():
+                if not await _index(incidents, doc):
+                    break
+        except Exception:  # noqa: BLE001
+            log.exception("사건 색인 다시 보내기 실패")
+        await asyncio.sleep(every)
 
 
 def split_namespaces(value: str | None) -> list[str] | None:

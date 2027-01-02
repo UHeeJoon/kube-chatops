@@ -7,7 +7,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.incidents import Incidents, timeline_rows, tool_trace
+from app.incidents import Incidents, search_document, timeline_rows, tool_trace
 
 DSN = os.environ.get("JOBS_TEST_DSN", "")
 ALERT = {"alerts": [{"labels": {"alertname": "HighErrors", "namespace": "shop", "pod": "web-1"}}]}
@@ -136,3 +136,25 @@ def test_many_targets_do_not_fill_the_timeline():
     fired = [{"alertname": "PodDown", "started_at": f"2027-01-02T05:0{i}:00Z", "summary": f"web-{i}"} for i in range(9)]
     rows = timeline_rows({"reports": [{"id": 1, "at": None, "timeline": {"alerts": fired}}]})
     assert len(rows) == 4 and "다른 대상 6개" in rows[-1][1]
+
+
+def test_document_fits_the_byte_limits_of_the_search_server():
+    report = {"headline": "가" * 300, "impact": ["나" * 400] * 20, "causes": [{"title": "다" * 300, "evidence": ["라" * 400] * 10}]}
+    doc = search_document(1, 1, "HighErrors", "shop", report, "질문", {})
+    assert len(doc["title"].encode()) <= 500 and len(doc["content"].encode()) <= 20_000
+    assert doc["title"].endswith("가…") and "�" not in doc["content"]
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_report_waits_until_the_search_server_takes_it():
+    async def go(inc):
+        for n in (1, 2, 3):
+            await inc.index_later({"source": f"incident/{n}/report/1", "title": str(n)})
+        fresh = await inc.index_waiting()
+        async with inc.pool.connection() as conn:
+            await conn.execute("update incident_index_queue set at = now() - interval '5 minutes' where source <> 'incident/3/report/1'")
+            await conn.execute("update incident_index_queue set at = now() - interval '8 days' where source = 'incident/3/report/1'")
+        await inc.index_done("incident/1/report/1")
+        return fresh, await inc.index_waiting()
+
+    assert _run(go) == ([], [{"source": "incident/2/report/1", "title": "2"}])

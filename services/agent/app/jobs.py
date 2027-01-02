@@ -199,7 +199,8 @@ class Jobs:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 # 수정 작업의 결과는 진행 이벤트(fix_runs)로 나가므로 전달한 것으로 친다
-                "update agent_jobs set status = %s, status_code = %s, result = %s, finished_at = now(), "
+                # 묻는 사람의 토큰은 일이 끝나면 지운다 (행은 retention_days 동안 남고 백업에도 들어간다)
+                "update agent_jobs set status = %s, status_code = %s, result = %s, finished_at = now(), request = request #- '{delegation,token}', "
                 "delivered_at = case when kind = 'fix' then now() else delivered_at end where id = %s and status = 'running' and worker = %s "
                 "returning id, kind, status_code, result, context, attempts",
                 ("done" if status_code < 500 else "failed", status_code, Jsonb(result), job_id, self.worker))
