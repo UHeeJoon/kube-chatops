@@ -1,6 +1,6 @@
 """파드별 채점: 서비스 합계로는 절반으로 보이는 "파드 하나의 문제" 를 가려낸다.
 
-모델 입력(오류율, 지연)은 demo 전체 합계다. 파드 둘 중 하나가 오류 8% 를 내면 합계는 4% 라 판정 경계에 걸리고,
+모델 입력(오류율, 지연)은 대상 앱 전체 합계다. 파드 둘 중 하나가 오류 8% 를 내면 합계는 4% 라 판정 경계에 걸리고,
 걸려도 어느 파드인지 알 수 없다. 같은 모델에 파드별 값을 한 줄씩 넣어 본다.
 요청 수는 파드 하나의 몫이므로 파드 수를 곱해 합계와 같은 눈금으로 맞춘다 (모델의 평소 값이 합계 기준이다).
 
@@ -9,26 +9,26 @@
 
 from __future__ import annotations
 
-from .features import PATH_FILTER
+from .features import CONTAINER, NAMESPACE, PATH_FILTER
 
-_REQ = f'http_requests_total{{namespace="demo", {PATH_FILTER}}}'
-_MEM = 'container_memory_working_set_bytes{namespace="demo", container="app"}'
-_LIMIT = 'max by (pod) (kube_pod_container_resource_limits{namespace="demo", container="app", resource="memory"})'
+_REQ = f'http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}}}'
+_MEM = f'container_memory_working_set_bytes{{namespace="{NAMESPACE}", container="{CONTAINER}"}}'
+_LIMIT = f'max by (pod) (kube_pod_container_resource_limits{{namespace="{NAMESPACE}", container="{CONTAINER}", resource="memory"}})'
 
 POD_QUERIES = {
     "rps": f"sum by (pod) (rate({_REQ}[2m]))",
     "error_ratio": (
-        f'sum by (pod) (rate(http_requests_total{{namespace="demo", {PATH_FILTER}, status=~"5.."}}[2m]))'
+        f'sum by (pod) (rate(http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}, status=~"5.."}}[2m]))'
         f" / sum by (pod) (rate({_REQ}[2m]))"
     ),
     "p95_seconds": (
         "histogram_quantile(0.95, sum by (le, pod) "
-        f'(rate(http_request_duration_seconds_bucket{{namespace="demo", {PATH_FILTER}}}[2m])))'
+        f'(rate(http_request_duration_seconds_bucket{{namespace="{NAMESPACE}", {PATH_FILTER}}}[2m])))'
     ),
     "mem_ratio": f"max by (pod) ({_MEM}) / {_LIMIT}",
     "mem_growth": (
         f"(max by (pod) (deriv({_MEM}[5m])) * 60 / {_LIMIT})"
-        ' and on (pod) (time() - max by (pod) (kube_pod_container_state_started{namespace="demo", container="app"}) > 300)'
+        f' and on (pod) (time() - max by (pod) (kube_pod_container_state_started{{namespace="{NAMESPACE}", container="{CONTAINER}"}}) > 300)'
     ),
 }
 MAX_PODS = 20

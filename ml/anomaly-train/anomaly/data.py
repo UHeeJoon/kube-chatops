@@ -15,43 +15,47 @@ import httpx
 import numpy as np
 import pandas as pd
 
+# 모델이 보는 앱 하나. 학습과 서빙이 같은 값이어야 한다 (기본값은 함께 배포하는 demo 앱).
+NAMESPACE = os.environ.get("ANOMALY_NAMESPACE") or "demo"
+CONTAINER = os.environ.get("ANOMALY_CONTAINER") or "app"
 PATH_FILTER = 'path!~"/chaos/.*|/metrics|/healthz.*"'
 
 FEATURE_QUERIES = {
-    "rps": f'sum(rate(http_requests_total{{namespace="demo", {PATH_FILTER}}}[2m]))',
+    "rps": f'sum(rate(http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}}}[2m]))',
     "error_ratio": (
-        f'sum(rate(http_requests_total{{namespace="demo", {PATH_FILTER}, status=~"5.."}}[2m]))'
-        f' / sum(rate(http_requests_total{{namespace="demo", {PATH_FILTER}}}[2m]))'
+        f'sum(rate(http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}, status=~"5.."}}[2m]))'
+        f' / sum(rate(http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}}}[2m]))'
     ),
     "p95_seconds": (
         "histogram_quantile(0.95, sum by (le) "
-        f'(rate(http_request_duration_seconds_bucket{{namespace="demo", {PATH_FILTER}}}[2m])))'
+        f'(rate(http_request_duration_seconds_bucket{{namespace="{NAMESPACE}", {PATH_FILTER}}}[2m])))'
     ),
     "mem_ratio": (
-        'max(max by (pod) (container_memory_working_set_bytes{namespace="demo", container="app"})'
-        ' / max by (pod) (kube_pod_container_resource_limits{namespace="demo", container="app", resource="memory"}))'
+        f'max(max by (pod) (container_memory_working_set_bytes{{namespace="{NAMESPACE}", container="{CONTAINER}"}})'
+        f' / max by (pod) (kube_pod_container_resource_limits{{namespace="{NAMESPACE}", container="{CONTAINER}", resource="memory"}}))'
     ),
     # 메모리 증가 속도 (분당, 한도 대비). 누수를 메모리가 아직 낮을 때부터 잡는다.
     # 재시작 직후 5분은 새 컨테이너 메모리가 0 에서 차오르며 가짜 급증이 생기므로 값을 비운다 (→ 모델이 평소 값으로 봄).
     "mem_growth": (
-        'max(max by (pod) (deriv(container_memory_working_set_bytes{namespace="demo", container="app"}[5m])) * 60'
-        ' / max by (pod) (kube_pod_container_resource_limits{namespace="demo", container="app", resource="memory"})'
-        ' and on (pod) (time() - max by (pod) (kube_pod_container_state_started{namespace="demo", container="app"}) > 300))'
+        f'max(max by (pod) (deriv(container_memory_working_set_bytes{{namespace="{NAMESPACE}", container="{CONTAINER}"}}[5m])) * 60'
+        f' / max by (pod) (kube_pod_container_resource_limits{{namespace="{NAMESPACE}", container="{CONTAINER}", resource="memory"}})'
+        f' and on (pod) (time() - max by (pod) (kube_pod_container_state_started{{namespace="{NAMESPACE}", container="{CONTAINER}"}}) > 300))'
     ),
     # 한 주기(1시간) 전 같은 시점의 요청 수: 63~58분 전의 평균. 요청 급감을 "평소 이 시점 대비 비율" 로 보는 기준값이다.
     # 데모 부하는 1시간 주기다 (60분 간격 자기상관 0.87). 한 점만 쓰면 정상에서도 비율이 0.59 까지 흔들려 5분 평균을 쓴다.
-    "rps_prev_cycle": f'avg_over_time((sum(rate(http_requests_total{{namespace="demo", {PATH_FILTER}}}[2m])))[5m:1m] offset 58m)',
+    "rps_prev_cycle": f'avg_over_time((sum(rate(http_requests_total{{namespace="{NAMESPACE}", {PATH_FILTER}}}[2m])))[5m:1m] offset 58m)',
 }
 
 # 장애 주입을 켜면 1, 끄면 0. demo-app: kind = latency | error | leak, load-gen: kind = traffic_drop (요청 급감)
-LABEL_QUERY = 'max by (kind) (demo_chaos_active{namespace="demo"})'
+LABEL_QUERY = f'max by (kind) (demo_chaos_active{{namespace="{NAMESPACE}"}})'
 
 # 장애 주입 표시가 없는데 운영 알림이 울리던 분 (실제 장애, 잘못된 배포, 격리된 파드의 재시작 반복).
 # 정답을 모르는 구간이다. 정상으로 두면 그 값이 "평소" 로 학습되고, 평가에서는 맞게 잡은 것이 오탐으로 세어진다
 # (11-27 19:34 메모리 급증 14분: 실제 문제였는데 주입 표시가 없어 오탐으로 집계됐다).
 # 모델이 보는 지표(지연, 오류율, 메모리)에 대한 알림만 쓴다. 파드 재시작·보안 알림은 서비스 지표가 멀쩡한 채로 오래 울릴 수 있어
 # (격리된 파드 하나가 144분 재시작을 반복하는 동안 지표는 정상이었다) 넣으면 정상 데이터만 잃는다.
-INCIDENT_QUERY = 'max(ALERTS{namespace="demo", alertstate="firing", alertname=~"DemoHighLatency|DemoHighErrorRate|DemoMemoryNearLimit"})'
+INCIDENT_ALERTS = os.environ.get("INCIDENT_ALERTS") or "DemoHighLatency|DemoHighErrorRate|DemoMemoryNearLimit"
+INCIDENT_QUERY = f'max(ALERTS{{namespace="{NAMESPACE}", alertstate="firing", alertname=~"{INCIDENT_ALERTS}"}})'
 
 STEP_SECONDS = 60
 CHUNK = timedelta(hours=12)  # query_range 는 시계열당 11,000 점까지라 나눠서 읽는다
