@@ -214,6 +214,8 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
             parts.insert(2, f"오늘 LLM 비용: ${await runtime.context.ledger.spent_today():.2f} (하루 한도 ${settings.daily_budget_usd:.2f})")
         except Exception:  # noqa: BLE001  비용 줄이 없다고 답을 막지는 않는다
             pass
+    if missing := getattr(runtime.context.toolbox, "unavailable", None):  # 모르면 "로그가 없다" 를 "조용했다" 로 읽는다
+        parts.append(f"지금 연결되지 않는 도구: {', '.join(missing)} (그쪽 자료는 확인하지 못했다고 적는다)")
     # 앞의 실행이 도구 호출 도중에 끊겼으면(파드 재시작, 시간 초과) 대화가 결과 없는 tool_use 로 끝나 있다. 그 위에 새 메시지를 붙이면
     # API 가 거절해 이 스레드는 다시 쓸 수 없게 된다. 실행되지 않았다는 결과를 채워 대화를 이어 갈 수 있게 한다.
     dangling = _tool_uses(state["messages"][-1]) if state.get("messages") and state["messages"][-1].get("role") == "assistant" else []
