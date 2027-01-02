@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any
 
+from .results import fit
+
 
 async def prefetch(toolbox: Any, alert: dict[str, Any]) -> list[str]:
     """알림 조사는 관련 런북과 과거 사건을 미리 붙여 준다 (모델이 찾으러 한 턴을 쓰지 않게, 그리고 빠뜨리지 않게).
@@ -125,9 +127,9 @@ async def _run_checks(toolbox: Any, checks: list[tuple[str, dict]]) -> str:
     results = await asyncio.gather(*(toolbox.call(t, a) for t, a in checks), return_exceptions=True)
     rows = []
     for (tool, args), res in zip(checks, results):
-        text = f"조회 실패: {type(res).__name__}" if isinstance(res, BaseException) else clip(_unwrap(res[0]), CHECK_RESULT_CHARS, "잘림. 뒤가 필요하면 범위를 좁혀 다시 조회")
+        text = f"조회 실패: {type(res).__name__}" if isinstance(res, BaseException) else fit(_unwrap(res[0]), CHECK_RESULT_CHARS)
         rows.append(f"[{tool} {json.dumps(args, ensure_ascii=False)}]\n{text}")
-    return ("런북의 확인 항목을 방금 실행한 결과 (지금 상태의 조회 결과. 잘렸다고 적힌 것 말고는 같은 조회를 다시 부르지 않습니다):\n<checks>\n"
+    return ("런북의 확인 항목을 방금 실행한 결과 (지금 상태의 조회 결과. 줄였거나 잘렸다고 적힌 것 말고는 같은 조회를 다시 부르지 않습니다):\n<checks>\n"
             + "\n\n".join(rows) + "\n</checks>")
 
 

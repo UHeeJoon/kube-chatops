@@ -116,4 +116,18 @@ def test_cut_results_say_so():
             return ("<tool_output>\n" + "x" * 9000 + "\n</tool_output>", False) if name == "k8s__get_pod_status" else out
 
     parts = run(Long(document={**CHECKS_DOC, "content": CHECKS_DOC["content"] + "가" * 9000}, tools=TOOLS))
-    assert "get_document 로 읽음]" in parts[0] and "잘림. 뒤가 필요하면" in parts[1]
+    assert "get_document 로 읽음]" in parts[0] and "자 잘림. 범위를 좁혀 다시 조회" in parts[1]
+
+
+def test_long_check_results_keep_every_kind_of_field():
+    """목록이 길어도 뒤의 값이 사라지지 않는다 (글자 수로 자르면 total 이 없어졌다)."""
+    import asyncio
+
+    from app.prefetch import _run_checks
+
+    class Box:
+        async def call(self, tool, args):
+            return '<tool_output>\n{"events":[' + ",".join('{"message":"%s"}' % ("m" * 80) for _ in range(200)) + '],"total":200}\n</tool_output>', False
+
+    text = asyncio.run(_run_checks(Box(), [("k8s__get_events", {})]))
+    assert '"total":200' in text and "개 생략" in text and len(text) < 3500
