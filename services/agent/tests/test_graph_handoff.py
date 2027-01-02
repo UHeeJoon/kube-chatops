@@ -1,6 +1,5 @@
-import pytest
 
-graph = pytest.importorskip("app.graph")
+from app import graph
 
 
 def _a(*blocks):

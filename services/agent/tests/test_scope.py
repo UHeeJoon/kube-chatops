@@ -112,25 +112,11 @@ def test_promql_hubble():
     assert promql_outside('hubble_drop_total{source_namespace="demo", destination_namespace="kube-system"}', ["demo", "kube-system"]) is None
 
 
-def test_toolbox_blocks_before_calling(monkeypatch):
+def test_toolbox_blocks_before_calling():
     import asyncio
 
-    import pytest
-
-    for mod in ("mcp", "httpx2", "opentelemetry", "pydantic_settings"):  # CI 의 가벼운 환경에는 없다 (범위 검사 자체는 위에서 본다)
-        pytest.importorskip(mod)
-    for k in ("API_TOKEN", "ANTHROPIC_API_KEY", "PG_PASSWORD"):
-        monkeypatch.setenv(k, "x" * 40)
-
     from app.scope import Delegation
-    import importlib.util
-    import pathlib
-
-    # test_safety 가 app.toolbox 를 빈 모듈로 바꿔 두므로 실제 파일을 다른 이름으로 읽는다
-    spec = importlib.util.spec_from_file_location("app.toolbox_real", pathlib.Path(__file__).parent.parent / "app" / "toolbox.py")
-    real = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(real)
-    Toolbox = real.Toolbox
+    from app.toolbox import Toolbox
 
     class Boom:
         async def call_tool(self, *a, **k):  # 범위 밖이면 여기까지 오면 안 된다
@@ -198,3 +184,12 @@ def test_note_names_bound_namespaces():
     bound = note(AgentScope(namespaces=["demo", "demo-2"], limit="demo,demo-2"))
     assert "demo, demo-2 네임스페이스에 묶여" in bound and "넓힐지" in bound
     assert "묶여" not in note(AgentScope(namespaces=["demo"]))
+
+def test_timeline_is_ordered_by_instant_not_by_text():
+    """알림은 UTC(Z), 도구 결과는 현지 시각(+09:00)으로 적힌다."""
+    from app.incidents import timeline_rows
+
+    inc = {"reports": [{"id": 1, "at": "2026-12-11T16:10:00+00:00", "report": {"headline": "보고"}, "timeline": {
+        "alerts": [{"alertname": "A", "started_at": "2026-12-11T16:05:00Z"}],
+        "kernel_events": {"by_pod": [{"pod": "p", "count": 1, "first": "2026-12-12T01:00:00+09:00", "last": "2026-12-12T01:00:00+09:00"}]}}}]}
+    assert [t.split()[0] for _, t in timeline_rows(inc)] == ["파드", "알림", "에이전트"]

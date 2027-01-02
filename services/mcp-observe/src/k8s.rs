@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::common::{
-    MAX_BODY_BYTES, Metrics, Scope, Text, ToolError, ToolResult, cut, default_namespace, instrumented, opt_str, parse, to_json, too_big,
+    MAX_BODY_BYTES, Metrics, Scope, Text, ToolError, ToolResult, cut, default_namespace, instrumented, opt_str, parse, to_json,
+    to_json_rows, too_big,
 };
 
 pub const TOOLS: [&str; 4] = ["get_pod_status", "get_events", "describe_deployment", "rollout_history"];
@@ -88,6 +89,19 @@ fn sixty() -> i64 {
 struct List<T> {
     #[serde(default = "Vec::new")]
     items: Vec<T>,
+    #[serde(default)]
+    metadata: ListMeta,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListMeta {
+    /// 뒤에 더 있을 때 몇 개인지 (API 서버가 어림한 수)
+    #[serde(default)]
+    remaining_item_count: Option<i64>,
+    /// 있는지만 본다: 비어 있지 않으면 목록이 잘렸다
+    #[serde(default, rename = "continue")]
+    more: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -519,8 +533,18 @@ fn pod_row<'a>(p: &'a Pod<'a>, now: DateTime<Utc>) -> PodRow<'a> {
 
 fn pods_json(body: &[u8], namespace: &str, now: DateTime<Utc>) -> ToolResult {
     let list: List<Pod> = parse(body, "쿠버네티스")?;
-    let pods: Vec<PodRow> = list.items.iter().map(|p| pod_row(p, now)).collect();
-    to_json(&serde_json::json!({ "namespace": namespace, "count": pods.len(), "pods": pods }))
+    let mut pods: Vec<PodRow> = list.items.iter().map(|p| pod_row(p, now)).collect();
+    // 문제 있는 파드가 먼저. 길이 한도로 빠지는 것은 멀쩡한 파드의 한 줄이다
+    pods.sort_by_key(|p| p.containers.is_none());
+    let unhealthy = pods.iter().filter(|p| p.containers.is_some()).count();
+    let mut head = serde_json::json!({ "namespace": namespace, "count": pods.len(), "unhealthy": unhealthy });
+    if list.metadata.more.as_deref().is_some_and(|c| !c.is_empty())
+        && let Some(o) = head.as_object_mut()
+    {
+        let rest = list.metadata.remaining_item_count.map_or_else(|| "더".to_owned(), |n| format!("{n}개 더"));
+        o.insert("truncated".into(), format!("파드가 {rest} 있음. label_selector 로 좁혀 다시 조회").into());
+    }
+    to_json_rows(head, "pods", &pods)
 }
 
 fn events_json(body: &[u8], namespace: &str, minutes: i64, warnings_only: bool, now: DateTime<Utc>) -> ToolResult {
@@ -548,7 +572,16 @@ fn events_json(body: &[u8], namespace: &str, minutes: i64, warnings_only: bool, 
     rows.sort_by_key(|a| std::cmp::Reverse(a.at));
     let count = rows.len();
     rows.truncate(50);
-    to_json(&serde_json::json!({ "namespace": namespace, "minutes": minutes, "count": count, "events": rows }))
+    let mut head = serde_json::json!({ "namespace": namespace, "minutes": minutes, "count": count, "shown": rows.len() });
+    if minutes > 60
+        && let Some(o) = head.as_object_mut()
+    {
+        // 기본값(--event-ttl 1h)이면 그 전의 이벤트는 이미 지워졌다
+        let oldest = list.items.iter().filter_map(|e| opt_str(&e.last_timestamp).or(opt_str(&e.metadata.creation_timestamp))).min();
+        o.insert("oldest_kept".into(), oldest.into());
+        o.insert("note".into(), "쿠버네티스는 이벤트를 보통 1시간만 둔다. oldest_kept 앞의 일은 여기에 없다고 없었던 것이 아니다".into());
+    }
+    to_json_rows(head, "events", &rows)
 }
 
 fn deployment_json(body: &[u8], name: &str) -> ToolResult {
@@ -731,7 +764,7 @@ impl K8s {
         if !selector.is_empty() && !self.inner.label_selector.is_match(selector) {
             return Err(ToolError::input("label_selector 는 key=value 를 쉼표로 이은 형식이어야 합니다 (예: app.kubernetes.io/name=web)"));
         }
-        let body = self.get(&format!("/api/v1/namespaces/{ns}/pods?{}", query(&[("labelSelector", selector), ("limit", "50")]))).await?;
+        let body = self.get(&format!("/api/v1/namespaces/{ns}/pods?{}", query(&[("labelSelector", selector), ("limit", "200")]))).await?;
         pods_json(&body, ns, Utc::now())
     }
 
@@ -767,13 +800,15 @@ impl K8s {
     }
 
     #[tool(
-        description = "파드 목록과 상태 (phase, 준비, 재시작 수, 마지막 종료 이유 예: OOMKilled, 대기 이유 예: CrashLoopBackOff).\n\nlabel_selector 예: app.kubernetes.io/name=web"
+        description = "파드 목록과 상태 (phase, 준비, 재시작 수, 마지막 종료 이유 예: OOMKilled, 대기 이유 예: CrashLoopBackOff).\n\n문제 있는 파드가 먼저 온다. label_selector 예: app.kubernetes.io/name=web"
     )]
     async fn get_pod_status(&self, Parameters(a): Parameters<PodArgs>) -> String {
         instrumented(&self.inner.metrics, "get_pod_status", &a, self.pods(&a)).await
     }
 
-    #[tool(description = "최근 `minutes` 분(최대 1440) 의 이벤트를 최신순으로 최대 50개. object_name 으로 특정 리소스만 볼 수 있다.")]
+    #[tool(
+        description = "최근 `minutes` 분(최대 1440) 의 이벤트를 최신순으로 최대 50개. object_name 으로 특정 리소스만 볼 수 있다. 클러스터는 이벤트를 보통 1시간만 두므로 그 전의 일은 로그·지표·사건 기록으로 본다."
+    )]
     async fn get_events(&self, Parameters(a): Parameters<EventArgs>) -> String {
         instrumented(&self.inner.metrics, "get_events", &a, self.events(&a)).await
     }
@@ -904,10 +939,11 @@ mod tests {
              "containerStatuses":[{"name":"app","ready":false,"restartCount":3,"image":"img","state":{"waiting":{"reason":"CrashLoopBackOff"}},
                "lastState":{"terminated":{"reason":"OOMKilled","exitCode":137,"finishedAt":"2026-12-11T09:59:00Z"}}}]}}]}"#;
         let out: serde_json::Value = serde_json::from_str(&pods_json(body, "demo", now()).unwrap()).unwrap();
-        let ok = &out["pods"][0];
+        assert_eq!((&out["count"], &out["unhealthy"]), (&serde_json::json!(2), &serde_json::json!(1)));
+        let ok = &out["pods"][1];
         assert_eq!(ok["age"], "1h30m");
         assert!(ok.get("containers").is_none() && ok.get("quarantined").is_none());
-        let bad = &out["pods"][1];
+        let bad = &out["pods"][0];
         assert_eq!(bad["age"], "2m0s");
         assert_eq!(bad["quarantined"], true);
         assert_eq!(bad["restarts"], 3);

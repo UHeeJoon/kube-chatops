@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -136,10 +137,10 @@ async def snapshot(toolbox: Toolbox, alert: dict[str, Any] | None) -> dict[str, 
     # 보안 도구는 알림이 가리키는 네임스페이스의 기록을 읽는다 (없으면 도구 기본값)
     namespaces = {(a.get("labels") or {}).get("namespace") for a in (alert or {}).get("alerts") or []} - {None, ""}
     ns = {"namespace": next(iter(namespaces))} if len(namespaces) == 1 else {}
-    for key, name, args in TIMELINE_TOOLS:
-        if name not in have:
-            continue
-        text, is_error = await toolbox.call(name, {**args, **ns} if name in SCOPED_TIMELINE else args)
+    wanted = [(key, name, {**args, **ns} if name in SCOPED_TIMELINE else args) for key, name, args in TIMELINE_TOOLS if name in have]
+    # 보고가 이 조회를 기다린다: 함께 부른다
+    results = await asyncio.gather(*(toolbox.call(name, args) for _, name, args in wanted))
+    for (key, _, _), (text, is_error) in zip(wanted, results):
         out[key] = {"error": _unwrap(text)} if is_error else _unwrap(text)
     return out
 
@@ -401,9 +402,19 @@ def _kst(iso: str | None) -> str:
     if not iso:
         return "-"
     try:
-        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(KST).strftime("%m-%d %H:%M:%S")
+        at = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(KST).strftime("%m-%d %H:%M:%S")
     except ValueError:
         return iso
+
+
+def _instant(iso: str) -> float:
+    """시각 비교용. 시차가 다른 시각(+09:00, Z)이 섞여 글자로는 순서가 맞지 않는다. 시차가 없으면 UTC."""
+    try:
+        at = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def timeline_rows(inc: dict[str, Any]) -> list[tuple[str, str]]:
@@ -440,7 +451,7 @@ def timeline_rows(inc: dict[str, Any]) -> list[tuple[str, str]]:
                 codes = ", ".join(str(x.get("code")) for x in (j.get("reasons") or [])[:5])
                 add(j.get("flagged_at"), f"파드 `{j.get('pod')}` 의 세션({entry})을 {level}으로 판단 (점수 {j.get('score')}, 신호 {codes or '-'})")
         add(r.get("at"), f"에이전트 보고 #{r['id']}: {(r.get('report') or {}).get('headline') or r.get('question') or ''}")
-    return sorted(rows)
+    return sorted(rows, key=lambda r: (_instant(r[0]), r[1]))
 
 
 def to_markdown(inc: dict[str, Any]) -> str:

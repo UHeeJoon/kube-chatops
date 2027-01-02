@@ -92,21 +92,40 @@ async fn handle_message(app: &App, event: &Value, kind: &str) {
     }
 }
 
-/// 스레드의 앞 글. 읽지 못하면(권한, Slack 오류, 5초 넘음) None 으로 두고 질문은 그대로 넘긴다.
+/// 스레드를 읽는 쪽 수와 한 쪽의 글 수. Slack 은 오래된 글부터 주므로, 첫 쪽만 읽으면 긴 스레드의 최근 글이 빠진다.
+const THREAD_PAGES: usize = 5;
+const THREAD_PAGE_SIZE: u32 = 200;
+
+/// 스레드의 앞 글. 5초 안에 읽은 데까지 쓰고, 하나도 못 읽으면(권한, Slack 오류) None 으로 두고 질문은 그대로 넘긴다.
 async fn thread_history(app: &App, channel: &str, thread_ts: &str, current_ts: &str) -> Option<String> {
-    let resp = match tokio::time::timeout(Duration::from_secs(5), app.slack.replies(channel, thread_ts, 30)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            log::warn("thread history failed", json!({"error": e.to_string()}));
-            return None;
+    let mut msgs: Vec<Value> = Vec::new();
+    let read = async {
+        let mut cursor: Option<String> = None;
+        for _ in 0..THREAD_PAGES {
+            let mut page = app.slack.replies(channel, thread_ts, THREAD_PAGE_SIZE, cursor.as_deref()).await.map_err(|e| e.to_string())?;
+            cursor = next_cursor(&page);
+            if let Some(Value::Array(more)) = page.get_mut("messages").map(Value::take) {
+                msgs.extend(more);
+            }
+            if cursor.is_none() {
+                break;
+            }
         }
-        Err(_) => {
-            log::warn("thread history failed", json!({"error": "timeout"}));
-            return None;
-        }
+        Ok::<(), String>(())
     };
-    let msgs = resp.get("messages").and_then(Value::as_array)?;
-    crate::slack::thread::history_text(msgs, current_ts)
+    let failed = match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => Some("timeout".to_string()),
+    };
+    if let Some(error) = failed {
+        log::warn("thread history failed", json!({"error": error, "read": msgs.len()}));
+    }
+    crate::slack::thread::history_text(&msgs, current_ts)
+}
+
+fn next_cursor(page: &Value) -> Option<String> {
+    page.pointer("/response_metadata/next_cursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)
 }
 
 const LINK: &str = "계정 연결";

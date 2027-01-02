@@ -107,3 +107,13 @@ def test_runbook_that_does_not_name_the_alert_is_attached_without_running_its_ch
     # 사람이 검토한 런북이 아니면(사건 기록) 알림 이름이 있어도 실행하지 않는다
     tb = FakeToolbox(document={**CHECKS_DOC, "trust": "generated", "source": "incident/3/report/1"}, tools=TOOLS)
     assert len(run(tb)) == 1 and [c for c in tb.calls if not c.startswith("runbook__")] == []
+
+
+def test_cut_results_say_so():
+    class Long(FakeToolbox):
+        async def call(self, name, args):
+            out = await super().call(name, args)
+            return ("<tool_output>\n" + "x" * 9000 + "\n</tool_output>", False) if name == "k8s__get_pod_status" else out
+
+    parts = run(Long(document={**CHECKS_DOC, "content": CHECKS_DOC["content"] + "가" * 9000}, tools=TOOLS))
+    assert "get_document 로 읽음]" in parts[0] and "잘림. 뒤가 필요하면" in parts[1]
