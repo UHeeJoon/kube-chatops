@@ -37,6 +37,12 @@ def test_only_posts_the_agent_has_not_seen_are_kept():
     assert unseen("사람: 주문 API 응답이 느려짐, 원인은 메모리 부족 이거 맞아?", THREAD)
 
 
+def test_short_and_repeated_posts_are_not_mistaken_for_old_ones():
+    thread = [{"role": "user", "content": "요청 종류: 조사\n\n질문: 응답이 왜 느려?\n\n스레드의 앞 글:\n<thread>\n봇(01-02 14:00): 경고 · demo-app 재시작\n</thread>"}]
+    history = "봇(01-02 14:00): 경고 · demo-app 재시작\n사람(01-02 14:01): 응답이 왜 느려?\n사람(01-02 14:03): 응\n봇(01-02 15:00): 경고 · demo-app 재시작"
+    assert unseen(history, thread).splitlines() == history.splitlines()[-2:]
+
+
 def test_first_run_keeps_everything_and_nothing_new_is_none():
     assert unseen("봇: a\n사람: b", []) == "봇: a\n사람: b"
     assert unseen("", []) is None and unseen(None, THREAD) is None

@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 TURN = "요청 종류:"  # intake 가 만드는 user 메시지의 첫 줄
+QUESTION = "\n질문: "  # 그 메시지에서 사람이 물은 말
 KEEP_CHARS = 1500  # 오래된 턴의 도구 결과에서 남기는 앞부분
 MIN_SAVED = 20_000  # 이만큼(글자) 줄일 수 있을 때만 줄인다. 줄이면 대화 캐시를 다시 써야 한다
 CLOSE = "\n</tool_output>"
@@ -35,13 +36,21 @@ def _blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     return [b for b in content or [] if isinstance(b, dict)]
 
 
-def _said(messages: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    """(모델이 받은 글 전부, 에이전트가 낸 말의 조각들). 도구 결과는 보지 않는다."""
-    got, own = [], []
+def _post(line: str) -> tuple[str, str]:
+    """스레드 글 한 줄 → (누가·언제, 내용). 시각이 있으면 같은 말이라도 다시 올라온 글은 다른 글이다."""
+    m = _WHO.match(line)
+    return (_norm(m.group(0)), _norm(line[m.end():])) if m else ("", _norm(line))
+
+
+def _said(messages: list[dict[str, Any]]) -> tuple[set[tuple[str, str]], list[str], list[str]]:
+    """(앞에서 붙인 스레드 글, 앞의 질문, 에이전트가 낸 말의 조각). 도구 결과는 보지 않는다."""
+    posts, asked, own = set(), [], []
     for m in messages:
         for b in _blocks(m):
-            if m.get("role") == "user" and b.get("type") == "text":
-                got.append(_norm(b.get("text")))
+            if b.get("type") == "text" and m.get("role") == "user":
+                text, _, thread = str(b.get("text") or "").partition("<thread>\n")
+                posts |= {_post(ln) for ln in thread.partition("\n</thread>")[0].splitlines()}
+                asked.append(text.partition(QUESTION)[2])
             elif b.get("type") == "text":
                 own.append(_norm(b.get("text"))[:60])
             elif b.get("type") == "tool_use" and b.get("name") == "submit_report":
@@ -49,7 +58,12 @@ def _said(messages: list[dict[str, Any]]) -> tuple[str, list[str]]:
                 own.append(_norm(report.get("headline"))[:60])
                 # 보고서의 세부는 스레드 댓글로 따로 나간다: 원인 제목으로 알아본다
                 own += [_norm(c.get("title"))[:40] for c in report.get("causes") or [] if isinstance(c, dict)]
-    return "\n".join(got), [x for x in own if len(x) >= 8]
+    return posts, [q for q in asked if q], [x for x in own if len(x) >= 8]
+
+
+def _asked(body: str, questions: list[str]) -> bool:
+    """앞의 질문인가. 짧은 말("응", "재시작")은 다른 질문의 앞부분일 수 있어 통째로 같아야 한다."""
+    return any(body == _norm(q.split("\n\n")[0]) or (len(body) >= 12 and _norm(q).startswith(body)) for q in questions)
 
 
 def unseen(history: str | None, messages: list[dict[str, Any]]) -> str | None:
@@ -57,13 +71,14 @@ def unseen(history: str | None, messages: list[dict[str, Any]]) -> str | None:
     lines = [ln for ln in (history or "").splitlines() if ln.strip()]
     if not messages:
         return "\n".join(lines) or None
-    got, own = _said(messages)
+    posts, questions, own = _said(messages)
+    untimed = {body for who, body in posts if who in ("봇", "사람")}  # 시각을 붙이기 전에 저장된 대화
     out = []
     for line in lines:
-        body = _norm(_WHO.sub("", line))
-        if not body or _SKIPPED.match(line.strip()) or body in got:
+        who, body = _post(line)
+        if not body or _SKIPPED.match(line.strip()) or (who, body) in posts or body in untimed:
             continue
-        if not line.startswith("사람") and any(x in body for x in own):
+        if _asked(body, questions) if who.startswith("사람") else any(x in body for x in own):
             continue
         out.append(line)
     return "\n".join(out) or None

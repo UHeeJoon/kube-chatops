@@ -55,7 +55,7 @@ def fit(text: str, limit: int) -> str:
     except ValueError:
         data = None
     if isinstance(data, dict | list):
-        for items, chars in ((40, 1000), (25, 500), (15, 300), (10, 200), (6, 150), (3, 100)):
+        for items, chars in ((400, 8000), (150, 4000), (80, 2000), (40, 1000), (25, 500), (15, 300), (10, 200), (6, 150), (3, 100)):
             out = json.dumps(_prune(data, items, chars), ensure_ascii=False, separators=(",", ":"))
             if len(out) <= limit - 60:
                 return out + "\n(길어서 목록 일부를 줄임. 범위를 좁히면 모두 보임)"

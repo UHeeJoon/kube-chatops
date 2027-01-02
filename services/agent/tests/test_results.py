@@ -35,3 +35,8 @@ def test_long_json_keeps_both_ends_and_stays_json():
 def test_short_and_plain_text():
     assert fit("짧음", 10) == "짧음"
     assert fit("가" * 20, 10).startswith("가" * 10 + "\n...[뒤 10자 잘림")
+
+
+def test_one_long_document_keeps_most_of_its_text():
+    out = fit(json.dumps({"title": "런북", "content": "가" * 15000}, ensure_ascii=False), 12000)
+    assert out.count("가") == 8000 and "7000자 생략" in out
