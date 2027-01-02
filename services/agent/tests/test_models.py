@@ -57,3 +57,10 @@ def test_job_priority_puts_security_alerts_first_and_people_last():
     assert job_priority({"alerts": [{"labels": {"alertname": "DemoHighLatency"}}]}) == 1
     assert job_priority({"alerts": []}) == 1
     assert job_priority(None) == 2
+
+
+def test_thread_moves_up_when_a_person_asks_for_an_investigation():
+    heavy, answer = ("opus", "medium", "heavy"), ("sonnet", "low", "answer")
+    assert sticky("sonnet", "low", True, heavy, ("opus", "medium")) == heavy
+    assert sticky("opus", "medium", True, heavy, ("opus", "medium")) == ("opus", "medium", "thread")
+    assert sticky("opus", "medium", True, answer, ("opus", "medium")) == ("opus", "medium", "thread")  # 내리지는 않는다

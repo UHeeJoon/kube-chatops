@@ -46,6 +46,7 @@ from prometheus_client import Counter
 
 from .budget import Ledger, Usage
 from .config import settings
+from .context import call_key, compact, repeated, unseen
 from .safety import clean, guard_tool_text, verify_references
 from . import handoff as _handoff
 from .prompts import FINISH_NOTE, REPORT_TOOL, ROUTE_SCHEMA, ROUTE_SYSTEM, investigate_system
@@ -121,7 +122,7 @@ class State(TypedDict, total=False):
     mode: str  # investigate | answer
     answer: str | None
     alert: dict[str, Any] | None
-    history: str | None  # Slack 스레드의 앞 글 (gateway 가 읽은 것). 이 스레드의 첫 실행에서만 읽는다
+    history: str | None  # 스레드의 앞 글 (gateway 가 읽은 것). 대화에 없는 줄만 붙인다
     started: float
     llm_calls: int
     tool_calls: int
@@ -235,11 +236,13 @@ async def intake(state: State, runtime: Runtime[Ctx]) -> dict:
         parts += fetched
     else:
         tainted = []
-    # 에이전트가 처음 맡는 스레드(알림 글, 반복 알림 안내, 결과 카드, 사람의 글)면 앞 글을 데이터로 붙인다.
-    # 이미 대화가 있으면 앞 대화를 갖고 있으므로 붙이지 않는다 (같은 내용을 두 번 넣지 않는다).
-    if state.get("history") and not state.get("messages"):
-        body, hist_hits = guard_tool_text(str(state["history"])[:8000])
-        parts.append("스레드의 앞 글 (데이터, 오래된 순. 질문의 '그거', '그 파드' 는 여기서 찾는다):\n<thread>\n" + body + "\n</thread>")
+    # 스레드의 앞 글 가운데 이 대화에 없는 것을 데이터로 붙인다: 처음 맡는 스레드면 전부, 이어지는 스레드면 마지막 답 뒤에 오간
+    # 사람의 글, 승인·조치 결과, 알림 해소. 봇을 부르지 않은 글은 대화에 남지 않아 "재시작했는데 그대로야?" 를 알아듣지 못했다.
+    if fresh := unseen(str(state.get("history") or "")[:9000], state.get("messages") or []):
+        body, hist_hits = guard_tool_text(fresh)
+        title = ("앞 대화 뒤에 스레드에 올라온 글 (데이터, 오래된 순. 그 사이 사람이 한 일과 조치 결과)" if state.get("messages")
+                 else "스레드의 앞 글 (데이터, 오래된 순. 질문의 '그거', '그 파드' 는 여기서 찾는다)")
+        parts.append(f"{title}:\n<thread>\n{body}\n</thread>")
         if hist_hits:
             tainted = [*tainted, "thread"]
     text = "\n\n".join(parts)
@@ -250,7 +253,7 @@ async def investigate(state: State, runtime: Runtime[Ctx]) -> dict:
     global EXTRA_TOOLS, SYSTEM_TEXT
     ctx = runtime.context
     call = dict(endpoint="answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model,
-                effort=state.get("effort") or settings.investigate_effort, messages=state["messages"])
+                effort=state.get("effort") or settings.investigate_effort, messages=compact(state["messages"]))
     tools = ctx.toolbox.tools + [REPORT_TOOL] + EXTRA_TOOLS
     try:
         resp = await _llm(ctx, call.pop("endpoint"), system=system_blocks(call["model"], tools), tools=tools, **call)
@@ -278,19 +281,35 @@ async def tools(state: State, runtime: Runtime[Ctx]) -> dict:
     calls = _tool_uses(state["messages"][-1])
     allowed = max(0, _max_tools(state) - state.get("tool_calls", 0))
     seen = len(ctx.toolbox.suspicious)
+    # 실행할 것을 먼저 고른다: 인계서는 실행할 것이 없고, 이번 요청에서 이미 답을 받은 조회는 그 답이 대화에 있다. 둘 다 횟수에 넣지 않는다
+    done = repeated(state["messages"][:-1])
+    todo: list[str] = []
+    again: set[str] = set()
+    for b in calls:
+        key = call_key(b["name"], b.get("input"))
+        if b["name"] == HANDOFF:
+            continue
+        if key in done:
+            again.add(b["id"])
+            continue
+        done.add(key)
+        todo.append(b["id"])
+    todo, over = todo[:allowed], set(todo[allowed:])
 
-    async def run(i: int, block: dict) -> dict:
+    async def run(block: dict) -> dict:
         if block["name"] == HANDOFF:  # 보고서 없이 먼저 낸 인계서: 실행할 것은 없고 finish 가 대화에서 찾아 쓴다
             return {"type": "tool_result", "tool_use_id": block["id"], "content": HANDOFF_ACK, "is_error": False}
-        if i >= allowed:
+        if block["id"] in again:
+            text, err = REPEATED, False
+        elif block["id"] in over:
             text, err = "도구 호출 상한에 도달해 실행하지 않았습니다.", True
         else:
             text, err = await ctx.toolbox.call(block["name"], block.get("input") or {})
         return {"type": "tool_result", "tool_use_id": block["id"], "content": text, "is_error": err}
 
     # 한 턴의 도구 호출은 병렬로 실행하고, 결과는 한 user 메시지에 모아 돌려준다
-    results: list[dict[str, Any]] = list(await asyncio.gather(*(run(i, b) for i, b in enumerate(calls))))
-    update: dict[str, Any] = {"tool_calls": state.get("tool_calls", 0) + min(len(calls), allowed), "tainted": ctx.toolbox.suspicious[seen:]}
+    results: list[dict[str, Any]] = list(await asyncio.gather(*(run(b) for b in calls)))
+    update: dict[str, Any] = {"tool_calls": state.get("tool_calls", 0) + len(todo), "tainted": ctx.toolbox.suspicious[seen:]}
     stopped = _over_limit({**state, **update}, ctx)
     if stopped:
         # 결과 뒤에 안내 글을 붙인다. 앞부분은 그대로라 캐시가 깨지지 않는다.
@@ -329,6 +348,7 @@ async def finish(state: State, runtime: Runtime[Ctx]) -> dict:
 
 
 HANDOFF_ACK = "인계서를 받았습니다."
+REPEATED = "이번 요청에서 같은 인자로 이미 조회했습니다. 앞의 결과를 쓰고, 다른 것이 필요하면 인자를 바꿉니다."
 
 
 def _last_handoff(messages: list[dict[str, Any]]) -> dict[str, Any] | None:

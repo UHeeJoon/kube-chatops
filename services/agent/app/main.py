@@ -84,7 +84,7 @@ class InvestigateIn(BaseModel):
     alert: dict[str, Any] | None = None
     mode: Literal["investigate", "answer"] = Field("investigate", description="answer: 단순 조회. 짧은 답, 보고서 없음")
     delegation: Delegation | None = Field(default=None, description="KubeScope 질문: 묻는 사람의 토큰과 조회 범위. 있으면 그 권한 밖은 조회하지 않는다")
-    history: str | None = Field(default=None, max_length=9000, description="Slack 스레드의 앞 글 (gateway 가 읽은 것). 이 스레드의 첫 실행에서만 쓴다")
+    history: str | None = Field(default=None, max_length=9000, description="스레드의 앞 글 (gateway 가 읽은 것). 대화에 없는 줄만 붙인다")
 
 
 class JobIn(InvestigateIn):

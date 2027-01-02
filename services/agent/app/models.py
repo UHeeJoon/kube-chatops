@@ -7,8 +7,8 @@
 | 가벼운 알림 조사 | Sonnet / low | 런북의 확인 조회만으로 원인이 드러나는 알림. 11-28 비교에서 Opus 와 같은 원인·조치를 냈다 |
 | 그 밖의 조사 | Opus / medium | 보안 사건(공격자가 만든 글을 읽는다), 비교해 보지 않은 알림, 알림 없이 사람이 시킨 조사 |
 
-한 스레드는 처음 고른 모델을 끝까지 쓴다. 대화에 thinking 블록이 그대로 저장돼 있어 모델을 바꾸면 이어 보낼 수 없고,
-effort 만 바꿔도 그 스레드의 대화 캐시가 깨진다.
+한 스레드는 처음 고른 모델을 이어서 쓴다 (모델이나 effort 를 바꾸면 대화 캐시를 다시 쓴다). 올리는 것만 예외다:
+질문이나 가벼운 알림으로 시작한 스레드에서 사람이 조사를 시키면 무거운 쪽으로 바꾼다. 앞 모델의 생각 블록은 API 가 빼고 읽는다.
 """
 
 from __future__ import annotations
@@ -34,8 +34,10 @@ def choose(mode: str, alert: dict | None, *, heavy: tuple[str, str], light: tupl
 
 def sticky(stored_model: str | None, stored_effort: str | None, has_history: bool, picked: tuple[str, str, str],
            legacy: tuple[str, str]) -> tuple[str, str, str]:
-    """스레드에 이미 정해진 모델이 있으면 그것을 쓴다. 이 기능 이전에 시작된 스레드(기록은 있는데 모델이 없음)는 예전 설정을 쓴다."""
+    """스레드에 이미 정해진 모델이 있으면 그것을 쓴다 (이번 일이 더 무거우면 올린다). 이 기능 이전에 시작된 스레드(기록은 있는데 모델이 없음)는 예전 설정을 쓴다."""
     if stored_model:
+        if picked[2] == "heavy" and (stored_model, stored_effort or legacy[1]) != picked[:2]:
+            return picked
         return stored_model, stored_effort or legacy[1], "thread"
     if has_history:
         return (*legacy, "thread")
