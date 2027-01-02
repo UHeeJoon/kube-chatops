@@ -5,7 +5,8 @@
 
 - 사건(incidents): 같은 네임스페이스에서 INCIDENT_GAP_MINUTES 안에 이어진 알림 조사를 하나로 묶는다. 보안 알림은 서로 묶고,
   장애 알림은 같은 알림이거나 같은 파드일 때만 묶는다 (이어서 난 다른 장애가 한 사건이 되지 않게)
-  (예: WAF 차단 → 웹셸 차단 → 투하 실행 차단 = 한 번의 공격). 사람이 Slack 에서 물어 시작한 조사는 묶지 않고 하나씩.
+  (예: WAF 차단 → 웹셸 차단 → 투하 실행 차단 = 한 번의 공격). 사람이 Slack 에서 물어 시작한 조사는 하나씩, 사건이 있는 스레드에서
+  이어 시킨 조사는 그 사건의 다음 보고로 (따로 두면 "오늘 몇 건", "몇 번 재발" 이 부풀려진다).
 - 보고(incident_reports): 조사 한 번. 알림 원문, 에이전트 보고서, 에이전트가 부른 도구와 결과,
   그리고 그 시점의 타임라인 스냅숏(막힌 요청의 출발 IP·규칙·시각, 커널 보안 이벤트)을 함께 넣는다.
   스냅숏은 LLM 없이 MCP 도구를 직접 불러 만든다 (비용 0).
@@ -24,12 +25,15 @@ from typing import Any
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from .context import turn_starts
 from .safety import NOTE, for_memory
 from .toolbox import Toolbox
 
 log = logging.getLogger("agent.incidents")
 
 INCIDENT_GAP_MINUTES = 30
+THREAD_HOURS = 24  # 사건이 있는 스레드에서 이 시간 안에 이어 시킨 조사는 그 사건의 보고로 본다
+TRACE_CALLS = 40
 TIMELINE_MINUTES = 30
 RESULT_CHARS = 2000  # 도구 결과는 앞부분만 (근거 확인용. 전문은 Loki 에 7일)
 KST = timezone(timedelta(hours=9))
@@ -104,8 +108,10 @@ def _unwrap(text: str) -> Any:
         return body
 
 
-def tool_trace(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """이번 조사에서 부른 도구 (마지막 limit 개): 이름, 인자, 결과 앞부분."""
+def tool_trace(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """이번 조사에서 부른 도구: 이름, 인자, 결과 앞부분. 대화에는 앞 요청의 조회도 있으므로 이번 요청이 시작된 곳부터 본다."""
+    starts = turn_starts(messages)
+    messages = messages[starts[-1]:] if starts else messages
     results: dict[str, Any] = {}
     uses: list[dict[str, Any]] = []
     for m in messages:
@@ -118,8 +124,8 @@ def tool_trace(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any
             elif b.get("type") == "tool_result":
                 results[b.get("tool_use_id")] = b.get("content")
     out = []
-    for b in uses[-limit:] if limit > 0 else []:
-        if b.get("name") == "submit_report":
+    for b in uses[-TRACE_CALLS:]:
+        if b.get("name") in ("submit_report", "submit_handoff"):
             continue
         res = results.get(b.get("id"))
         res = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
@@ -232,6 +238,11 @@ class Incidents:
                     "order by last_at desc limit 1 for update",
                     (namespace, category, INCIDENT_GAP_MINUTES, category, alertname or "", pods))
                 row = await cur.fetchone()
+            else:
+                cur = await conn.execute(
+                    "select id, severity from incidents where id = (select incident_id from incident_reports where thread_id = %s "
+                    "and at > now() - make_interval(hours => %s) order by at desc limit 1) for update", (thread_id, THREAD_HOURS))
+                row = await cur.fetchone()
             if row is None:
                 cur = await conn.execute(
                     "insert into incidents (namespace, source, severity, title, alert_names, category, pods) values (%s, %s, %s, %s, %s, %s, %s) returning id",
@@ -241,19 +252,21 @@ class Incidents:
                 incident_id = row["id"]
                 worse = SEVERITY_RANK.get(severity or "", 0) > SEVERITY_RANK.get(row["severity"] or "", 0)
                 await conn.execute(
-                    "update incidents set last_at = now(), severity = %s, "
+                    # 사람이 이어 시킨 조사는 마지막 알림 시각을 바꾸지 않는다 (그 뒤에 온 다른 알림이 이 사건에 묶이지 않게).
+                    # 더 심각해졌으면 제목도 그때의 결론으로 바꾼다
+                    "update incidents set last_at = case when %s then now() else last_at end, severity = %s, title = case when %s then %s else title end, "
                     "alert_names = (select array(select distinct unnest(alert_names || %s::text[]))), "
                     "pods = (select array(select distinct unnest(pods || %s::text[]))) where id = %s",
-                    (severity if worse else row["severity"], [alertname] if alertname else [], pods, incident_id))
+                    (bool(alert), severity if worse else row["severity"], worse, title, [alertname] if alertname else [], pods, incident_id))
             await conn.execute(
                 "insert into incident_reports (incident_id, thread_id, alertname, question, alert, report, tool_trace, timeline, stopped_by, tool_calls, cost_usd) "
                 "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (incident_id, thread_id, alertname, question, Jsonb(alert), Jsonb(report), Jsonb(trace), Jsonb(timeline), stopped_by, tool_calls, cost_usd))
             cur = await conn.execute(
-                "update incidents set report_count = report_count + 1, cost_usd = cost_usd + %s where id = %s returning report_count",
+                "update incidents set report_count = report_count + 1, cost_usd = cost_usd + %s where id = %s returning report_count, namespace, category",
                 (cost_usd, incident_id))
-            count = (await cur.fetchone())["report_count"]
-        return {"incident_id": incident_id, "report_no": count}
+            saved = await cur.fetchone()
+        return {"incident_id": incident_id, "report_no": saved["report_count"], "namespace": saved["namespace"], "category": saved["category"]}
 
     async def recent_report(self, alert: dict[str, Any], minutes: int) -> dict[str, Any] | None:
         """같은 알림을 같은 대상에 대해 최근에 조사한 보고가 있으면 돌려준다 (반복 조사 억제용)."""

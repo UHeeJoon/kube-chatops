@@ -1,0 +1,69 @@
+"""사건 묶기를 실제 Postgres 에서 시험한다 (JOBS_TEST_DSN. 없으면 건너뛴다)."""
+
+import asyncio
+import os
+
+import pytest
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from app.incidents import Incidents, tool_trace
+
+DSN = os.environ.get("JOBS_TEST_DSN", "")
+ALERT = {"alerts": [{"labels": {"alertname": "HighErrors", "namespace": "shop", "pod": "web-1"}}]}
+
+
+def _run(fn):
+    async def main():
+        pool = AsyncConnectionPool(DSN + " options='-c search_path=pg_temp'", min_size=1, max_size=1, open=False,
+                                   kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
+        await pool.open(wait=True)
+        inc = Incidents(pool)
+        await inc.setup()
+        try:
+            return await fn(inc)
+        finally:
+            await pool.close()
+    return asyncio.run(main())
+
+
+def _save(inc, thread, status, headline, alert=None):
+    return inc.record(thread_id=thread, question="다시 조사해줘", alert=alert, report={"status": status, "headline": headline},
+                      trace=[], timeline={}, stopped_by="done", tool_calls=1, cost_usd=0.1)
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_followup_in_an_incident_thread_joins_that_incident():
+    async def go(inc):
+        first = await _save(inc, "t1", "warning", "오류 조금", ALERT)
+        before = (await inc.get(first["incident_id"]))["last_at"]
+        again = await _save(inc, "t1", "critical", "주문의 30% 실패")
+        other = await _save(inc, "t2", "warning", "다른 질문")
+        return first, before, again, other, await inc.get(first["incident_id"])
+
+    first, before, again, other, saved = _run(go)
+    assert again["incident_id"] == first["incident_id"] != other["incident_id"]
+    assert (again["report_no"], again["namespace"], again["category"]) == (2, "shop", "ops")
+    assert (saved["title"], saved["severity"], saved["last_at"]) == ("주문의 30% 실패", "critical", before)
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_milder_report_keeps_the_title():
+    async def go(inc):
+        first = await _save(inc, "t1", "critical", "주문의 30% 실패", ALERT)
+        await _save(inc, "t3", "warning", "오류 줄어듦", ALERT)
+        return await inc.get(first["incident_id"])
+
+    saved = _run(go)
+    assert (saved["title"], saved["severity"], saved["report_count"]) == ("주문의 30% 실패", "critical", 2)
+
+
+def test_trace_covers_only_this_request():
+    def turn(i, name):
+        return [{"role": "user", "content": f"요청 종류: 조사\n\n질문: {i}"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": i, "name": name, "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i, "content": "<tool_output>\nok\n</tool_output>"}]}]
+
+    got = tool_trace([*turn("1", "k8s__get_events"), *turn("2", "loki__search_logs"), {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "9", "name": "submit_report", "input": {}}, {"type": "tool_use", "id": "8", "name": "submit_handoff", "input": {}}]}])
+    assert got == [{"tool": "loki__search_logs", "args": {}, "result": "ok"}]
