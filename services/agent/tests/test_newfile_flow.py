@@ -61,7 +61,7 @@ def go(monkeypatch, *, render_ok=True):
     for name, fn in (("commit", commit), ("ci_result", ci), ("discard_branch", discard)):
         monkeypatch.setattr(main.fixwork, name, fn)
     monkeypatch.setattr(main.settings, "fix_enabled", True)
-    state = NS(fixes=runs, fix_blocked=None, fix_tools=(None, NS(read=read, connections=conns), None), ledger=NS(spent_today=zero))
+    state = NS(fixes=runs, fix_blocked=None, fix_pending=False, fix_tools=(None, NS(read=read, connections=conns), None), ledger=NS(spent_today=zero))
     asyncio.run(main._run_fix(state, "abcdef012345"))
     return runs.run, commits, llm
 

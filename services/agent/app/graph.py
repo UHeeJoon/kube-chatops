@@ -46,6 +46,7 @@ from prometheus_client import Counter
 
 from .budget import Ledger, Usage
 from .config import settings
+from .jobs import usage_limited
 from .context import call_key, compact, repeated, unseen
 from .results import alert_text
 from .safety import clean, guard_tool_text, verify_references
@@ -114,6 +115,8 @@ async def enable_handoff() -> str | None:
                                           messages=[{"role": "user", "content": "연결 확인입니다. 도구를 부르지 말고 '확인' 이라고만 답하세요."}],
                                           output_config={"effort": "low"}, **FALLBACK)
     except anthropic.BadRequestError as e:
+        if usage_limited(e):  # 사용 한도도 400 으로 온다. 도구를 거절한 것이 아니다
+            raise
         return f"API 가 인계서 도구를 거절함: {e.message[:300]}"
     EXTRA_TOOLS, SYSTEM_TEXT = [tool], text
     return None
