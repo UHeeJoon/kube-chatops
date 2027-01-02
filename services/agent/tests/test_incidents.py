@@ -73,6 +73,22 @@ def test_thread_state_remembers_security_incidents():
 
 
 @pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
+def test_a_thread_pointed_at_an_earlier_incident_continues_it():
+    attack = {"alerts": [{"labels": {"alertname": "Waf", "namespace": "shop", "category": "security"}}]}
+
+    async def go(inc):
+        first = await _save(inc, "t1", "critical", "공격", attack)
+        await inc.link_thread("t2", attack, first["incident_id"])
+        await inc.link_thread("busy", attack, None)
+        states = [await inc.thread_state(t) for t in ("t2", "busy")]
+        return first, states, await _save(inc, "t2", "ok", "멈춤"), await _save(inc, "busy", "warning", "따로")
+
+    first, states, again, other = _run(go)
+    assert states == [{"recent": True, "security": True}, {"recent": False, "security": True}]
+    assert again["incident_id"] == first["incident_id"] != other["incident_id"]
+
+
+@pytest.mark.skipif(not DSN, reason="JOBS_TEST_DSN 없음")
 def test_list_keeps_to_the_given_namespaces():
     async def go(inc):
         await _save(inc, "t1", "warning", "오류", ALERT)

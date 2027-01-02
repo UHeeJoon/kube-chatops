@@ -76,6 +76,15 @@ SCHEMA = (
     "alter table incidents add column if not exists category text not null default 'ops'",
     "alter table incidents add column if not exists pods text[] not null default '{}'",
     "create index if not exists incidents_last_at on incidents (last_at desc)",
+    # 새로 조사하지 않고 앞의 조사를 가리킨 스레드. 거기서 이어 시킨 조사도 그 사건의 일로 본다. 조사 중이던 것을 가리켰으면 아직 사건 번호가 없다.
+    """
+    create table if not exists incident_threads (
+      thread_id text primary key,
+      incident_id bigint references incidents(id) on delete cascade,
+      security boolean not null default false,
+      at timestamptz not null default now()
+    )
+    """,
     # 지금 조사 중인 알림 (12-03). 보고서가 나오기 전에 같은 알림이 또 오면 둘 다 조사하지 않게 한다. 조사가 끝나면 지운다.
     """
     create table if not exists incident_inflight (
@@ -241,8 +250,10 @@ class Incidents:
                 row = await cur.fetchone()
             else:
                 cur = await conn.execute(
-                    "select id, severity from incidents where id = (select incident_id from incident_reports where thread_id = %s "
-                    "and at > now() - make_interval(hours => %s) order by at desc limit 1) for update", (thread_id, THREAD_HOURS))
+                    "select id, severity from incidents where id = (select incident_id from ("
+                    "select incident_id, at from incident_reports where thread_id = %(t)s "
+                    "union all select incident_id, at from incident_threads where thread_id = %(t)s and incident_id is not null) x "
+                    "where at > now() - make_interval(hours => %(h)s) order by at desc limit 1) for update", {"t": thread_id, "h": THREAD_HOURS})
                 row = await cur.fetchone()
             if row is None:
                 cur = await conn.execute(
@@ -273,10 +284,21 @@ class Incidents:
         """이 스레드에 기록된 사건: recent 는 이어 시킨 조사를 묶을 만큼 최근인지, security 는 보안 사건이 있었는지 (기간과 상관없이)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "select coalesce(bool_or(r.at > now() - make_interval(hours => %s)), false) as recent, "
-                "coalesce(bool_or(i.category = 'security'), false) as security "
-                "from incident_reports r join incidents i on i.id = r.incident_id where r.thread_id = %s", (THREAD_HOURS, thread_id))
+                "select coalesce(bool_or(x.incident_id is not null and x.at > now() - make_interval(hours => %(h)s)), false) as recent, "
+                "coalesce(bool_or(x.security or i.category = 'security'), false) as security from ("
+                "select incident_id, at, false as security from incident_reports where thread_id = %(t)s "
+                "union all select incident_id, at, security from incident_threads where thread_id = %(t)s) x "
+                "left join incidents i on i.id = x.incident_id", {"h": THREAD_HOURS, "t": thread_id})
             return dict(await cur.fetchone())
+
+    async def link_thread(self, thread_id: str, alert: dict[str, Any], incident_id: int | None) -> None:
+        """새로 조사하지 않은 스레드를 앞의 사건에 잇는다."""
+        security = any((a.get("labels") or {}).get("category") == "security" for a in alert.get("alerts") or [])
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "insert into incident_threads (thread_id, incident_id, security) values (%s, %s, %s) on conflict (thread_id) do update set "
+                "incident_id = coalesce(excluded.incident_id, incident_threads.incident_id), "
+                "security = incident_threads.security or excluded.security, at = now()", (thread_id, incident_id, security))
 
     async def recent_report(self, alert: dict[str, Any], minutes: int) -> dict[str, Any] | None:
         """같은 알림을 같은 대상에 대해 최근에 조사한 보고가 있으면 돌려준다 (반복 조사 억제용)."""
