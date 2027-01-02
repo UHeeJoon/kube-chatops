@@ -85,6 +85,14 @@ SCHEMA = (
       at timestamptz not null default now()
     )
     """,
+    # 런북 검색 서버에 아직 넣지 못한 사건 보고. 넣으면 지운다 (서버가 내려가 있던 사이의 사건이 검색에서 영영 빠지지 않게)
+    """
+    create table if not exists incident_index_queue (
+      source text primary key,
+      doc jsonb not null,
+      at timestamptz not null default now()
+    )
+    """,
     # 지금 조사 중인 알림 (12-03). 보고서가 나오기 전에 같은 알림이 또 오면 둘 다 조사하지 않게 한다. 조사가 끝나면 지운다.
     """
     create table if not exists incident_inflight (
@@ -353,6 +361,22 @@ class Incidents:
         async with self.pool.connection() as conn:
             await conn.execute("delete from incident_inflight where id = %s", (claim_id,))
 
+    async def index_later(self, doc: dict[str, Any]) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute("insert into incident_index_queue (source, doc) values (%s, %s) on conflict (source) do update set doc = excluded.doc",
+                               (doc["source"], Jsonb(doc)))
+
+    async def index_done(self, source: str) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute("delete from incident_index_queue where source = %s", (source,))
+
+    async def index_waiting(self, limit: int = 50) -> list[dict[str, Any]]:
+        """넣지 못한 보고 (오래된 것부터). 방금 것은 처음 보내는 중일 수 있어 뺀다. 이레가 지나도록 넣지 못한 것은 버린다."""
+        async with self.pool.connection() as conn:
+            await conn.execute("delete from incident_index_queue where at < now() - interval '7 days'")
+            cur = await conn.execute("select doc from incident_index_queue where at < now() - interval '1 minute' order by at limit %s", (limit,))
+            return [r["doc"] for r in await cur.fetchall()]
+
     async def list(self, limit: int, namespaces: list[str] | None = None) -> list[dict[str, Any]]:
         """최근 사건. namespaces 를 주면 그 안의 것만 (빈 목록이면 없음)."""
         async with self.pool.connection() as conn:
@@ -370,6 +394,12 @@ class Incidents:
             cur = await conn.execute("select * from incident_reports where incident_id = %s order by at", (incident_id,))
             reports = [_plain(r) for r in await cur.fetchall()]
         return {**_plain(inc), "reports": reports}
+
+
+def cut_bytes(text: str, limit: int) -> str:
+    """UTF-8 로 limit 바이트까지 (글자 중간에서 자르지 않는다). 받는 쪽의 한도가 바이트라 한글은 글자 수의 세 배다."""
+    raw = text.encode()
+    return text if len(raw) <= limit else raw[: limit - 3].decode("utf-8", "ignore") + "…"
 
 
 def search_document(incident_id: int, report_no: int, alertname: str | None, namespace: str, report: dict[str, Any] | None, question: str,
@@ -427,8 +457,8 @@ def search_document(incident_id: int, report_no: int, alertname: str | None, nam
     rules = sorted({r for ip in (blocked.get("by_ip") or blocked.get("ips") or []) for r in (ip.get("rules") or {})}) if isinstance(blocked, dict) else []
     entities = {"alert": [alertname] if alertname else [], "ip": [str(x) for x in ips[:20] if x], "rule": sorted({str(r).split(":")[0].strip() for r in rules})[:20],  # "942100: SQL Injection ..." → 번호만 (받는 쪽은 공백이 든 값을 버린다)
                 "pod": [str(p) for p in pods[:20] if p] + ([str(pod)] if pod else [])}
-    return {"kind": "incident", "source": f"incident/{incident_id}/report/{report_no}", "title": f"사건 #{incident_id}: {headline}",
-            "content": "\n".join(lines),
+    return {"kind": "incident", "source": f"incident/{incident_id}/report/{report_no}", "title": cut_bytes(f"사건 #{incident_id}: {headline}", 500),
+            "content": cut_bytes("\n".join(lines), 20_000),
             "meta": {"incident_id": incident_id, "report_no": report_no, "alertname": alertname, "namespace": namespace, "severity": rep.get("status"),
                      "tainted": tainted, "entities": {k: v for k, v in entities.items() if v}}}
 

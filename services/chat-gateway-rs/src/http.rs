@@ -27,6 +27,7 @@ use crate::kubescope;
 use crate::log;
 use crate::metrics::Metrics;
 use crate::py;
+use crate::repos::broker::Block;
 use crate::repos::check as repos;
 use crate::slack::{check, layout};
 
@@ -431,7 +432,10 @@ async fn repo_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
             o.insert("probe".into(), probe.get(&c.name).map_or(Value::Null, |code| json!(code)));
             if c.role.is_some() {
                 let why = agent_block(c, &agent);
-                o.insert("agent".into(), json!({"usable": why.is_none(), "reason": why}));
+                o.insert(
+                    "agent".into(),
+                    json!({"usable": why.is_none(), "retry": why.as_ref().is_some_and(|b| b.retry), "reason": why.map(|b| b.reason)}),
+                );
             }
         }
         conns.insert(c.name.clone(), p);
@@ -440,12 +444,12 @@ async fn repo_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
 }
 
 /// agent 가 이 연결을 쓸 수 없는 이유 (꺼짐, 아직 확인 전, 규칙·권한 문제).
-fn agent_block(c: &repos::Connection, checked: &std::collections::HashMap<String, Option<String>>) -> Option<String> {
+fn agent_block(c: &repos::Connection, checked: &std::collections::HashMap<String, Option<Block>>) -> Option<Block> {
     if !c.enabled {
-        return Some("연결이 꺼져 있습니다 (enabled false)".into());
+        return Some(Block::fixed("연결이 꺼져 있습니다 (enabled false)"));
     }
     match checked.get(&c.name) {
-        None => Some("기본 브랜치 규칙과 앱 권한을 아직 확인하지 못했습니다".into()),
+        None => Some(Block::retry("기본 브랜치 규칙과 앱 권한을 아직 확인하지 못했습니다")),
         Some(why) => why.clone(),
     }
 }
@@ -485,13 +489,18 @@ async fn repo_call(
     };
     let (rest, query, body) = repos::resolve(conn, &rest, query, body);
     let denied = match caller {
-        Caller::N8n => repos::check(conn, method, &rest, &query, body.as_ref()),
-        Caller::Agent => repos::check_agent(conn, method, &rest, &query, body.as_ref()).or_else(|| {
+        Caller::N8n => repos::check(conn, method, &rest, &query, body.as_ref()).map(Block::fixed),
+        Caller::Agent => repos::check_agent(conn, method, &rest, &query, body.as_ref()).map(Block::fixed).or_else(|| {
             let checked = app.repo_agent.read().map(|p| p.clone()).unwrap_or_default();
             agent_block(conn, &checked)
         }),
     };
-    if let Some(why) = denied {
+    if let Some(Block { reason, retry: true }) = &denied {
+        // 거절이 아니다: agent 는 미뤘다 다시 부른다 (403 이면 수정안을 끝낸다)
+        Metrics::inc(&app.metrics.repo_calls, &[name.as_str(), method, "not_ready"]);
+        return message(503, format!("저장소 연결 '{name}' 을 아직 쓸 수 없습니다: {reason}"));
+    }
+    if let Some(Block { reason: why, .. }) = denied {
         Metrics::inc(&app.metrics.repo_calls, &[name.as_str(), method, "denied"]);
         let mut fields = Map::new();
         for (k, v) in [

@@ -1,8 +1,8 @@
-"""mcp-anomaly — demo 서비스의 최근 지표를 이상 탐지 모델(KServe)에 넣어 이상 구간을 알려 주는 MCP 서버.
+"""mcp-anomaly — 대상 앱의 최근 지표를 이상 탐지 모델(KServe)에 넣어 이상 구간을 알려 주는 MCP 서버.
 
 도구: detect_anomalies
 흐름: Prometheus 에서 1분 단위 특성 4개를 읽음 → KServe 예측 서버(V1) 호출 → 이상 구간으로 묶어 요약.
-모델은 demo 서비스로만 학습했으므로 대상은 demo 하나다.
+모델은 앱 하나로 학습하므로 대상도 그 앱 하나다 (ANOMALY_NAMESPACE, 학습 파이프라인과 같은 값).
 
 모니터: 1분마다 마지막 1분을 모델로 판정해 메트릭으로 내보낸다 (anomaly_model_*). Grafana 대시보드에서
 모델이 지금 무엇을 이상으로 보는지, 어느 특성이 몇 z 벗어났는지, 실제 장애 주입과 맞는지를 본다.
@@ -23,7 +23,7 @@ from prometheus_client import Counter, Gauge
 
 from mcp_common import ToolInputError, instrumented, serve, to_json
 
-from .features import FEATURE_QUERIES
+from .features import FEATURE_QUERIES, NAMESPACE
 from .pods import DISPLAY, POD_QUERIES, pod_findings, pod_rows
 from .spans import STEP, fill_missing_requests, kst, segments
 
@@ -42,7 +42,7 @@ model = httpx2.AsyncClient(timeout=20.0)
 server = MCPServer(
     name="mcp-anomaly",
     instructions=(
-        "demo 서비스 이상 탐지 모델 호출. 최근 지표(요청 수, 오류율, p95 지연, 메모리 사용률)를 학습된 모델로 점수 매겨 "
+        f"{NAMESPACE} 서비스 이상 탐지 모델 호출. 최근 지표(요청 수, 오류율, p95 지연, 메모리 사용률)를 학습된 모델로 점수 매겨 "
         "이상 구간과 가장 크게 벗어난 지표를 알려 준다. 장애 조사 초반에 '언제부터 무엇이 이상했나' 를 확인할 때 쓴다."
     ),
 )
@@ -92,15 +92,17 @@ async def _pods_now(at: int) -> dict | None:
         return None
 
 
-@server.tool()
+DESCRIPTION = f"""{NAMESPACE} 네임스페이스 앱의 최근 `minutes` 분(5~360)을 이상 탐지 모델로 검사한다.
+
+돌려주는 것: 이상으로 판정된 분 수, 이상 구간 목록(시작·끝 KST, 주된 지표, 최대 z-score, 구간 최댓값),
+지금(마지막 분) 상태, 모델 버전, pods(지금 파드별로 따로 채점했을 때 이상인 파드. 일부 파드만 이상이면 그 파드의 문제다). main_signal 은 error_ratio(오류율), p95_log_ms(지연), mem_ratio(메모리), rps(요청 수) 중 하나.
+z-score 는 평소(학습 기간) 대비 몇 표준편차 벗어났는지다. 4 이상이면 이상으로 본다.
+다른 네임스페이스는 이 도구로 볼 수 없다."""
+
+
+@server.tool(description=DESCRIPTION)
 @instrumented
 async def detect_anomalies(minutes: int = 60) -> str:
-    """demo 서비스의 최근 `minutes` 분(5~360)을 이상 탐지 모델로 검사한다.
-
-    돌려주는 것: 이상으로 판정된 분 수, 이상 구간 목록(시작·끝 KST, 주된 지표, 최대 z-score, 구간 최댓값),
-    지금(마지막 분) 상태, 모델 버전, pods(지금 파드별로 따로 채점했을 때 이상인 파드. 일부 파드만 이상이면 그 파드의 문제다). main_signal 은 error_ratio(오류율), p95_log_ms(지연), mem_ratio(메모리), rps(요청 수) 중 하나.
-    z-score 는 평소(학습 기간) 대비 몇 표준편차 벗어났는지다. 4 이상이면 이상으로 본다.
-    """
     if not 5 <= minutes <= MAX_MINUTES:
         raise ToolInputError(f"minutes 는 5~{MAX_MINUTES} 사이여야 합니다")
     end = int(time.time()) // STEP * STEP
@@ -109,7 +111,7 @@ async def detect_anomalies(minutes: int = 60) -> str:
     missing = fill_missing_requests(series["rps"], end)
     stamps = sorted(series["rps"])
     if not stamps:
-        return to_json({"status": "no_data", "message": "최근 demo 요청 지표가 없다 (수집 중단 또는 트래픽 없음)"})
+        return to_json({"status": "no_data", "message": f"최근 {NAMESPACE} 요청 지표가 없다 (수집 중단 또는 트래픽 없음)"})
     rows = [{"ts": ts, **{name: series[name].get(ts) for name in FEATURE_QUERIES}} for ts in stamps]
     resp, pods = await asyncio.gather(
         model.post(MODEL_URL, json={"instances": [{k: r[k] for k in FEATURE_QUERIES} for r in rows]}), _pods_now(stamps[-1]))

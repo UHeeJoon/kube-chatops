@@ -339,3 +339,17 @@ async def test_a_fix_job_result_is_not_sent_to_the_investigation_webhook(q, pool
     await q._redeliver(deliver)
     assert sent == []
     assert (await sql(pool, "select delivered_at is not null as d from agent_jobs where id = %s", jid))[0]["d"]
+
+
+@with_jobs()
+async def test_asker_token_is_gone_when_the_job_ends(q, pool):
+    jid = (await q.enqueue(thread_id="ks", priority=1, request={"question": "q", "delegation": {"token": "t", "scope": {"namespaces": ["shop"]}}},
+                           context={}, key=None))["job_id"]
+    plain = (await q.enqueue(thread_id="slack", priority=1, request={"question": "q"}, context={}, key=None))["job_id"]
+    for _ in range(2):
+        job = await q.claim()
+        assert job["id"] != jid or job["request"]["delegation"]["token"] == "t"  # 처리하는 동안에는 쓴다
+        await q.finish(job["id"], 200, {})
+    async with pool.connection() as conn:
+        rows = {r["id"]: r["request"] for r in await (await conn.execute("select id, request from agent_jobs")).fetchall()}
+    assert rows[jid] == {"question": "q", "delegation": {"scope": {"namespaces": ["shop"]}}} and rows[plain] == {"question": "q"}

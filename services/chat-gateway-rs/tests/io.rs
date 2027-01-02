@@ -16,6 +16,8 @@ use axum::routing::post;
 use chat_gateway::app::App;
 use chat_gateway::config::Config;
 use chat_gateway::metrics::Metrics;
+use chat_gateway::repos::broker::{Block, Broker};
+use chat_gateway::repos::check::parse;
 use chat_gateway::slack::socket;
 use chat_gateway::{forward, http};
 use futures_util::{SinkExt, StreamExt};
@@ -203,6 +205,29 @@ async fn api_checks_token_body_and_blocks() {
     assert_eq!(call(&router, "POST", "/audit", Some(&agent), r#"{"flow": "x"}"#).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&agent), "{}").await.1, json!({"ok": true, "sent": false}));
     assert_eq!(call(&router, "POST", "/kubescope/fixes", Some(&"h".repeat(32)), "{}").await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// 수정안 루프: 아직 확인하지 못한 연결은 503(다시), 규칙·권한 문제는 403(거절). 403 이면 에이전트가 수정안을 끝낸다.
+#[tokio::test]
+async fn a_connection_not_checked_yet_is_not_a_refusal() {
+    let app = app(config("http://127.0.0.1:9/hook", "http://127.0.0.1:9"));
+    let conns = parse(&json!({"deploy": {"repo": "o/deploy", "paths": ["apps/*"], "role": "manifests"}})).unwrap();
+    *app.repos.write().unwrap() = Some(Arc::new(Broker::new(conns, "", "", "http://127.0.0.1:9", app.http.clone()).0));
+    let router = http::router(app.clone());
+    let agent = "g".repeat(32);
+    let path = "/repos/deploy/github/contents/apps/a.yaml";
+    assert_eq!(call(&router, "GET", path, Some(&agent), "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let listed = call(&router, "GET", "/repos", Some(&agent), "").await.1;
+    assert_eq!(
+        (&listed["connections"]["deploy"]["agent"]["usable"], &listed["connections"]["deploy"]["agent"]["retry"]),
+        (&json!(false), &json!(true))
+    );
+    // 연결이 다루지 않는 파일은 확인 전에도 거절이다
+    assert_eq!(call(&router, "GET", "/repos/deploy/github/contents/x/a.yaml", Some(&agent), "").await.0, StatusCode::FORBIDDEN);
+    app.repo_agent.write().unwrap().insert("deploy".into(), Some(Block::fixed("main 에 규칙이 없습니다")));
+    assert_eq!(call(&router, "GET", path, Some(&agent), "").await.0, StatusCode::FORBIDDEN);
+    let listed = call(&router, "GET", "/repos", Some(&agent), "").await.1;
+    assert_eq!(listed["connections"]["deploy"]["agent"], json!({"usable": false, "retry": false, "reason": "main 에 규칙이 없습니다"}));
 }
 
 /// 가짜 Slack: Web API(apps.connections.open, reactions.add, chat.postMessage)와 wss.

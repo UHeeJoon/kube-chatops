@@ -124,23 +124,29 @@ async def lifespan(app: FastAPI):
                 timeout_seconds=settings.job_timeout_seconds, aging_seconds=settings.job_aging_seconds, redeliver_hours=settings.job_redeliver_hours)
     await jobs.setup()
     app.state.jobs = jobs
+    # 워커보다 먼저 정해 둔다: 워커는 시작하자마자 미뤄 둔 수정 작업을 꺼낸다
+    app.state.fix_tools, app.state.fix_blocked, app.state.fix_pending = None, "바깥 수단을 아직 확인하지 못했습니다", True
     jobs.start(lambda req: _run_job(app.state, req), _deliver_result, workers=settings.max_concurrent)
-    fixes.start(_deliver_fix_event)
+    fixes.start(_deliver_fix_event, paused=lambda: settings.fix_enabled and app.state.fix_pending)
     # 바깥 수단(Argo CD·gateway 토큰, dry-run 계정)은 꺼져 있어도 확인해 로그로 남긴다 (켜기 전에 연결을 확인할 수 있게)
-    app.state.fix_tools, app.state.fix_blocked = await _fix_tools()
-    if settings.fix_enabled and not app.state.fix_blocked:
-        # 인계서 칸을 붙인 보고서 도구를 API 가 받는지 먼저 본다. 거절하면 조사는 원래 도구로 계속하고 수정안만 막는다.
-        app.state.fix_blocked = await g.enable_handoff()
-    log.info("수정안 루프 %s, 바깥 수단 %s", "켜짐" if settings.fix_enabled else "꺼짐",
-             ("못 씀: " + app.state.fix_blocked) if app.state.fix_blocked else "준비됨")
+    first = asyncio.Event()
+    fix_setup = asyncio.create_task(_fix_setup_loop(app.state, first))
+    try:  # 보통은 몇 초 안에 끝난다. 늦으면 기다리지 않고 뜬다 (클러스터를 켤 때 Argo CD 가 더 늦게 뜬다)
+        await asyncio.wait_for(first.wait(), timeout=20)
+    except TimeoutError:
+        log.warning("수정안 바깥 수단 확인이 길어져 먼저 뜹니다")
     # KubeScope 의 수정안 화면 채우기: 그 화면이 생기기 전에 만든 것과, KubeScope 가 꺼져 있던 사이에 바뀐 것을 다시 보낸다.
     # 같은 id 면 KubeScope 가 고치므로 뜰 때마다 보내도 된다. 기다리지 않는다 (뜨는 것을 늦추지 않게)
     backfill = asyncio.create_task(_kubescope_backfill(fixes)) if settings.agent_repo_token else None
+    indexing = asyncio.create_task(_index_loop(incidents)) if settings.runbook_ingest_url and settings.mcp_token_runbook else None
     start_http_server(settings.metrics_port)
     log.info("agent ready")
     yield
     if backfill and not backfill.done():
         backfill.cancel()
+    fix_setup.cancel()
+    if indexing:
+        indexing.cancel()
     await fixes.stop()
     await jobs.stop()  # 풀을 닫기 전에: 남은 작업을 대기 상태로 돌려놓는 데 DB 가 필요하다
     if _background:
@@ -212,7 +218,7 @@ async def investigate(body: InvestigateIn, request: Request) -> dict:
 @app.post("/jobs", status_code=202, dependencies=[Depends(require_token), Depends(check_budget)])
 async def jobs_enqueue(body: JobIn, request: Request) -> dict:
     req = body.model_dump(include={"thread_id", "question", "alert", "mode", "history"})
-    if body.delegation is not None:  # 토큰은 작업 표에 평문으로 남는다: 15분짜리이고 작업은 그 안에 끝난다 (만료 뒤엔 쓸모없다)
+    if body.delegation is not None:  # 토큰은 작업이 끝날 때까지 작업 표에 있다 (15분짜리. 끝나면 jobs.finish 가 지운다)
         req["delegation"] = {"token": body.delegation.token.get_secret_value() if body.delegation.token else None, "scope": body.delegation.scope.model_dump()}
     out = await request.app.state.jobs.enqueue(thread_id=body.thread_id, priority=job_priority(body.alert), request=req, context=body.context, key=body.key)
     REQUESTS.labels("jobs", "202").inc()
@@ -263,10 +269,10 @@ async def _kubescope_backfill(fixes: FixRuns) -> int:
     return sent
 
 
-async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway, DryRun] | None, str | None]:
-    """수정 모드가 쓸 바깥 수단과, 못 쓰면 그 이유. dry-run 계정이 dry-run 만 되는지, Argo CD·gateway 에 닿는지 본다."""
+async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway, DryRun] | None, str | None, bool]:
+    """수정 모드가 쓸 바깥 수단, 못 쓰면 그 이유, 다시 확인하면 나아질 수 있는지(지금 닿지 못할 뿐인지). dry-run 계정이 dry-run 만 되는지, Argo CD·gateway 에 닿는지 본다."""
     if not settings.argocd_token or not settings.agent_repo_token:
-        return None, "ARGOCD_TOKEN·AGENT_REPO_TOKEN 이 없습니다"
+        return None, "ARGOCD_TOKEN·AGENT_REPO_TOKEN 이 없습니다", False
     dry = DryRun()
     argo = ArgoCD(settings.argocd_url, settings.argocd_token.get_secret_value())
     gw = Gateway(settings.gateway_url, settings.agent_repo_token.get_secret_value())
@@ -275,11 +281,40 @@ async def _fix_tools() -> tuple[tuple[ArgoCD, Gateway, DryRun] | None, str | Non
         if not problem:
             apps, conns = len(await argo.apps()), await gw.connections()
             log.info("수정안 바깥 수단: Argo CD 앱 %d개, agent 가 쓸 수 있는 연결 %s", apps, sorted(conns))
-    except (ApiUnavailable, ArgoUnavailable, GatewayUnavailable) as e:
-        problem = str(e)
+    except (ApiUnavailable, ArgoUnavailable, GatewayUnavailable, GatewayDenied) as e:
+        return None, str(e), True
     if problem:
-        return None, problem
-    return (argo, gw, dry), None
+        return None, problem, False
+    return (argo, gw, dry), None, False
+
+
+async def _fix_setup(state: Any) -> None:
+    """바깥 수단과 인계서 도구를 확인해 state 에 둔다. 지금 닿지 못할 뿐이면 fix_pending 으로 남겨 다시 확인하게 한다."""
+    try:
+        tools, problem, again = await _fix_tools()
+        if settings.fix_enabled and not problem:
+            # 인계서 도구를 API 가 받는지 먼저 본다. 거절하면 조사는 원래 도구로 계속하고 수정안만 막는다.
+            try:
+                problem = await g.enable_handoff()
+            except anthropic.APIError as e:  # API 에 닿지 못함·사용 한도: 에이전트는 떠야 하고, 거절이 아니므로 다시 본다
+                problem, again = f"Anthropic API 확인 실패: {type(e).__name__}", True
+    except Exception as e:  # noqa: BLE001
+        log.exception("수정안 바깥 수단 확인 중 오류")
+        tools, problem, again = None, f"확인 중 오류: {type(e).__name__}", True
+    state.fix_tools, state.fix_blocked, state.fix_pending = tools, problem, again
+
+
+async def _fix_setup_loop(state: Any, first: asyncio.Event, delay: float = 15) -> None:
+    """될 때까지 확인한다. 전에는 뜰 때 한 번만 봐서, 그때 Argo CD 가 없으면 재시작 전까지 수정안이 막혔다."""
+    while True:
+        await _fix_setup(state)
+        log.info("수정안 루프 %s, 바깥 수단 %s", "켜짐" if settings.fix_enabled else "꺼짐",
+                 ("못 씀: " + state.fix_blocked + (f" ({delay:.0f}초 뒤 다시 확인)" if state.fix_pending else "")) if state.fix_blocked else "준비됨")
+        first.set()
+        if not state.fix_pending:
+            return
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 300)
 
 
 def _source(w: dict[str, Any]) -> Source:
@@ -501,9 +536,11 @@ async def _fix_retry(state: Any, run: dict[str, Any], why: str) -> dict[str, Any
 
 
 async def _fix_open_pr(state: Any, gw: Gateway, run: dict[str, Any], user: str) -> dict[str, Any]:
-    """pr_open 을 잡은 뒤: 쓰는 브랜치의 그 파일이 수정안의 기준과 같을 때만 PR (다르면 file_changed → 다시 만들기)."""
+    """pr_open 을 잡은 뒤: 쓰는 브랜치의 그 파일이 수정안의 기준과 같을 때만 PR (다르면 file_changed → 다시 만들기).
+    PR 을 만들기 전에 저장소에 닿지 못했으면 ready 로 돌려놓는다 (검사를 통과한 수정안을 버리지 않고 다시 누르게)."""
     fixes: FixRuns = state.fixes
     w = run.get("work") or {}
+    asked = False
     try:
         if run["kind"] == "config":
             cur = await gw.read(run["connection"], run["path"], w.get("base_branch"))
@@ -517,9 +554,12 @@ async def _fix_open_pr(state: Any, gw: Gateway, run: dict[str, Any], user: str) 
                     break
         if changed:
             return await fixes.move(run["id"], "file_changed", expect="pr_open", error="수정안을 만든 뒤 그 파일이 바뀌었습니다") or run
+        asked = True
         pr = await gw.github("POST", run["connection"], "pulls", body={
             "title": fixwork.pr_title(run), "head": run["branch"], "base": w.get("base_branch"), "body": fixwork.pr_body(run, user)})
     except (GatewayUnavailable, GatewayDenied) as e:
+        if isinstance(e, GatewayUnavailable) and not asked:
+            return await fixes.move(run["id"], "ready", expect="pr_open", note=f"저장소에 닿지 못해 PR 을 올리지 않음: {e}") or run
         await _fix_fail(state, run, f"PR 을 올리지 못했습니다: {e}")
         return await fixes.get(run["id"]) or run
     return await fixes.update(run["id"], expect="pr_open", pr_number=int((pr or {}).get("number") or 0)) or run
@@ -646,6 +686,8 @@ async def _run_fix(state: Any, fix_id: str) -> tuple[int, dict[str, Any]]:
     run = await fixes.get(fix_id)
     if run is None or run["state"] in progress.TERMINAL:
         return 200, {"fix_run": fix_id, "skipped": True}
+    if settings.fix_enabled and state.fix_pending:  # 아직 모른다: 병합·반영을 기다리던 수정안을 끝내지 않는다
+        raise Defer(30)
     if not settings.fix_enabled or state.fix_blocked or state.fix_tools is None:
         if revise.active(run):  # 통과한 앞 초안까지 버리지 않는다
             await _fix_fail(state, run, state.fix_blocked or "수정 기능이 꺼져 있습니다")
@@ -948,7 +990,7 @@ async def _investigate_claimed(state: Any, body: InvestigateIn, usage: Usage) ->
                             timeline=(timeline := await snapshot(toolbox, body.alert)), stopped_by=stopped,
                             tool_calls=out.get("tool_calls", 0), cost_usd=usage.cost_usd)
                         # 색인(임베딩)은 다음 조사를 위한 것이라 이 보고가 기다리지 않는다
-                        _later(_index_incident(incident, body, out.get("report"), timeline, suspicious=len(suspicious)))
+                        _later(_index_incident(state.incidents, incident, body, out.get("report"), timeline, suspicious=len(suspicious)))
                     except Exception:  # noqa: BLE001
                         log.exception("사건 기록 실패 thread=%s", body.thread_id)
     STOPS.labels(stopped).inc()
@@ -969,20 +1011,47 @@ def _later(work: Coroutine[Any, Any, None]) -> None:
     task.add_done_callback(_background.discard)
 
 
-async def _index_incident(incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:
-    """사건 보고를 런북 검색 서버에 넣는다 (다음 조사의 similar_incidents 가 찾을 수 있게). 실패해도 조사 결과에는 영향이 없다."""
-    token = settings.mcp_token_runbook
-    if not settings.runbook_ingest_url or token is None:
+async def _index_incident(incidents: Incidents, incident: dict[str, Any], body: InvestigateIn, report: dict[str, Any] | None, timeline: dict[str, Any], suspicious: int = 0) -> None:
+    """사건 보고를 런북 검색 서버에 넣는다 (다음 조사의 similar_incidents 가 찾을 수 있게). 실패해도 조사 결과에는 영향이 없다.
+    넣을 글을 먼저 DB 에 두고 성공하면 지운다: 그 서버가 내려가 있으면 _index_loop 가 나중에 넣는다."""
+    if not settings.runbook_ingest_url or settings.mcp_token_runbook is None:
         return
     labels = ((body.alert or {}).get("alerts") or [{}])[0].get("labels") or {}
     doc = search_document(incident["incident_id"], incident["report_no"], labels.get("alertname"), incident["namespace"], report, body.question, timeline,
                           pod=labels.get("pod"), suspicious=suspicious, security=incident["category"] == "security")
     try:
+        await incidents.index_later(doc)
+    except Exception:  # noqa: BLE001 — 적어 두지 못해도 지금 한 번은 보낸다
+        log.exception("색인할 사건을 적어 두지 못함 incident=%s", incident["incident_id"])
+    await _index(incidents, doc)
+
+
+async def _index(incidents: Incidents, doc: dict[str, Any]) -> bool:
+    """한 건을 보낸다. 끝난 일(넣음, 받지 않는 모양이라 거절됨)이면 True, 나중에 다시 보낼 것이면 False."""
+    try:
         async with httpx2.AsyncClient(timeout=20) as client:
-            r = await client.post(settings.runbook_ingest_url, json=doc, headers={"Authorization": f"Bearer {token.get_secret_value()}"})
+            r = await client.post(settings.runbook_ingest_url, json=doc, headers={"Authorization": f"Bearer {settings.mcp_token_runbook.get_secret_value()}"})
+        if r.status_code == 400:
+            log.error("사건 색인 거절 %s: %s", doc["source"], r.text[:200])
+        else:
             r.raise_for_status()
+        await incidents.index_done(doc["source"])
+        return True
     except Exception as e:  # noqa: BLE001
-        log.warning("사건 색인 실패 incident=%s: %s: %s", incident["incident_id"], type(e).__name__, e)
+        log.warning("사건 색인 실패, 나중에 다시 %s: %s: %s", doc["source"], type(e).__name__, e)
+        return False
+
+
+async def _index_loop(incidents: Incidents, every: float = 300) -> None:
+    """넣지 못한 사건 보고를 다시 넣는다. 하나가 실패하면 서버가 아직 없는 것이니 다음 번에."""
+    while True:
+        try:
+            for doc in await incidents.index_waiting():
+                if not await _index(incidents, doc):
+                    break
+        except Exception:  # noqa: BLE001
+            log.exception("사건 색인 다시 보내기 실패")
+        await asyncio.sleep(every)
 
 
 def split_namespaces(value: str | None) -> list[str] | None:
@@ -1102,6 +1171,8 @@ async def fixes_get(fix_id: str, request: Request) -> dict:
 @app.post("/fixes/{fix_id}/use", dependencies=[Depends(require_token)])
 async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
     body = await request.json()
+    if request.app.state.fix_tools is None:  # 상태부터 바꾸면 PR 없이 "PR 을 올림" 이 되고, 버린 PR 은 열린 채 남는다
+        return JSONResponse({"error": f"지금은 저장소를 쓸 수 없습니다 ({request.app.state.fix_blocked}). 잠시 뒤 다시 눌러 주세요"}, status_code=503)
     try:
         fixes, action, user = request.app.state.fixes, str(body.get("action_id") or ""), str(body.get("user_id") or "")
         code, out = await (fixes.revise(fix_id, user, body.get("comments")) if action == progress.REVISE else fixes.press(fix_id, action, user))
@@ -1117,6 +1188,8 @@ async def fixes_use(fix_id: str, request: Request) -> JSONResponse:
         gw = tools[1]
         if out["state"] == "pr_open":  # 버튼을 먼저 잡고(두 번 눌러도 PR 하나) 파일이 그대로인지 본 뒤 PR
             out = await _fix_open_pr(request.app.state, gw, out, str(body.get("user_id") or ""))
+            if out["state"] == "ready":
+                return JSONResponse({"error": "저장소에 닿지 못해 PR 을 올리지 않았습니다. 잠시 뒤 다시 눌러 주세요", "state": "ready"}, status_code=503)
         elif out["state"] == "reverting":
             out = await _fix_open_revert(request.app.state, gw, out, str(body.get("user_id") or ""))
         elif out["state"] in ("discarded", "queued"):  # 버리기 · 다시 만들기(기본 브랜치 끝에서 새로): 지난 fix/ 브랜치를 지운다

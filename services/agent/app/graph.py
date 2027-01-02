@@ -46,6 +46,7 @@ from prometheus_client import Counter
 
 from .budget import Ledger, Usage
 from .config import settings
+from .jobs import usage_limited
 from .context import call_key, compact, repeated, unseen
 from .results import alert_text
 from .safety import clean, guard_tool_text, verify_references
@@ -85,11 +86,13 @@ WARM_SECONDS = 3600
 _warm: dict[tuple[str, str], float] = {}
 
 
-def system_blocks(model: str, tools: list[dict[str, Any]], now: float | None = None) -> list[dict[str, Any]]:
+def system_blocks(model: str, tools: list[dict[str, Any]], now: float | None = None,
+                  text: str | None = None) -> list[dict[str, Any]]:
     """시스템 블록과 그 캐시 지점. SYSTEM_CACHE_TTL 이 auto 면 같은 앞부분을 한 시간 안에 보낸 적이 있을 때만 1시간 캐시."""
+    text = SYSTEM_TEXT if text is None else text
     ttl = settings.system_cache_ttl
     now = time.monotonic() if now is None else now
-    key = (model, ",".join(t["name"] for t in tools) + "|" + str(hash(SYSTEM_TEXT)))
+    key = (model, ",".join(t["name"] for t in tools) + "|" + str(hash(text)))
     if ttl == "auto":
         last = _warm.get(key)
         ttl = "1h" if last is not None and now - last < WARM_SECONDS else "5m"
@@ -97,7 +100,7 @@ def system_blocks(model: str, tools: list[dict[str, Any]], now: float | None = N
         _warm.clear()
     _warm[key] = now
     cache = {"type": "ephemeral", "ttl": "1h"} if ttl == "1h" else {"type": "ephemeral"}
-    return [{"type": "text", "text": SYSTEM_TEXT, "cache_control": cache}]
+    return [{"type": "text", "text": text, "cache_control": cache}]
 
 
 async def enable_handoff() -> str | None:
@@ -112,6 +115,8 @@ async def enable_handoff() -> str | None:
                                           messages=[{"role": "user", "content": "연결 확인입니다. 도구를 부르지 말고 '확인' 이라고만 답하세요."}],
                                           output_config={"effort": "low"}, **FALLBACK)
     except anthropic.BadRequestError as e:
+        if usage_limited(e):  # 사용 한도도 400 으로 온다. 도구를 거절한 것이 아니다
+            raise
         return f"API 가 인계서 도구를 거절함: {e.message[:300]}"
     EXTRA_TOOLS, SYSTEM_TEXT = [tool], text
     return None
@@ -271,18 +276,20 @@ async def investigate(state: State, runtime: Runtime[Ctx]) -> dict:
     ctx = runtime.context
     call = dict(endpoint="answer" if _is_answer(state) else "investigate", model=state.get("model") or settings.model,
                 effort=state.get("effort") or settings.investigate_effort, messages=compact(state["messages"]))
-    tools = ctx.toolbox.tools + [REPORT_TOOL] + EXTRA_TOOLS
+    extra = EXTRA_TOOLS  # 기다리는 동안 다른 조사가 끌 수 있다
+    tools = ctx.toolbox.tools + [REPORT_TOOL] + extra
     try:
         resp = await _llm(ctx, call.pop("endpoint"), system=system_blocks(call["model"], tools), tools=tools, **call)
     except anthropic.BadRequestError:
-        if not EXTRA_TOOLS:
+        if not extra:
             raise
-        # 뜰 때 시험은 통과해도 MCP 도구와 함께 보내면 거절될 수 있다 (12-13). 이 프로세스에서는 인계서를 끄고 원래 도구로 다시 보낸다.
-        log.error("인계서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
-        EXTRA_TOOLS, SYSTEM_TEXT = [], INVESTIGATE_SYSTEM
+        # 뜰 때 시험은 통과해도 MCP 도구와 함께 보내면 거절될 수 있다 (12-13). 인계서를 빼고 다시 보낸다.
+        # 빼고도 거절되면 원인은 이 대화(너무 긴 글 등)다. 그때 인계서를 끄면 다른 조사까지 재시작 전에는 수정안을 만들지 못한다.
         endpoint = "answer" if _is_answer(state) else "investigate"
         tools = ctx.toolbox.tools + [REPORT_TOOL]
-        resp = await _llm(ctx, endpoint, system=system_blocks(call["model"], tools), tools=tools, **call)
+        resp = await _llm(ctx, endpoint, system=system_blocks(call["model"], tools, text=INVESTIGATE_SYSTEM), tools=tools, **call)
+        log.error("인계서 도구가 거절되어 이 프로세스에서는 인계서 없이 조사합니다")
+        EXTRA_TOOLS, SYSTEM_TEXT = [], INVESTIGATE_SYSTEM
     update: dict[str, Any] = {
         "messages": [{"role": "assistant", "content": _content(resp)}],
         "llm_calls": state.get("llm_calls", 0) + 1,

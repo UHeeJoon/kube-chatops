@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::kubescope;
 use crate::log;
 use crate::metrics::Metrics;
-use crate::repos::broker::Broker;
+use crate::repos::broker::{Block, Broker};
 use crate::slack::api::{Slack, without_url};
 
 /// 알림 묶음의 Slack 글 위치. fired 는 마지막으로 본 울리는 알림들(지문)로, 바뀌면 스레드에 한 줄을 남긴다.
@@ -38,8 +38,8 @@ pub struct App {
     pub alert_posts: Mutex<IndexMap<String, AlertPost>>,
     pub repos: RwLock<Option<Arc<Broker>>>,
     pub repo_probe: RwLock<HashMap<String, u16>>,
-    /// 연결마다 agent 가 쓸 수 없는 이유 (기본 브랜치 규칙, 앱 권한). 없으면 쓸 수 있다. 뜰 때와 1시간마다 다시 본다
-    pub repo_agent: RwLock<HashMap<String, Option<String>>>,
+    /// 연결마다 agent 가 쓸 수 없는 이유 (기본 브랜치 규칙, 앱 권한). 없으면 쓸 수 있다. 뜰 때와 1시간마다, 막혀 있으면 더 자주 본다
+    pub repo_agent: RwLock<HashMap<String, Option<Block>>>,
 }
 
 const SEEN_MAX: usize = 500;

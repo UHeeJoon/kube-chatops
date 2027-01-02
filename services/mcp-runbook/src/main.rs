@@ -159,8 +159,9 @@ impl App {
         Ok("stored")
     }
 
-    /// 런북 폴더(*.md)를 수집하고, 폴더에서 사라진 런북은 지운다.
-    async fn ingest_dir(&self, dir: &Path) -> Result<()> {
+    /// 런북 폴더(*.md)를 수집하고, 폴더에서 사라진 런북은 지운다. 넣지 못한 런북 수를 돌려준다.
+    async fn ingest_dir(&self, dir: &Path) -> Result<usize> {
+        let mut failed = 0;
         let mut keep = Vec::new();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -174,7 +175,11 @@ impl App {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
             match std::fs::read_to_string(&path) {
                 Ok(content) => files.push((name, content)),
-                Err(e) => tracing::error!(file = name, error = %e, "런북 읽기 실패"),
+                Err(e) => {
+                    tracing::error!(file = name, error = %e, "런북 읽기 실패");
+                    failed += 1;
+                    keep.push(format!("runbooks/{name}")); // 폴더에는 있다: 읽지 못했다고 색인에서 지우지 않는다
+                }
             }
         }
         let named: Vec<(String, String)> = files.iter().map(|(name, content)| (format!("runbooks/{name}"), content.clone())).collect();
@@ -189,6 +194,7 @@ impl App {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(source, error = %e, "런북 수집 실패");
+                    failed += 1;
                     "error"
                 }
             };
@@ -197,9 +203,9 @@ impl App {
             keep.push(source);
         }
         let removed = db::prune_runbooks(&self.pool, &keep).await?;
-        tracing::info!(runbooks = keep.len(), removed, "런북 폴더 수집 완료");
+        tracing::info!(runbooks = keep.len(), removed, failed, "런북 폴더 수집 완료");
         self.refresh_counts().await;
-        Ok(())
+        Ok(failed)
     }
 
     async fn refresh_counts(&self) {
@@ -531,7 +537,8 @@ async fn ingest(State(app): State<App>, Json(body): Json<IngestBody>) -> Respons
         Err(e) => {
             INGESTED.with_label_values(&[kind, "error"]).inc();
             tracing::error!(source = body.source, error = %e, "수집 실패");
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response()
+            // 400 은 "다시 보내도 같다" 는 뜻이다. DB·임베딩 오류는 에이전트가 나중에 다시 보낸다
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response()
         }
     }
 }
@@ -592,8 +599,14 @@ async fn serve() -> Result<()> {
     let runbook_dir = env_or("RUNBOOK_DIR", "/runbooks");
     let bg = app.clone();
     tokio::spawn(async move {
-        if let Err(e) = bg.ingest_dir(Path::new(&runbook_dir)).await {
-            tracing::error!(error = %e, "런북 폴더 수집 실패");
+        // DB 가 잠깐 끊겨 넣지 못한 런북이 재시작 전까지 검색에서 빠지지 않게 다시 한다 (이미 넣은 것은 건너뛴다)
+        loop {
+            match bg.ingest_dir(Path::new(&runbook_dir)).await {
+                Ok(0) => break,
+                Ok(failed) => tracing::warn!(failed, "넣지 못한 런북이 있어 1분 뒤 다시 수집"),
+                Err(e) => tracing::error!(error = %e, "런북 폴더 수집 실패, 1분 뒤 다시"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
 

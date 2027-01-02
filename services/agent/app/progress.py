@@ -47,7 +47,7 @@ STATES: dict[str, State] = {
                 buttons=("act_fix_pr", "act_fix_discard", "act_fix_revise")),
     "file_changed": _s("그 사이 파일이 바뀌어 PR 을 올리지 않음", "queued discarded expired", limit=24 * 60, buttons=("act_fix_retry", "act_fix_discard")),
     # PR 을 올린 뒤에도 [버리기]: fix 브랜치를 지우면 GitHub 이 열린 PR 을 닫는다
-    "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed" + _END, limit=7 * 24 * 60, poll=600, notify_once=True,
+    "pr_open": _s("PR 을 올림 · 검토와 병합을 기다리는 중", "merged discarded file_changed ready" + _END, limit=7 * 24 * 60, poll=600, notify_once=True,
                   buttons=("act_fix_discard",)),
     "merged": _s("병합됨 · 반영을 기다리는 중", "building deploying" + _END, limit=10, poll=60),
     "building": _s("이미지를 만드는 중", "deploying" + _END, limit=30, poll=120),  # 코드 수정만
